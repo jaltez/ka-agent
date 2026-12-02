@@ -427,3 +427,7 @@ build-provenance attestation (`gh attestation verify ka-agent-<target>.tar.gz
 `docs/contract/` (subsystem contracts), `docs/adr/0001-instance-per-user.md`,
 `docs/ka-interface-validation.md`, `examples/plugins/probe` (a plugin, end to
 end).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
