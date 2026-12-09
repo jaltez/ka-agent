@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-channels"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "futures-util",
  "jiff",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "jiff",
  "schemars",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-memory"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ka-agent-core",
  "thiserror 2.0.21",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-plugins"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ed25519-dalek",
  "ka-agent-core",
@@ -1761,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-port"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fs2",
  "jiff",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-runtime"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "candle-core",
  "fastembed",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-store"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ka-agent-core",
  "parking_lot",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "ka-agent-web"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "argon2",
  "jiff",
