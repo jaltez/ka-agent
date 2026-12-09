@@ -110,7 +110,7 @@ impl Response {
         Self::base(
             401,
             "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Ka Agent</title><style>body{font:15px/1.6 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.2rem;color:#16181d}a{color:#4f46e5}code{background:#f2f2f4;padding:.1rem .3rem;border-radius:4px}</style></head><body>             <h1>Ka Agent</h1><p>This browser has no live session.</p>             <p><a href=\"/pair\">Pair this browser</a> with a code from the panel, or on your computer run <code>ka-agent dashboard</code>.</p></body></html>".into(),
+            "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Ka Agent</title><script src=\"/static/ui.js\"></script><style>:root{--bg:#fbf8f3;--fg:#201e1c;--accent:#6a43b0;--code-bg:#f3efe9;--border:#e7e2dc}@media(prefers-color-scheme:dark){:root:not([data-theme=\"light\"]){--bg:#171615;--fg:#e3e0dc;--accent:#c0a3ff;--code-bg:#1c1b1a;--border:#272523}}:root[data-theme=\"dark\"]{--bg:#171615;--fg:#e3e0dc;--accent:#c0a3ff;--code-bg:#1c1b1a;--border:#272523}body{font:15px/1.6 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.2rem;background:var(--bg);color:var(--fg)}a{color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}code{background:var(--code-bg);border:1px solid var(--border);padding:.1rem .3rem;border-radius:4px}</style></head><body>             <h1>Ka Agent</h1><p>This browser has no live session.</p>             <p><a href=\"/login\">Sign in</a> with your account, or on your computer run <code>ka-agent dashboard</code>.</p></body></html>".into(),
         )
     }
 

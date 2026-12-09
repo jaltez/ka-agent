@@ -63,15 +63,20 @@ fn flash(kind: &str, text: &str) -> String {
 fn page(title: &str, subtitle: &str, body: String) -> Response {
     Response::html(format!(
         "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>{t}</title><style>\
-         body{{font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;background:#f6f6f4;color:#16181d;margin:0;display:grid;place-items:center;min-height:100vh}}\
-         .card{{background:#fff;border:1px solid #e3e4e8;border-radius:14px;padding:1.6rem 1.8rem;width:min(420px,92vw);box-shadow:0 8px 24px rgba(16,18,23,.06)}}\
-         h1{{font-size:1.25rem;margin:0 0 .2rem}} p.sub{{color:#6b7280;margin:.1rem 0 1rem;font-size:.9rem}}\
-         label{{display:block;margin:.7rem 0}} label span{{display:block;font-size:.8rem;color:#6b7280;margin-bottom:.2rem}}\
-         input{{width:100%;font:inherit;padding:.5rem .6rem;border:1px solid #cfd1d8;border-radius:8px;box-sizing:border-box}}\
-         button{{font:inherit;width:100%;margin-top:1rem;padding:.55rem;border:0;border-radius:8px;background:#4f46e5;color:#fff;cursor:pointer}}\
-         .flash{{border-left:3px solid #b91c1c;background:#fef2f2;padding:.5rem .7rem;border-radius:8px;margin:.4rem 0;font-size:.9rem}}\
-         a{{color:#4f46e5}} small{{color:#6b7280}}</style></head><body><div class=card>\
+         <title>{t}</title><script src=\"/static/ui.js\"></script><style>\
+         :root{{--bg:#fbf8f3;--fg:#201e1c;--muted:#5d5954;--border:#e7e2dc;--border-strong:#d3cfc8;--surface:#fff;--accent:#6a43b0;--accent-fg:#fbf8f3;--accent-soft:#ebe4f7;--bad:#b12532;--bad-soft:#fcecee;--shadow:0 1px 2px rgba(17,16,14,.05),0 8px 24px rgba(17,16,14,.06)}}\
+         @media(prefers-color-scheme:dark){{:root:not([data-theme=\"light\"]){{--bg:#171615;--fg:#e3e0dc;--muted:#a7a29c;--border:#272523;--border-strong:#3c3935;--surface:#1f1e1c;--accent:#c0a3ff;--accent-fg:#141312;--accent-soft:#2b2636;--bad:#fe8589;--bad-soft:#2d1a1c;--shadow:0 1px 2px rgba(9,8,7,.45),0 8px 24px rgba(9,8,7,.4)}}}}\
+         :root[data-theme=\"dark\"]{{--bg:#171615;--fg:#e3e0dc;--muted:#a7a29c;--border:#272523;--border-strong:#3c3935;--surface:#1f1e1c;--accent:#c0a3ff;--accent-fg:#141312;--accent-soft:#2b2636;--bad:#fe8589;--bad-soft:#2d1a1c;--shadow:0 1px 2px rgba(9,8,7,.45),0 8px 24px rgba(9,8,7,.4)}}\
+         body{{font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;background:var(--bg);color:var(--fg);margin:0;display:grid;place-items:center;min-height:100vh}}\
+         .card{{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:1.6rem 1.8rem;width:min(420px,92vw);box-shadow:var(--shadow)}}\
+         h1{{font-size:1.25rem;margin:0 0 .2rem}} p.sub{{color:var(--muted);margin:.1rem 0 1rem;font-size:.9rem}}\
+         label{{display:block;margin:.7rem 0}} label span{{display:block;font-size:.8rem;color:var(--muted);margin-bottom:.2rem}}\
+         input{{width:100%;font:inherit;color:var(--fg);background:var(--surface);padding:.5rem .6rem;border:1px solid var(--border-strong);border-radius:8px;box-sizing:border-box}}\
+         input:focus{{border-color:var(--accent);outline:none;box-shadow:0 0 0 3px var(--accent-soft)}}\
+         :focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}\
+         button{{font:inherit;width:100%;margin-top:1rem;padding:.55rem;border:0;border-radius:8px;background:var(--accent);color:var(--accent-fg);cursor:pointer}}\
+         .flash{{border-left:3px solid var(--bad);background:var(--bad-soft);padding:.5rem .7rem;border-radius:8px;margin:.4rem 0;font-size:.9rem}}\
+         a{{color:var(--accent)}} small{{color:var(--muted)}}</style></head><body><div class=card>\
          <h1>{t}</h1><p class=sub>{s}</p>{body}</div></body></html>",
         t = escape_html(title),
         s = escape_html(subtitle),
@@ -89,8 +94,7 @@ pub fn login_page(error: Option<&str>) -> Response {
              <label><span>username</span><input name=username autocomplete=username autofocus required></label>\
              <label><span>password</span><input name=password type=password autocomplete=current-password required></label>\
              <button>Sign in</button></form>\
-             <p><small>Have an invite code? <a href=\"/invite\">Create your account</a>.</small></p>\
-             <script src=\"/static/ui.js\"></script>"
+             <p><small>Have an invite code? <a href=\"/invite\">Create your account</a>.</small></p>"
         ),
     )
 }
@@ -107,8 +111,7 @@ pub fn invite_page(error: Option<&str>) -> Response {
              <label><span>username</span><input name=username autocomplete=username required></label>\
              <label><span>password (8+ characters)</span><input name=password type=password autocomplete=new-password required></label>\
              <button>Create account</button></form>\
-             <p><small>Already have an account? <a href=\"/login\">Sign in</a>.</small></p>\
-             <script src=\"/static/ui.js\"></script>"
+             <p><small>Already have an account? <a href=\"/login\">Sign in</a>.</small></p>"
         ),
     )
 }
