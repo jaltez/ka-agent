@@ -57,13 +57,29 @@ pub(crate) fn friendly_error(class: &str, message: &str) -> FriendlyError {
             hint: "/new starts a fresh session",
             detail,
         },
-        "protocol" => FriendlyError {
-            emoji: "🔌",
-            title: "Engine protocol error".into(),
-            line: "",
-            hint: "see /status",
-            detail,
-        },
+        "protocol" => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("safety classifier refused")
+                || lower.contains("content_policy_violation")
+                || lower.contains("content_filter")
+            {
+                FriendlyError {
+                    emoji: "🚫",
+                    title: "Reply refused by provider safety filter".into(),
+                    line: "the provider's safety classifier stopped this reply",
+                    hint: "rephrase or start /new",
+                    detail,
+                }
+            } else {
+                FriendlyError {
+                    emoji: "🔌",
+                    title: "Engine protocol error".into(),
+                    line: "",
+                    hint: "see /status",
+                    detail,
+                }
+            }
+        }
         "unsupported" => FriendlyError {
             emoji: "🚫",
             title: "Unsupported request".into(),

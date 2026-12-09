@@ -260,9 +260,12 @@ pub fn doctor(
                             rep.info("provider needs no key (local)");
                         }
                     }
-                    KeyState::Missing(env) => {
-                        rep.fail(format!("{env} missing — ka-agent key set {env}"))
-                    }
+                    KeyState::Missing(env) => match catalog::key_url_for(&sel.vendor) {
+                        Some(url) => {
+                            rep.fail(format!("{env} missing — ka-agent key set {env} ({url})"))
+                        }
+                        None => rep.fail(format!("{env} missing — ka-agent key set {env}")),
+                    },
                     KeyState::Keyless => rep.info("provider needs no key (local)"),
                 }
             }
@@ -301,7 +304,15 @@ pub fn doctor(
         // sanitized environment and never sees this shell's variables.
         let has = |name: &str| env.get(name).is_some_and(|v| !v.is_empty());
         match &cfg.search {
-            Some(s) if has(&s.key_env()) => rep.ok(format!("web search {} (key set)", s.provider)),
+            Some(s) if has(&s.key_env()) => {
+                rep.ok(format!("web search {} (key set)", s.provider));
+                if cfg.ka.posture.as_deref() == Some("minimal") {
+                    rep.warn(
+                        "ka.posture = \"minimal\" narrows tools to core hands + MCP, hiding \
+                         web_search unless `[features] allow` in ka.engine_layer lists it",
+                    );
+                }
+            }
             Some(s) => rep.fail(format!(
                 "web search {}: {} missing — ka-agent key set {}",
                 s.provider,

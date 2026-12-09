@@ -8,11 +8,22 @@
 #   mode = the one the daemon sends with every open (else "ask")
 #   [tools.bash] background_after_ms = 0   (no detaching bash jobs, gap G15)
 #   [features] disable = ["tool:remember", "tool:cron", "tool:monitor",
-#                         "tool:team", "tool:checkpoint", "tool:generate_image"]
+#                         "tool:jobs", "tool:team", "tool:checkpoint",
+#                         "tool:generate_image"]
 #                         (memory goes through Ka Agent; the automation
 #                         hands have no place in a daemon-driven session)
+#   [tools.mcp] discovery = explicit "cli" is refused at compose time;
+#                         implicit "cli" (under `posture = "minimal"`) is
+#                         overridden to "eager"/"lazy" by the worker so
+#                         the in-process `kagent` MCP bridge always spawns
+#                         and stays admitted
+#   [snapshots] mode = forced to "files" on read-only workers (scouts)
 #   [guards] spend_usd from the daemon budgets
 # So this file can tune the engine, never loosen policy.
+#
+# Ka Agent also exposes `[ka] posture`, `model_meter`, `model_edit`, and
+# `snapshots` directly in `ka-agent.toml` (which compose into `posture`,
+# `[context] model_meter / model_edit`, and `[snapshots] mode` here).
 
 # Model selector for new sessions (may be overridden by the daemon's
 # `model`, which is re-asserted after every attach).

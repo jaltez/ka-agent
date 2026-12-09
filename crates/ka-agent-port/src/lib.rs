@@ -34,14 +34,12 @@ pub use strand::{StrandGc, export_html, gc_strands};
 pub use worker::{WorkerRun, run_worker, spill_path};
 
 /// The ka-harness content this build is pinned to (`Cargo.toml`):
-/// `v0.12.2` rev `f41ecf9` — the v0.7.0+ line (meta/lazy mcp hands
-/// registered once, ka-harness#1; strand power-loss durability;
-/// leaf-merged dialect overlays; landlock /dev surface; the
-/// `ask|accept_edits|allow|readonly` permission language) plus hooks
-/// v2, the embedded models.dev catalog with a runtime layer,
-/// `[features] allow`, `session_diff` / `context_breakdown` /
-/// `side_question`, idle recaps, and child voices inheriting the
-/// parent's posture.
+/// `v0.13.0` rev `82ec40d` — everything of v0.12.2 plus `posture =
+/// "minimal"`, the append-only `context` hand (`[context] model_edit`),
+/// wire-only model meter (`[context] model_meter`), private-repo git
+/// snapshots (`[snapshots] mode = "git"`), provider safety-classifier
+/// refusal detection, self-healing history repair, empty-reply retry,
+/// bash `description`, and hardened MCP/undo/sandbox paths.
 /// `doctor` reports it and backups record it;
 /// `scripts/check-ka-deps.sh` verifies it matches the manifest.
-pub const KA_PIN: &str = "f41ecf9";
+pub const KA_PIN: &str = "82ec40d";

@@ -25,24 +25,24 @@ repository = "https://github.com/jaltez/ka-agent"
 [workspace.dependencies]
 # Ka engine crates, pinned to the exact released version (SEED.md §3.4:
 # exact pin, upgraded deliberately with the contract suite green).
-# v0.12.2 (f41ecf9): everything of the v0.7.0+ line (mcp meta/lazy hands
-# registered once at bootstrap — ka-harness#1, strand power-loss
-# durability, leaf-merged dialect overlays, landlock /dev surface, the
-# ask|accept_edits|allow|readonly permission language; guarded/free/plan
-# stay aliases) plus hooks v2 (seven events, `timeout_secs`, HTTP
-# handlers), the embedded models.dev catalog with a runtime layer,
-# `[features] allow`, the `session_diff` / `context_breakdown` /
-# `side_question` commands, idle recaps, and child voices inheriting the
-# parent's posture. The hands new at this pin (cron, monitor, team,
-# checkpoint, generate_image) are disabled by the worker's security
-# overlay (docs/design/harness-0.12-integration.md, decision 2). All
-# from one source so the dialect/strand types crossing into ka-engine
-# stay unified.
-ka-protocol = { git = "https://github.com/jaltez/ka-harness.git", rev = "f41ecf9" }
-ka-engine = { git = "https://github.com/jaltez/ka-harness.git", rev = "f41ecf9" }
-ka-dialect = { git = "https://github.com/jaltez/ka-harness.git", rev = "f41ecf9" }
-ka-strand = { git = "https://github.com/jaltez/ka-harness.git", rev = "f41ecf9" }
-ka-sandbox = { git = "https://github.com/jaltez/ka-harness.git", rev = "f41ecf9" }
+# v0.13.0 (82ec40d): everything of v0.12.2 (f41ecf9) plus minimal
+# posture (`posture = "minimal"`), the append-only `context` hand
+# (`[context] model_edit`), wire-only model meter (`[context]
+# model_meter`), private-repo whole-tree git snapshots (`[snapshots]
+# mode = "git"` and `gc_abandoned_stores`), provider safety-classifier
+# refusal detection across all three wires, self-healing history repair,
+# empty-reply retry, bash `description`, and MCP/undo/sandbox hardening
+# (`wire_prefix` matching, per-voice session slots, `UndoOutcome`). The
+# hands disabled by the worker's security overlay stay off
+# (`docs/design/harness-0.12-integration.md`, decision 2), and the
+# worker never runs `McpDiscovery::Cli` so the `kagent` bridge stays
+# live under `minimal` posture too. All from one source so the
+# dialect/strand types crossing into ka-engine stay unified.
+ka-protocol = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
+ka-engine = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
+ka-dialect = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
+ka-strand = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
+ka-sandbox = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
 
 ka-agent-core = { path = "crates/ka-agent-core" }
 ka-agent-port = { path = "crates/ka-agent-port" }

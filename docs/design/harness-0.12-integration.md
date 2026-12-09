@@ -1,7 +1,8 @@
-# ka-harness integration — pin `247e99e` (v0.7.0+) → v0.12.2 line
+# ka-harness integration — pin `247e99e` (v0.7.0+) → v0.13.0 line
 
-Status: 2026-11-27. Everything below marked "landed" is in the working tree
-and verified against the new pin (`f41ecf9`); the pin itself is final.
+Status: 2026-12-09 (originally written 2026-11-27 for v0.12.2 `f41ecf9`;
+updated for the v0.13.0 `82ec40d` round below). Everything marked
+"landed" is in the working tree and verified against the current pin.
 Inventory of what the 94 commits between the pin and
 ka-harness `3a1c031` (v0.12.1) mean for Ka Agent, plus the decisions taken
 on them and what enters this round. Companion to `v3-features.md` /
@@ -113,6 +114,42 @@ Open: the per-turn ask policy (needs the field the other session adds);
 the models.dev registry replacement (blocked upstream, decision 6);
 `ForkStrand`; the later list in §D.
 
+## Landed in the v0.13.0 (`f41ecf9` → `82ec40d`) round (2026-12-09)
+
+- Re-pin the five `ka-*` crates and `KA_PIN` to `82ec40d` (`v0.13.0`) and
+  refreshed `Cargo.lock` dependencies via `cargo update` (holding `ureq`
+  below `3.6` so `--all-features` stays on `ring` without `aws-lc-sys`).
+  Picks up provider safety-classifier refusal detection across all three
+  wires (with partial-text discard in `runtime/events.rs` and clear error
+  wording in `errfmt.rs`), self-healing history repair, empty-reply retry,
+  bash `description`, digest record-id truncation, and MCP/undo/sandbox
+  review fixes.
+- First-class `[ka]` knobs in `ka-agent.toml` (validated, registered in
+  `config_keys.rs`, exposed on the web settings form, and reflected in
+  `docs/schema/ka-agent.schema.json`): `ka.posture` (`standard` |
+  `minimal`), `ka.model_meter`, `ka.model_edit` (append-only `context`
+  hand), and `ka.snapshots` (`files` | `git`, refused on `/` or `$HOME`,
+  and forced to `files` for read-only workers including `run_scout`).
+- `McpDiscovery::Cli` safety guard: explicit `discovery = "cli"` is refused
+  in the operator's engine layer; implicit `cli` (under `posture =
+  "minimal"`) is overridden to `eager`/`lazy` in the worker's security
+  overlay so `kagent` and operator MCP servers spawn in-process and stay
+  admitted by `effective_features_allow()`. `"tool:jobs"` joins
+  `OVERLAY_DISABLED_HANDS`.
+- `engine_layer.rs` MCP hardening: rejects operator `[[mcp]]` names whose
+  `wire_prefix` collides with `kagent`, deduplicates `[[mcp]]` by
+  `wire_prefix`, matches `mcp:<server>` and eager `<prefix><tool>` entries
+  through `wire_prefix`, and treats empty operator `[features] allow = []`
+  as unset.
+- `ka_agent_port::gc_strands` reclaims abandoned private git snapshot
+  stores past `cutoff_ms` while preserving any store referenced by a
+  surviving (fresh or kept) strand.
+- `ka_agent_port::catalog::key_url_for` falls back to `ka-dialect`'s
+  `Dialect.doc_url` for vendors outside the curated API-key table (§C),
+  and `doctor` surfaces it on missing provider keys.
+- `ka-agent-web` adopts WCAG-verified Essence Light and Essence Dark
+  palette tokens aligned with `ka-harness` (`dbef719` / `f34185c`).
+
 ## B. Modernize / retire
 
 | Gap | State upstream | Action |
@@ -134,7 +171,7 @@ F-1 (`reassert_policy`), F-2.
 | Agent feature | Native upstream |
 |---|---|
 | local models.dev merge (`registry.rs`, `models_live.rs`) | blocked upstream — see decision 6; the runtime catalog does reach `open_engine` |
-| console-URL table (`catalog.rs:44-62`) | `Dialect.doc_url` |
+| console-URL table (`catalog.rs:37-69`) | curated direct key links kept + `Dialect.doc_url` fallback (landed in v0.13.0 round) |
 | static `secret:` MCP headers | `headers_helper` (later) |
 | N prepended allow rules for `kagent__*` | `approval = "writes"` + `annotations.readOnlyHint` (later) |
 | `IDENTITY.md` per worker | `[prompt] identity_inline` (later) |

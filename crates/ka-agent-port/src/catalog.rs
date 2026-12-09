@@ -34,8 +34,11 @@ pub struct ProviderInfo {
     pub key_url: Option<&'static str>,
 }
 
-fn key_url(name: &str) -> Option<&'static str> {
-    match name {
+/// API-key / console documentation URL for a vendor: curated direct
+/// API-key links for primary providers, falling back to ka-dialect's
+/// embedded `Dialect.doc_url` for any catalog vendor.
+pub fn key_url_for(name: &str) -> Option<&'static str> {
+    if let Some(url) = match name {
         "anthropic" => Some("https://console.anthropic.com/settings/keys"),
         "openai" => Some("https://platform.openai.com/api-keys"),
         "google" => Some("https://aistudio.google.com/apikey"),
@@ -54,7 +57,17 @@ fn key_url(name: &str) -> Option<&'static str> {
         // Both plans share one console and one key.
         "opencode" | "opencode-go" => Some("https://opencode.ai/console"),
         _ => None,
+    } {
+        return Some(url);
     }
+    // Community vendors from ka-dialect's embedded catalog carry their own
+    // vendor documentation URL (`Dialect.doc_url`).
+    let prefix = format!("{name}/");
+    catalog().dialects.iter().find_map(|(id, d)| {
+        id.starts_with(&prefix)
+            .then_some(d.doc_url.as_deref())
+            .flatten()
+    })
 }
 
 /// The daemon-side view of ka-dialect's embedded catalog, parsed once
@@ -76,7 +89,7 @@ fn info(p: &Provider) -> ProviderInfo {
             Wire::AnthropicMessages => WireKind::Anthropic,
             Wire::OpenaiChat | Wire::OpenaiResponses => WireKind::OpenAi,
         },
-        key_url: key_url(p.name),
+        key_url: key_url_for(p.name),
     }
 }
 
@@ -505,6 +518,12 @@ mod tests {
         let sel = validate_selector("perplexity/sonar-pro").unwrap();
         assert!(!sel.in_catalog);
         assert_eq!(sel.key_env.as_deref(), Some("PERPLEXITY_API_KEY"));
+        // Vendors outside the curated key-link table fall back to
+        // ka-dialect's embedded `Dialect.doc_url` via the public helper.
+        assert!(
+            key_url_for("alibaba").is_some_and(|u| u.starts_with("https://")),
+            "catalog vendors without curated key links inherit Dialect.doc_url"
+        );
     }
 
     #[test]

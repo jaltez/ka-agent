@@ -40,6 +40,9 @@ pub struct StrandGc {
     /// Snapshot journals deleted. `<data>/snapshots/<cwd-key>/` holds the
     /// pre-mutation originals `/undo` restores and `/diff` diffs.
     pub journals: u64,
+    /// Abandoned private git snapshot stores deleted (`<data>/git-snapshots/`
+    /// created when `[snapshots] mode = "git"` is active).
+    pub git_stores: usize,
     /// Strand directories left empty.
     pub empty_dirs: u64,
 }
@@ -72,7 +75,107 @@ pub fn gc_strands(
     let report = ka_strand::gc(data_root, &[], JOURNALS_NEVER_AGE_OUT_DAYS, false)?;
     out.journals = report.snapshots_removed;
     out.empty_dirs = report.empty_dirs_removed;
+    // Private git snapshot stores (`[snapshots] mode = "git"`) are keyed by
+    // project path under `<data>/git-snapshots/` and invisible to
+    // `ka_strand::gc`. Never delete a store whose workspace still has any
+    // surviving (fresh or kept) strand, and compare ref timestamps directly
+    // in milliseconds against `cutoff_ms` (a cutoff at or after now is a
+    // no-op rather than a purge).
+    out.git_stores = gc_git_snapshot_stores(data_root, cutoff_ms);
     Ok(out)
+}
+
+/// Reclaim `<data_root>/git-snapshots/<encoded-cwd>` stores whose newest ref
+/// is older than `cutoff_ms` and whose workspace has no surviving strand on
+/// disk. Stores with no refs or an unreadable stamp are left alone.
+fn gc_git_snapshot_stores(data_root: &Path, cutoff_ms: i64) -> usize {
+    let now = ka_agent_core::now_ms();
+    if cutoff_ms <= 0 || cutoff_ms >= now {
+        return 0;
+    }
+    let cutoff = u128::try_from(cutoff_ms).unwrap_or(0);
+    let root = ka_engine::hands::git_snapshots::store_root(data_root);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let protected = surviving_git_store_keys(data_root);
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let store = entry.path();
+        if !store.is_dir() || !store.join("HEAD").exists() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| protected.contains(name))
+        {
+            continue;
+        }
+        let Some(newest) = newest_git_store_stamp(&store) else {
+            continue;
+        };
+        if newest < cutoff && std::fs::remove_dir_all(&store).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Encoded store directory names (`<encoded-cwd>`) referenced by every
+/// strand file still present under `<data_root>/strands`.
+fn surviving_git_store_keys(data_root: &Path) -> std::collections::HashSet<String> {
+    let mut strands = Vec::new();
+    let _ = collect_strands(&data_root.join("strands"), &mut strands);
+    let mut keys = std::collections::HashSet::new();
+    for path in strands {
+        let Ok(file) = ka_strand::StrandFile::open(&path) else {
+            continue;
+        };
+        if let Some(ka_strand::Record::Header { cwd, .. }) = file.records().first() {
+            let snap = ka_engine::hands::git_snapshots::GitSnapshots::open(Path::new(cwd));
+            if let Some(name) = snap.store_dir().file_name().and_then(|n| n.to_str()) {
+                keys.insert(name.to_string());
+            }
+        }
+    }
+    keys
+}
+
+/// Newest ref stamp (unix ms) in one private git snapshot store, or `None`
+/// when unreadable or any ref name is not a ka snapshot/parked ref.
+fn newest_git_store_stamp(store: &Path) -> Option<u128> {
+    #[cfg(windows)]
+    const NULL_FILE: &str = "NUL";
+    #[cfg(not(windows))]
+    const NULL_FILE: &str = "/dev/null";
+
+    let mut cmd = std::process::Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_FILE)
+        .arg(format!("--git-dir={}", store.display()))
+        .args(["for-each-ref", "--format=%(refname)"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut newest = None;
+    for refname in String::from_utf8_lossy(&out.stdout).lines() {
+        let stamp = refname
+            .rsplit('/')
+            .next()
+            .and_then(|tail| tail.split('-').next())
+            .and_then(|stamp| stamp.parse::<u128>().ok())?;
+        newest = Some(newest.map_or(stamp, |seen: u128| seen.max(stamp)));
+    }
+    newest
 }
 
 /// Every `*.jsonl` under `dir`, at any depth (the store keeps them at
@@ -273,6 +376,7 @@ mod tests {
             StrandGc {
                 strands: 1,
                 journals: 1,
+                git_stores: 0,
                 empty_dirs: 0
             }
         );
@@ -289,6 +393,84 @@ mod tests {
         assert_eq!(
             gc_strands(&dir, i64::MAX, &|_| false).unwrap(),
             StrandGc::default()
+        );
+    }
+
+    #[test]
+    fn abandoned_git_snapshot_stores_are_reclaimed_past_cutoff() {
+        let dir = tmp("gc-git-stores");
+        let root = ka_engine::hands::git_snapshots::store_root(&dir);
+        let init_store = |name: &str, stamp_ms: u128| {
+            let store = root.join(name);
+            std::fs::create_dir_all(&store).unwrap();
+            let init = std::process::Command::new("git")
+                .args(["init", "--bare"])
+                .arg(&store)
+                .output()
+                .unwrap();
+            assert!(init.status.success(), "{init:?}");
+            // Create one empty tree commit and point a ka-snapshots ref at it.
+            let tree = std::process::Command::new("git")
+                .arg(format!("--git-dir={}", store.display()))
+                .args(["hash-object", "-t", "tree", "--stdin"])
+                .output()
+                .unwrap();
+            assert!(tree.status.success());
+            let tree_sha = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+            let commit = std::process::Command::new("git")
+                .arg(format!("--git-dir={}", store.display()))
+                .env("GIT_AUTHOR_NAME", "ka")
+                .env("GIT_AUTHOR_EMAIL", "ka@local")
+                .env("GIT_COMMITTER_NAME", "ka")
+                .env("GIT_COMMITTER_EMAIL", "ka@local")
+                .args(["commit-tree", &tree_sha, "-m", "snap"])
+                .output()
+                .unwrap();
+            assert!(commit.status.success());
+            let commit_sha = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+            let ref_name = format!("refs/ka-snapshots/s1/{stamp_ms}-1");
+            let upd = std::process::Command::new("git")
+                .arg(format!("--git-dir={}", store.display()))
+                .args(["update-ref", &ref_name, &commit_sha])
+                .output()
+                .unwrap();
+            assert!(upd.status.success());
+            store
+        };
+        let now = u128::try_from(ka_agent_core::now_ms()).unwrap();
+        let old = init_store("old-proj", now.saturating_sub(30 * 86_400_000));
+        let fresh = init_store("fresh-proj", now.saturating_sub(86_400_000));
+        // A workspace with a kept strand keeps its git snapshot store even
+        // when its newest snapshot ref predates the cutoff.
+        let kept_ws = dir.join("kept-ws");
+        std::fs::create_dir_all(&kept_ws).unwrap();
+        let kept_key = ka_engine::hands::git_snapshots::GitSnapshots::open(&kept_ws)
+            .store_dir()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let kept_store = init_store(&kept_key, now.saturating_sub(30 * 86_400_000));
+        let kept_strand = dir.join("strands").join("-k").join("s-kept.jsonl");
+        write_strand(&kept_strand, &kept_ws.to_string_lossy());
+        age(&kept_strand, 30);
+
+        // Future cutoff is a no-op for git stores (never purges).
+        let gc_future = gc_strands(&dir, i64::MAX, &|_| true).unwrap();
+        assert_eq!(gc_future.git_stores, 0);
+        assert!(old.exists());
+
+        let cutoff = ka_agent_core::now_ms() - 10 * 86_400_000;
+        let gc = gc_strands(&dir, cutoff, &|p| p == kept_strand).unwrap();
+        assert_eq!(gc.git_stores, 1, "{gc:?}");
+        assert!(
+            !old.exists(),
+            "aged orphaned git snapshot store is reclaimed"
+        );
+        assert!(fresh.exists(), "fresh git snapshot store stays");
+        assert!(
+            kept_store.exists(),
+            "store belonging to a kept strand is never deleted"
         );
     }
 }

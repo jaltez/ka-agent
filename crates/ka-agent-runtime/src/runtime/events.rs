@@ -1184,6 +1184,22 @@ pub(super) async fn drive(
                 if class == "rate_limit" {
                     st.lock().throttled_since_ms = Some(ka_agent_core::now_ms());
                 }
+                // Safety-classifier refusals discard streamed partial text
+                // upstream in `ka-engine`; clear `live_text` here too so
+                // pre-refusal fragments never leak into outbox_chunks,
+                // FinalChunk or episodes_fts on TurnFinished / Idle.
+                if class == "protocol" && !retryable {
+                    let lower = message.to_ascii_lowercase();
+                    if lower.contains("safety classifier refused")
+                        || lower.contains("content_policy_violation")
+                        || lower.contains("content_filter")
+                    {
+                        let mut g = st.lock();
+                        if let Some(live) = g.live.as_mut() {
+                            live.live_text.clear();
+                        }
+                    }
+                }
                 emit(AgentEvent::Error {
                     class: class.clone(),
                     message: message.clone(),

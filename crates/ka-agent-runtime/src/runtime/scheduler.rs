@@ -1363,7 +1363,7 @@ impl Runtime {
         let mut removed = 0;
         for root in roots {
             match ka_agent_port::gc_strands(&root, cutoff, &|path| keep.contains(path)) {
-                Ok(report) => removed += report.strands,
+                Ok(report) => removed += report.strands + report.git_stores,
                 Err(e) => self.sh.emit(AgentEvent::Error {
                     class: "internal".into(),
                     retryable: retryable_class("internal"),

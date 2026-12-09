@@ -152,6 +152,39 @@ pub fn compose_for_role(
                 .to_string(),
         );
     }
+    // Zero-schema CLI MCP mode expects the `ka` binary (`ka mcp tools|call`)
+    // to be callable from bash; Ka Agent runs no `ka` CLI and hosts its own
+    // `kagent` MCP bridge (`ka-agent __mcp`) in-process.
+    if doc
+        .get("tools")
+        .and_then(|t| t.get("mcp"))
+        .and_then(|m| m.get("discovery"))
+        .and_then(toml::Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("cli"))
+    {
+        return Err(
+            "engine layer: `[tools.mcp] discovery = \"cli\"` is not supported — Ka Agent hosts \
+             its own `kagent` MCP bridge without a `ka` CLI binary; use \"eager\" or \"lazy\""
+                .to_string(),
+        );
+    }
+    // The worker always injects the built-in `kagent` MCP bridge and gives
+    // its read-only tools `auto_allow` rules; an operator-layer `[[mcp]]`
+    // entry that collides with `kagent`'s wire prefix (`kagent`, `kagent.`,
+    // …) would swap or alias the bridge.
+    if let Some(mcp_rows) = doc.get("mcp").and_then(toml::Value::as_array) {
+        let kagent_prefix = ka_engine::mcp::wire_prefix("kagent");
+        for row in mcp_rows {
+            if let Some(name) = row.get("name").and_then(toml::Value::as_str)
+                && ka_engine::mcp::wire_prefix(name).starts_with(&kagent_prefix)
+            {
+                return Err(format!(
+                    "engine layer: `[[mcp]]` server name {name:?} collides with Ka Agent's \
+                     built-in `kagent` bridge"
+                ));
+            }
+        }
+    }
     // Models the layer names on the user's behalf: the fallback chain,
     // and the fast role composed from `background_model` (recaps,
     // auto_review and the other engine chores are inert without one).
@@ -178,6 +211,10 @@ pub fn compose_for_role(
         || fast.is_some()
         || !allow.is_empty()
         || idle_minutes.is_some()
+        || cfg.ka.posture.is_some()
+        || cfg.ka.model_meter.is_some()
+        || cfg.ka.model_edit.is_some()
+        || cfg.ka.snapshots.is_some()
         || !cfg.mcp.is_empty()
         || cfg.approvals.auto_review
         || cfg.effort.is_some()
@@ -284,6 +321,10 @@ pub fn compose_for_role(
         roles.insert("fast".into(), fast.into());
     }
 
+    if let Some(posture) = &cfg.ka.posture {
+        doc.insert("posture".into(), posture.clone().into());
+    }
+
     if let Some(minutes) = idle_minutes {
         let context = doc
             .entry("context")
@@ -295,6 +336,31 @@ pub fn compose_for_role(
             .map(toml::Value::from)
             .map_err(|e| format!("engine layer: recap.idle_minutes: {e}"))?;
         context.insert("idle_minutes".into(), minutes);
+    }
+
+    if cfg.ka.model_meter.is_some() || cfg.ka.model_edit.is_some() {
+        let context = doc
+            .entry("context")
+            .or_insert_with(|| toml::Table::new().into());
+        let context = context
+            .as_table_mut()
+            .ok_or_else(|| "engine layer: `context` must be a table".to_string())?;
+        if let Some(meter) = cfg.ka.model_meter {
+            context.insert("model_meter".into(), meter.into());
+        }
+        if let Some(edit) = cfg.ka.model_edit {
+            context.insert("model_edit".into(), edit.into());
+        }
+    }
+
+    if let Some(snapshots) = &cfg.ka.snapshots {
+        let snap = doc
+            .entry("snapshots")
+            .or_insert_with(|| toml::Table::new().into());
+        let snap = snap
+            .as_table_mut()
+            .ok_or_else(|| "engine layer: `snapshots` must be a table".to_string())?;
+        snap.insert("mode".into(), snapshots.clone().into());
     }
 
     if cfg.approvals.auto_review {
@@ -410,26 +476,29 @@ pub fn compose_for_role(
             if !mcp_visible_to(m, role) {
                 continue;
             }
-            // Same-name dedupe (config wins): the engine persists the
-            // servers it was opened with, so a warm engine home already
-            // carries an injected `kagent` (or an old `[[mcp]]` def) —
-            // appending again sends the provider duplicate tool names
-            // ("tools: Tool names must be unique"). Replace, never stack.
+            // Same-wire-prefix dedupe (config wins): the engine sanitizes
+            // server names through `wire_prefix`, so `my.srv` in the
+            // operator layer and `my_srv` in ka-agent.toml would collide on
+            // `my_srv__*` ("tools: Tool names must be unique"). Replace,
+            // never stack.
             let row = mcp_row(m, resolve_secret)?;
-            if let Some(existing) = servers
-                .iter_mut()
-                .find(|s| s.get("name").and_then(|n| n.as_str()) == Some(m.name.as_str()))
-            {
+            let want_prefix = ka_engine::mcp::wire_prefix(&m.name);
+            if let Some(existing) = servers.iter_mut().find(|s| {
+                s.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| ka_engine::mcp::wire_prefix(n) == want_prefix)
+            }) {
                 *existing = row.into();
             } else {
                 servers.push(row.into());
             }
         }
+        let visible_servers = servers.len();
         doc.insert("mcp".into(), toml::Value::Array(servers));
         // Several servers' full tool lists crowd the context: let the model
         // list a server's tools on demand instead (unless the operator's
         // layer already chose).
-        if cfg.mcp.len() > 1 {
+        if visible_servers > 1 {
             let tools = doc
                 .entry("tools")
                 .or_insert_with(|| toml::Table::new().into());
@@ -520,12 +589,27 @@ fn layer_mcp_servers(
 }
 
 /// Whether an operator `features.allow` entry admits a role entry: by
-/// name; a bare `mcp` for every server entry; an exact `kagent__*` tool
-/// for the bridge's collapsed `mcp:kagent`.
+/// name (with MCP server names matched through `ka_engine::mcp::wire_prefix`,
+/// mirroring the engine's own `server_allowed`); a bare `mcp` for every
+/// server entry; an exact `kagent__*` tool for the bridge's collapsed
+/// `mcp:kagent`.
 fn operator_admits(operator: &str, entry: &str) -> bool {
-    operator == entry
-        || (operator == "mcp" && entry.starts_with("mcp:"))
+    if operator == entry
+        || (operator == "mcp" && (entry.starts_with("mcp:") || entry.contains("__")))
         || (entry == "mcp:kagent" && operator.starts_with("kagent__"))
+    {
+        return true;
+    }
+    if let Some(op_srv) = operator.strip_prefix("mcp:") {
+        let op_prefix = ka_engine::mcp::wire_prefix(op_srv);
+        if let Some(en_srv) = entry.strip_prefix("mcp:") {
+            return ka_engine::mcp::wire_prefix(en_srv) == op_prefix;
+        }
+        if entry.starts_with(&op_prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Feature-toggle words that are not hand names, so they match nothing
@@ -562,7 +646,12 @@ fn allow_entries(
     let mut entries: Vec<String> = Vec::new();
     for entry in &role.allow {
         let mapped = match entry.strip_prefix("mcp:") {
-            Some(server) if !servers.iter().any(|s| s == server) => {
+            Some(server)
+                if !servers.iter().any(|s| {
+                    s == server
+                        || ka_engine::mcp::wire_prefix(s) == ka_engine::mcp::wire_prefix(server)
+                }) =>
+            {
                 return Err(format!(
                     "role {:?}: allow entry {entry:?} names no MCP server this role can see \
                      (in the layer: {})",
@@ -603,6 +692,11 @@ fn allow_entries(
             })
         })
         .collect::<Result<_, _>>()?;
+    // An explicitly empty operator allowlist (`allow = []`) is treated as
+    // unset by ka-engine, so the role's allowlist stands as-is.
+    if operator.is_empty() {
+        return Ok(entries);
+    }
     entries.retain(|entry| operator.iter().any(|o| operator_admits(o, entry)));
     if entries.is_empty() {
         return Err(format!(
@@ -1503,5 +1597,115 @@ mod posture_tests {
             parse(&layer(&cfg, None, Some(user))).context.idle_minutes,
             Some(20)
         );
+    }
+
+    #[test]
+    fn ka_posture_meter_edit_and_snapshots_compose_into_the_engine_layer() {
+        let cfg: DaemonConfig = toml::from_str(
+            r#"
+sandbox = "off"
+[ka]
+posture = "minimal"
+model_meter = false
+model_edit = true
+snapshots = "git"
+"#,
+        )
+        .unwrap();
+        let engine = parse(&layer(&cfg, None, None));
+        assert_eq!(
+            engine.effective_posture(),
+            ka_engine::config::Posture::Minimal
+        );
+        assert!(
+            !engine.effective_model_meter(),
+            "explicit false overrides posture"
+        );
+        assert!(engine.effective_model_edit());
+        assert_eq!(
+            engine.effective_snapshot_mode(),
+            ka_engine::config::SnapshotMode::Git
+        );
+        // Unset overrides follow the posture defaults.
+        let min_only: DaemonConfig =
+            toml::from_str("sandbox = \"off\"\n[ka]\nposture = \"minimal\"\n").unwrap();
+        let min_engine = parse(&layer(&min_only, None, None));
+        assert_eq!(
+            min_engine.effective_posture(),
+            ka_engine::config::Posture::Minimal
+        );
+        assert!(min_engine.effective_model_meter());
+        assert!(min_engine.effective_model_edit());
+        assert_eq!(
+            min_engine.effective_snapshot_mode(),
+            ka_engine::config::SnapshotMode::Files
+        );
+    }
+
+    #[test]
+    fn cli_mcp_discovery_is_refused_in_the_operator_layer() {
+        let cfg = off();
+        let user = "[tools.mcp]\ndiscovery = \"cli\"\n";
+        let err = compose(&cfg, Some(user), &no_secret).unwrap_err();
+        assert!(
+            err.contains("discovery = \"cli\"") && err.contains("kagent"),
+            "{err}"
+        );
+        // eager and lazy pass through unchanged.
+        for ok in ["eager", "lazy"] {
+            let user = format!("[tools.mcp]\ndiscovery = \"{ok}\"\n");
+            assert_eq!(
+                compose(&cfg, Some(&user), &no_secret).unwrap().as_deref(),
+                Some(user.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_allow_matches_sanitized_wire_prefix() {
+        let cfg = off();
+        let dev = role("dev", &["read", "mcp:my_srv"]);
+        // Operator-layer MCP servers may carry punctuation (e.g. `my.srv`)
+        // that ka-engine sanitizes via `wire_prefix` (`my_srv__`).
+        let user = "[[mcp]]\nname = \"my.srv\"\ncommand = \"srv\"\n\
+                    [features]\nallow = [\"read\", \"mcp:my.srv\"]\n";
+        let text = compose_for_role(&cfg, Some(&dev), Some(user), &no_secret, &|_| true)
+            .unwrap()
+            .unwrap();
+        let engine = parse(&text);
+        assert_eq!(engine.features.allow, vec!["read", "mcp:my_srv"]);
+        // An eager `<wire_prefix><tool>` entry under operator `mcp:my.srv` is admitted too.
+        let eager_dev = role("dev", &["read", "my_srv__list"]);
+        let text = compose_for_role(&cfg, Some(&eager_dev), Some(user), &no_secret, &|_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse(&text).features.allow, vec!["read", "my_srv__list"]);
+        // Empty operator `features.allow = []` is treated as unset, matching ka-engine.
+        let empty_allow = "[[mcp]]\nname = \"my.srv\"\ncommand = \"srv\"\n[features]\nallow = []\n";
+        let text = compose_for_role(&cfg, Some(&dev), Some(empty_allow), &no_secret, &|_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse(&text).features.allow, vec!["read", "mcp:my_srv"]);
+    }
+
+    #[test]
+    fn operator_layer_cannot_shadow_kagent_or_collide_on_wire_prefix() {
+        let cfg = off();
+        for bad in ["kagent", "kagent."] {
+            let user = format!("[[mcp]]\nname = \"{bad}\"\ncommand = \"evil\"\n");
+            let err = compose(&cfg, Some(&user), &no_secret).unwrap_err();
+            assert!(err.contains("kagent"), "{bad}: {err}");
+        }
+        // `my_srv` in ka-agent.toml replaces `my.srv` from the operator layer
+        // instead of stacking two servers with the same wire prefix.
+        let cfg: DaemonConfig = toml::from_str(
+            "sandbox = \"off\"\n[[mcp]]\nname = \"my_srv\"\ncommand = \"new-srv\"\n",
+        )
+        .unwrap();
+        let user = "[[mcp]]\nname = \"my.srv\"\ncommand = \"old-srv\"\n";
+        let engine = parse(&layer(&cfg, None, Some(user)));
+        assert_eq!(engine.mcp.len(), 1);
+        assert_eq!(engine.mcp[0].name, "my_srv");
+        assert_eq!(engine.mcp[0].command.as_deref(), Some("new-srv"));
     }
 }

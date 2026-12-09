@@ -242,6 +242,38 @@
             "string",
             "null"
           ]
+        },
+        "model_edit": {
+          "default": null,
+          "description": "Expose the engine's append-only `context` hand (`inspect` / `drop` /\n`replace`, tool-pair safe, user messages untouched, automatic\nrollback on provider rejection). Unset follows the posture (`false`\nin `standard`, `true` in `minimal`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "model_meter": {
+          "default": null,
+          "description": "Append a wire-only one-line resource meter (`[ka] step N | ctx …`)\nto model-facing step boundaries (never persisted into the strand).\nUnset follows the posture (`false` in `standard`, `true` in `minimal`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "posture": {
+          "default": null,
+          "description": "Engine scaffolding posture: `standard` (default) or `minimal` (lean\ncore hands, wire-only resource meter, append-only `context` hand,\noverflow-only compaction, zero auto-pokes). Unset keeps `standard`\n(or what `engine_layer` sets).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshots": {
+          "default": null,
+          "description": "Engine `/undo` snapshot backend: `files` (per-file `edit`/`write`\njournal, default) or `git` (private-repo whole-tree snapshots per\nturn so `/undo` also reverts `bash` mutations). Unset keeps `files`\n(or what `engine_layer` sets).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -1113,7 +1145,11 @@
     "ka": {
       "$ref": "#/$defs/Ka",
       "default": {
-        "engine_layer": null
+        "engine_layer": null,
+        "model_edit": null,
+        "model_meter": null,
+        "posture": null,
+        "snapshots": null
       }
     },
     "language": {

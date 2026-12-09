@@ -85,6 +85,25 @@ pub struct Ka {
     /// Optional ka engine layer (ka's own strict `ka.toml` format), validated
     /// with `Config::parse_layer` by the worker.
     pub engine_layer: Option<PathBuf>,
+    /// Engine scaffolding posture: `standard` (default) or `minimal` (lean
+    /// core hands, wire-only resource meter, append-only `context` hand,
+    /// overflow-only compaction, zero auto-pokes). Unset keeps `standard`
+    /// (or what `engine_layer` sets).
+    pub posture: Option<String>,
+    /// Append a wire-only one-line resource meter (`[ka] step N | ctx …`)
+    /// to model-facing step boundaries (never persisted into the strand).
+    /// Unset follows the posture (`false` in `standard`, `true` in `minimal`).
+    pub model_meter: Option<bool>,
+    /// Expose the engine's append-only `context` hand (`inspect` / `drop` /
+    /// `replace`, tool-pair safe, user messages untouched, automatic
+    /// rollback on provider rejection). Unset follows the posture (`false`
+    /// in `standard`, `true` in `minimal`).
+    pub model_edit: Option<bool>,
+    /// Engine `/undo` snapshot backend: `files` (per-file `edit`/`write`
+    /// journal, default) or `git` (private-repo whole-tree snapshots per
+    /// turn so `/undo` also reverts `bash` mutations). Unset keeps `files`
+    /// (or what `engine_layer` sets).
+    pub snapshots: Option<String>,
 }
 
 /// The profile-wide engine feature baseline (`[tools]`): subtractive specs
@@ -1196,6 +1215,20 @@ impl DaemonConfig {
         if normalize_mode(&self.mode).is_none() {
             return Err(Error::Validate(unknown_mode(&self.mode)));
         }
+        if let Some(posture) = &self.ka.posture
+            && !matches!(posture.as_str(), "standard" | "minimal")
+        {
+            return Err(Error::Validate(format!(
+                "unknown ka.posture {posture:?} (standard | minimal)"
+            )));
+        }
+        if let Some(snapshots) = &self.ka.snapshots
+            && !matches!(snapshots.as_str(), "files" | "git")
+        {
+            return Err(Error::Validate(format!(
+                "unknown ka.snapshots {snapshots:?} (files | git)"
+            )));
+        }
         for h in &self.hooks {
             if !AGENT_HOOK_EVENTS.contains(&h.on.as_str())
                 && !ENGINE_HOOK_EVENTS.contains(&h.on.as_str())
@@ -1430,6 +1463,17 @@ impl DaemonConfig {
             let ws = self.workspace_path();
             // canonical when it exists; lexical fallback otherwise
             let ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+            if self.ka.snapshots.as_deref() == Some("git") {
+                let os_home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+                if ws.parent().is_none() || os_home.as_ref() == Some(&ws) {
+                    return Err(Error::Validate(format!(
+                        "workspace {} cannot use ka.snapshots = \"git\" — pick a subdirectory rather than / or $HOME",
+                        ws.display()
+                    )));
+                }
+            }
             for p in &protected {
                 let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
                 if ws == p || ws.starts_with(&p) || p.starts_with(&ws) {
@@ -1687,7 +1731,8 @@ impl DaemonConfig {
                 )));
             }
             for name in &role.allow {
-                if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+                if name.trim().is_empty() || name.chars().any(char::is_whitespace) || name == "mcp:"
+                {
                     return Err(Error::Validate(format!(
                         "role {:?}: allow entry {name:?} must be one exact tool name",
                         role.name
@@ -2649,5 +2694,27 @@ digest_time = "07:30"
         // The default role workspace lives under the data root.
         let default_ws = cfg.roles[1].workspace_path(std::path::Path::new("/data"));
         assert_eq!(default_ws, PathBuf::from("/data/roles/ops/workspace"));
+    }
+
+    #[test]
+    fn ka_engine_knobs_are_validated() {
+        let mut cfg = DaemonConfig::default();
+        assert!(cfg.validate().is_ok());
+        for ok in ["standard", "minimal"] {
+            cfg.ka.posture = Some(ok.into());
+            assert!(cfg.validate().is_ok(), "{ok}");
+        }
+        cfg.ka.posture = Some("vibes".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ka.posture"), "{err}");
+        cfg.ka.posture = None;
+
+        for ok in ["files", "git"] {
+            cfg.ka.snapshots = Some(ok.into());
+            assert!(cfg.validate().is_ok(), "{ok}");
+        }
+        cfg.ka.snapshots = Some("btrfs".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ka.snapshots"), "{err}");
     }
 }

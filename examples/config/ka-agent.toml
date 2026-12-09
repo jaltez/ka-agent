@@ -74,6 +74,20 @@ abort_secs = 900
 # Config::parse_layer by the worker. See examples/config/engine.toml.
 # The worker's security overlay is applied after it and always wins.
 # engine_layer = "~/.ka-agent/engine.toml"
+# Engine scaffolding posture: "standard" (default) or "minimal" (core hands
+# plus kagent/operator MCP, wire-only model meter, append-only context hand,
+# overflow-only compaction, zero auto-pokes).
+# posture = "minimal"
+# Wire-only resource meter appended to model-facing step boundaries (never
+# persisted to the strand). Omit to follow posture (true in minimal).
+# model_meter = true
+# Append-only `context` hand (inspect/drop/replace, tool-pair safe, auto
+# rollback on provider rejection). Omit to follow posture (true in minimal).
+# model_edit = true
+# Engine `/undo` snapshot backend: "files" (per-file journal, default) or
+# "git" (private whole-tree snapshots per turn so `/undo` also reverts bash
+# mutations; abandoned stores are reclaimed by `retention.strands_days`).
+# snapshots = "git"
 
 [telegram]
 # The Telegram channel. Enabling requires token_secret (a secret-store

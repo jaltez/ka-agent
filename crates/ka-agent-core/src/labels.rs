@@ -13,6 +13,7 @@ pub fn tool_label(tool: &str, detail: &str) -> String {
         "read" | "glob" | "grep" => "looking through files".into(),
         "write" | "edit" => format!("editing {}", file_name(detail)),
         "bash" => "running a command".into(),
+        "context" => "editing context".into(),
         "pathfinder" | "delegate" => "delegating research".into(),
         "scout" | "kagent__scout" => "scouting (read-only)".into(),
         "kagent__memory_propose" => "noting a memory".into(),
@@ -76,6 +77,7 @@ mod tests {
             "editing nested.md"
         );
         assert_eq!(tool_label("bash", "cargo build"), "running a command");
+        assert_eq!(tool_label("context", "inspect"), "editing context");
         assert_eq!(tool_label("pathfinder", "x"), "delegating research");
         assert_eq!(tool_label("delegate", "x"), "delegating research");
         assert_eq!(tool_label("scout", "x"), "scouting (read-only)");

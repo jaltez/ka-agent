@@ -428,6 +428,38 @@ pub static KEYS: &[KeySpec] = &[
         doc: "path to a ka engine layer (ka.toml) merged under ka-agent's own",
     },
     KeySpec {
+        path: "ka.posture",
+        kind: Kind::Enum(&["standard", "minimal"]),
+        default: "unset (standard)",
+        apply: Apply::Worker,
+        web: true,
+        doc: "engine posture: standard (default) or minimal (core hands, meter, context hand, overflow-only compact)",
+    },
+    KeySpec {
+        path: "ka.model_meter",
+        kind: Kind::Bool,
+        default: "unset (posture default)",
+        apply: Apply::Worker,
+        web: true,
+        doc: "append wire-only resource meter to model-facing step boundaries",
+    },
+    KeySpec {
+        path: "ka.model_edit",
+        kind: Kind::Bool,
+        default: "unset (posture default)",
+        apply: Apply::Worker,
+        web: true,
+        doc: "expose the engine's append-only context hand (inspect/drop/replace)",
+    },
+    KeySpec {
+        path: "ka.snapshots",
+        kind: Kind::Enum(&["files", "git"]),
+        default: "unset (files)",
+        apply: Apply::Worker,
+        web: true,
+        doc: "engine /undo snapshot backend: files (per-file) or git (private whole-tree store)",
+    },
+    KeySpec {
         path: "telegram.enabled",
         kind: Kind::Bool,
         default: "false",
@@ -1006,7 +1038,7 @@ mod tests {
         let fixture = toml::from_str::<DaemonConfig>(
             "workspace = \"/tmp/ws\"\nmodel = \"zai/glm-5.3\"\nfallback = [\"x\"]\nmode = \"free\"\ntimezone = \"Europe/Madrid\"\n\
              [budgets]\ndaily_usd = 5.0\ndaily_tokens = 100000\n\
-             [ka]\nengine_layer = \"/tmp/ka.toml\"\n\
+             [ka]\nengine_layer = \"/tmp/ka.toml\"\nposture = \"minimal\"\nmodel_meter = true\nmodel_edit = false\nsnapshots = \"git\"\n\
              [telegram]\nenabled = true\ntoken_secret = \"tg\"\nallow_user_ids = [1]\napi_base = \"http://x\"\nstream = false\n\
              [matrix]\nenabled = true\nhomeserver = \"http://h\"\nuser_id = \"@a:b\"\ntoken_secret = \"mx\"\n\
              [web]\nenabled = true\nport = 9000\n\

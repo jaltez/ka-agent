@@ -333,11 +333,15 @@ fn mode_word(mode: Mode) -> &'static str {
 ///   (`[checkpoint]`); a second restore authority is one too many.
 /// - `generate_image`: a paid API without a grant model.
 ///
+/// - `jobs`: bash auto-backgrounding is forced off (`background_after_ms = 0`),
+///   so background job handles have no place in a daemon-driven session.
+///
 /// `tool_search` stays on: it lists the tools the posture already admits.
 const OVERLAY_DISABLED_HANDS: &[&str] = &[
     "tool:remember",
     "tool:cron",
     "tool:monitor",
+    "tool:jobs",
     "tool:team",
     "tool:checkpoint",
     "tool:generate_image",
@@ -391,6 +395,7 @@ async fn open_engine(
     let mode = requested_mode.unwrap_or(Mode::Ask);
     cfg.mode = Some(mode);
     cfg.tools.bash.background_after_ms = Some(0);
+    enforce_readonly_snapshots(&mut cfg, mode);
     for spec in OVERLAY_DISABLED_HANDS {
         if !cfg.features.disable.iter().any(|s| s == spec) {
             cfg.features.disable.push((*spec).to_string());
@@ -497,6 +502,14 @@ async fn open_engine(
         }
     }
 
+    // Zero-schema CLI MCP mode expects the `ka` binary (`ka mcp tools|call`)
+    // to be callable from bash; Ka Agent runs no `ka` CLI and hosts its own
+    // `kagent` MCP bridge (`ka-agent __mcp`) in-process. Under `posture =
+    // "minimal"`, ka-engine defaults MCP discovery to `cli`, which would both
+    // skip spawning `kagent` and omit `"mcp"` from the posture allowlist — so
+    // the overlay always pins `eager` (or `lazy` when operator servers join).
+    enforce_mcp_discovery(&mut cfg);
+
     // ka-harness#1 (the duplicated `mcp` meta hand — "tools: Tool names
     // must be unique" on every provider turn) is fixed since 2d5ec38;
     // the `tool:mcp` hide we carried for the v0.4.1 pin was retired at
@@ -549,6 +562,32 @@ async fn open_engine(
         handle.commands,
         handle.events,
     ))
+}
+
+/// Read-only workers (including `run_scout` research children) cannot
+/// mutate files and must never open or race the parent's shared private
+/// git-snapshots repo (`<data>/git-snapshots/<encoded-cwd>`).
+fn enforce_readonly_snapshots(cfg: &mut ka_engine::Config, mode: Mode) {
+    if mode == Mode::Readonly
+        && cfg.effective_snapshot_mode() == ka_engine::config::SnapshotMode::Git
+    {
+        cfg.snapshots.mode = Some(ka_engine::config::SnapshotMode::Files);
+    }
+}
+
+/// Never let the worker run in `McpDiscovery::Cli` mode: Ka Agent has no
+/// `ka` CLI binary for bash to invoke, and its `kagent` MCP bridge must
+/// spawn in-process. Pinning `eager` (only `kagent`) or `lazy` (multiple
+/// servers) also causes `ka_engine::Config::effective_features_allow` under
+/// `posture = "minimal"` to include `"mcp"`, keeping `kagent__*` tools live.
+fn enforce_mcp_discovery(cfg: &mut ka_engine::Config) {
+    if cfg.effective_mcp_cli() {
+        cfg.tools.mcp.discovery = Some(if cfg.mcp.len() > 1 {
+            ka_engine::config::McpDiscovery::Lazy
+        } else {
+            ka_engine::config::McpDiscovery::Eager
+        });
+    }
 }
 
 /// The catalog the engine runs on: ka-dialect's runtime-aware merge —
@@ -824,5 +863,60 @@ mod tests {
         let parsed = ka_engine::features::parse_specs(&hands).unwrap();
         assert_eq!(parsed.len(), OVERLAY_DISABLED_HANDS.len());
         assert!(!hands.iter().any(|s| s == "tool:tool_search"));
+    }
+
+    /// Under `posture = "minimal"` (or an explicit `discovery = "cli"`),
+    /// the worker overlay pins `eager`/`lazy` so the in-process `kagent`
+    /// MCP bridge spawns and stays admitted by the posture allowlist.
+    #[test]
+    fn worker_overlay_replaces_cli_mcp_discovery_and_keeps_mcp_admitted() {
+        let mut min = ka_engine::Config::parse_layer("posture = \"minimal\"\n", "test").unwrap();
+        assert!(min.effective_mcp_cli());
+        enforce_mcp_discovery(&mut min);
+        assert_eq!(
+            min.effective_mcp_discovery(),
+            ka_engine::config::McpDiscovery::Eager
+        );
+        assert!(
+            min.effective_features_allow().iter().any(|s| s == "mcp"),
+            "minimal posture keeps mcp hands admitted once discovery is eager/lazy"
+        );
+        // With more than one MCP server (kagent + an operator server), lazy wins.
+        let mut multi = ka_engine::Config::parse_layer(
+            "posture = \"minimal\"\n\
+             [[mcp]]\nname = \"kagent\"\ncommand = \"ka-agent\"\n\
+             [[mcp]]\nname = \"github\"\ncommand = \"gh-mcp\"\n",
+            "test",
+        )
+        .unwrap();
+        enforce_mcp_discovery(&mut multi);
+        assert_eq!(
+            multi.effective_mcp_discovery(),
+            ka_engine::config::McpDiscovery::Lazy
+        );
+        // An explicit `discovery = "cli"` in a raw layer is overridden too.
+        let mut raw_cli =
+            ka_engine::Config::parse_layer("[tools.mcp]\ndiscovery = \"cli\"\n", "test").unwrap();
+        enforce_mcp_discovery(&mut raw_cli);
+        assert!(!raw_cli.effective_mcp_cli());
+    }
+
+    #[test]
+    fn readonly_workers_never_activate_git_snapshots() {
+        let mut cfg =
+            ka_engine::Config::parse_layer("[snapshots]\nmode = \"git\"\n", "test").unwrap();
+        enforce_readonly_snapshots(&mut cfg, Mode::Readonly);
+        assert_eq!(
+            cfg.effective_snapshot_mode(),
+            ka_engine::config::SnapshotMode::Files
+        );
+        // Writable modes keep git snapshots.
+        let mut writable =
+            ka_engine::Config::parse_layer("[snapshots]\nmode = \"git\"\n", "test").unwrap();
+        enforce_readonly_snapshots(&mut writable, Mode::Ask);
+        assert_eq!(
+            writable.effective_snapshot_mode(),
+            ka_engine::config::SnapshotMode::Git
+        );
     }
 }
