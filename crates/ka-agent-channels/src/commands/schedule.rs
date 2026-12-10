@@ -5,8 +5,8 @@ use super::{CmdFuture, Ctx, Outcome};
 use ka_agent_core::ids::short_id;
 use ka_agent_runtime::Runtime;
 
-/// The cadence column of `/reminders` and `/cron list`.
-fn cadence(spec: Option<&ka_agent_core::CronSpec>) -> String {
+/// The cadence column of `/reminders`, `/cron list` and `/watch`.
+pub(super) fn cadence(spec: Option<&ka_agent_core::CronSpec>) -> String {
     match spec {
         Some(s) if s.at_local.is_some() => {
             format!(
@@ -53,13 +53,22 @@ pub fn cron_list_text(tasks: &[ka_agent_core::Task], now: &jiff::Zoned) -> Strin
                 .filter(|s| !s.tools.is_empty())
                 .map(|s| format!(" tools=[{}]", s.tools.join(",")))
                 .unwrap_or_default();
+            // A watcher is a cron by storage, not by nature: say which.
+            let kind = if spec.as_ref().is_some_and(|s| s.mode.is_shell_watch()) {
+                " watcher (no model)"
+            } else if spec.as_ref().is_some_and(|s| s.gate_must_print) {
+                " wake-watch"
+            } else {
+                ""
+            };
             format!(
-                "[{}] {} {} {} role={}{}{}",
+                "[{}] {} {} {} role={}{}{}{}",
                 short_id(t.id.as_str()),
                 cadence(spec.as_ref()),
                 next,
                 text,
                 role,
+                kind,
                 tools,
                 paused
             )
@@ -68,27 +77,41 @@ pub fn cron_list_text(tasks: &[ka_agent_core::Task], now: &jiff::Zoned) -> Strin
         .join("\n")
 }
 
-/// `/cron add …` → reply text. Shared by the router and the console.
+/// Whether a gate — a shell command — may be created here: only the
+/// operator's, and only from a local surface (the web panel is a subject's
+/// surface too). Shared by `/cron add` and `/watch schedule`.
+pub(super) fn gate_allowed(source: &str, who: &ka_agent_core::Principal) -> bool {
+    who.role == ka_agent_core::ADMIN_ROLE && ka_agent_core::is_local_source(source)
+}
+
+/// What a refused gate says, in the vocabulary of the command refusing it
+/// (`cron`, `watch`). A refusal starts with `!`, so a surface can tell it
+/// from a creation.
+pub(super) fn gate_refused(area: &str) -> String {
+    format!(
+        "! [{area}] a gate is a shell command only the operator can add, from the terminal, CLI \
+         or web panel"
+    )
+}
+
+/// `/cron add …` → reply text, as the terminal's own console asks it.
 pub fn cron_add(runtime: &Runtime, args: &str) -> String {
     cron_add_for(
         runtime,
         args,
-        "operator",
+        "console",
         &ka_agent_core::Principal::operator(),
-        true,
     )
 }
 
-/// Shared by `/cron add` and `ka-agent cron add`. `allow_gate` false is the
-/// remote-source path (a gate is a shell command only the operator's own
-/// surface may create). `role` is the creator's role: the job fires in
-/// that role's session and may narrow (never widen) its toolset.
+/// Shared by `/cron add` and `ka-agent cron add`. A gate is a shell
+/// command: [`gate_allowed`] decides. `who` is the creator: the job fires
+/// in that role's session and may narrow (never widen) its toolset.
 pub fn cron_add_for(
     runtime: &Runtime,
     args: &str,
     source: &str,
     who: &ka_agent_core::Principal,
-    allow_gate: bool,
 ) -> String {
     let role = who.role.as_str();
     let now = runtime.now_zoned();
@@ -96,20 +119,20 @@ pub fn cron_add_for(
     // the schedule words parse exactly as before.
     let (args, gate) = match split_gate(args) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return format!("! [cron] {e}"),
     };
-    if gate.is_some() && !allow_gate {
-        return "gates can only be added from the terminal, CLI or web panel".to_string();
+    if gate.is_some() && !gate_allowed(source, who) {
+        return gate_refused("cron");
     }
     let (args, tools) = match split_tools(&args) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(e) => return format!("! [cron] {e}"),
     };
     let words: Vec<&str> = args.split_whitespace().collect();
     let (mut spec, first_at) = match ka_agent_core::CronSpec::from_words(&words, source, &now) {
         Ok(v) => v,
         Err(e) if e.starts_with("usage:") => return cron_add_usage(),
-        Err(e) => return e,
+        Err(e) => return format!("! [cron] {e}"),
     };
     spec.gate = gate;
     if !tools.is_empty() {
@@ -122,11 +145,22 @@ pub fn cron_add_for(
         spec.role = Some(role.to_string());
     }
     match runtime.add_cron(spec, first_at, who) {
-        Ok(id) => format!(
-            "cron {} scheduled — {}",
-            short_id(id.as_str()),
-            ka_agent_core::when::describe(first_at, &now)
-        ),
+        Ok(id) => {
+            let mut reply = format!(
+                "cron {} scheduled — {}",
+                short_id(id.as_str()),
+                ka_agent_core::when::describe(first_at, &now)
+            );
+            // A first fire inside quiet hours waits for them to end: say
+            // so now, not hours later when nothing ran.
+            if let Some(until) = runtime.quiet_hours_hold(first_at) {
+                reply.push_str(&format!(
+                    " — held until {} by quiet hours",
+                    ka_agent_core::when::describe(until, &now)
+                ));
+            }
+            reply
+        }
         Err(e) => format!("! [cron] {e}"),
     }
 }
@@ -199,11 +233,12 @@ async fn cancel_by_prefix(runtime: &Runtime, username: &str, prefix: &str) -> Ou
             Outcome::Reply(format!("cancelled: {title}"))
         }
         Ok(ka_agent_runtime::CancelOutcome::NotFound) => {
-            Outcome::Reply(format!("no scheduled task matches {prefix:?}"))
+            Outcome::Reply(format!("! [cancel] no scheduled task matches {prefix:?}"))
         }
-        Ok(ka_agent_runtime::CancelOutcome::Ambiguous(ids)) => {
-            Outcome::Reply(format!("ambiguous — matches: {}", ids.join(", ")))
-        }
+        Ok(ka_agent_runtime::CancelOutcome::Ambiguous(ids)) => Outcome::Reply(format!(
+            "! [cancel] ambiguous — matches: {}",
+            ids.join(", ")
+        )),
         Err(e) => Outcome::Reply(format!("! [cancel] {e}")),
     }
 }
@@ -222,6 +257,11 @@ pub(super) fn run_remind<'a>(ctx: Ctx<'a>) -> CmdFuture<'a> {
                 return Outcome::Reply("usage: /remind rm <id>".into());
             }
             return cancel_by_prefix(runtime, &ctx.principal.username, &prefix).await;
+        }
+        if words.first().is_some_and(|w| *w == "every") {
+            return Outcome::Reply(
+                "! [remind] /remind is for one notification — a repeating job is /cron add every <duration> <text>".into(),
+            );
         }
         // Leading `in` is grammar ("in 2h30m"), not part of the text.
         let now = runtime.now_zoned();
@@ -266,10 +306,28 @@ pub(super) fn run_reminders<'a>(ctx: Ctx<'a>) -> CmdFuture<'a> {
                             .map(|at| ka_agent_core::when::describe(at, &now))
                             .unwrap_or_else(|| "-".to_string());
                         let text: String = t.title.chars().take(50).collect();
+                        // A row left `interrupted` (paused, or a crash
+                        // mid-fire) fires again only once it is resumed.
+                        let paused = if t.status == ka_agent_core::TaskStatus::Interrupted {
+                            " [paused]"
+                        } else {
+                            ""
+                        };
+                        // A watcher is a cron by storage, not by nature.
+                        let watcher = if t.kind == "cron"
+                            && spec
+                                .as_ref()
+                                .is_some_and(|s| s.mode.is_shell_watch() || s.gate_must_print)
+                        {
+                            " (watcher)"
+                        } else {
+                            ""
+                        };
                         format!(
-                            "[{}] {} {} {}",
+                            "[{}] {}{} {} {}{watcher}",
                             short_id(t.id.as_str()),
                             cadence(spec.as_ref()),
+                            paused,
                             next,
                             text
                         )
@@ -293,10 +351,7 @@ pub(super) fn run_cron<'a>(ctx: Ctx<'a>) -> CmdFuture<'a> {
                 Err(e) => format!("! [cron] {e}"),
             },
             other => match other.split_once(' ') {
-                Some(("add", args)) => {
-                    let local = ka_agent_core::is_local_source(ctx.source);
-                    cron_add_for(runtime, args, ctx.source, &ctx.principal, local)
-                }
+                Some(("add", args)) => cron_add_for(runtime, args, ctx.source, &ctx.principal),
                 Some(("rm", id)) => {
                     return cancel_by_prefix(runtime, &ctx.principal.username, id).await;
                 }
@@ -335,14 +390,22 @@ async fn calendar_command(
         .to_string();
     match verb {
         "add" if !arg.is_empty() => {
-            // HTTP sources need an explicit grant; create nothing without it.
+            // A private conversation may schedule nothing that outlives it.
+            if runtime.session_private_for(who) {
+                return Outcome::Reply(
+                    "! [calendar] this is a private conversation — nothing it schedules may outlive it; /new first".into(),
+                );
+            }
+            // The source is checked before anything is replaced.
             if arg.starts_with("http://") || arg.starts_with("https://") {
                 let host = url::Url::parse(arg)
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_default();
                 if host.is_empty() {
-                    return Outcome::Reply(format!("bad url {arg:?}"));
+                    return Outcome::Reply(format!(
+                        "! [calendar] bad url {arg:?} — use a full http(s) address or a file path"
+                    ));
                 }
                 let scope = format!("http:get:{host}");
                 let granted = crate::grants::Grants::load(runtime.store())
@@ -350,24 +413,15 @@ async fn calendar_command(
                     .unwrap_or(false);
                 if !granted {
                     return Outcome::Reply(format!(
-                        "needs a grant first — on your computer run: ka-agent grant add {scope}"
+                        "! [calendar] needs a grant first — on your computer run: ka-agent grant \
+                         add {scope}"
                     ));
                 }
-            }
-            // One digest at a time: replace the previous calendar cron.
-            if let Ok(rows) = runtime.list_crons() {
-                for t in rows {
-                    let is_calendar = t
-                        .payload
-                        .as_deref()
-                        .and_then(ka_agent_core::CronSpec::from_payload)
-                        .is_some_and(|s| {
-                            s.mode == ka_agent_core::CronMode::NoAgent("calendar".into())
-                        });
-                    if is_calendar {
-                        let _ = runtime.cancel_scheduled(t.id.as_str());
-                    }
-                }
+            } else if !std::path::Path::new(arg).exists() {
+                return Outcome::Reply(format!(
+                    "! [calendar] no such file: {arg} — the digest reads an .ics file or \
+                     directory on this machine"
+                ));
             }
             let Some((hh, mm)) = ka_agent_core::when::parse_hhmm(&digest_time) else {
                 return Outcome::Reply(format!(
@@ -387,19 +441,39 @@ async fn calendar_command(
                 role: None,
                 username: None,
                 tools: Vec::new(),
+                gate_must_print: false,
             };
             spec.username = Some(who.username.clone());
             let first_at =
                 ka_agent_core::when::next_local(hh, mm, &ka_agent_core::when::DayRule::Daily, &now);
             match runtime.add_cron(spec, first_at, who) {
-                Ok(_) => Outcome::Reply(format!(
-                    "calendar digest daily at {digest_time} ({tz_name})"
-                )),
+                Ok(id) => {
+                    // One digest at a time: the caller's earlier calendar
+                    // cron gives way — only now that the new one exists.
+                    if let Ok(rows) = runtime.list_crons_for_user(&who.username) {
+                        for t in rows {
+                            let is_calendar = t.id != id
+                                && t.payload
+                                    .as_deref()
+                                    .and_then(ka_agent_core::CronSpec::from_payload)
+                                    .is_some_and(|s| {
+                                        s.mode == ka_agent_core::CronMode::NoAgent("calendar".into())
+                                    });
+                            if is_calendar {
+                                let _ = runtime
+                                    .cancel_scheduled_for(&who.username, t.id.as_str());
+                            }
+                        }
+                    }
+                    Outcome::Reply(format!(
+                        "calendar digest daily at {digest_time} ({tz_name}) — /calendar today renders it now"
+                    ))
+                }
                 Err(e) => Outcome::Reply(format!("! [calendar] {e}")),
             }
         }
         "today" => {
-            let configured = runtime.list_crons().ok().and_then(|rows| {
+            let configured = runtime.list_crons_for_user(&who.username).ok().and_then(|rows| {
                 rows.iter().find_map(|t| {
                     ka_agent_core::CronSpec::from_payload(t.payload.as_deref()?)
                         .filter(|s| s.mode == ka_agent_core::CronMode::NoAgent("calendar".into()))
@@ -411,11 +485,13 @@ async fn calendar_command(
                     Err(e) => Outcome::Reply(format!("! [calendar] {e}")),
                 },
                 None => Outcome::Reply(
-                    "no calendar configured (use /calendar add <url-or-path>)".into(),
+                    "! [calendar] no calendar configured (use /calendar add <url-or-path>)".into(),
                 ),
             }
         }
-        _ => Outcome::Reply("usage: /calendar add <url-or-path> · /calendar today".into()),
+        _ => Outcome::Reply(
+            "usage: /calendar add <url-or-path> · /calendar today · /cron rm <id> removes the digest".into(),
+        ),
     }
 }
 
@@ -439,6 +515,7 @@ mod tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         let weekly = ka_agent_core::CronSpec {
             weekdays: vec![0],
@@ -447,6 +524,7 @@ mod tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
             at_local: Some("09:00".into()),
             ..anchored.clone()
         };

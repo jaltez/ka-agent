@@ -199,18 +199,12 @@ pub(crate) enum Command {
     Cron {
         #[command(subcommand)]
         action: Option<CronAction>,
-        /// Machine-readable output (`list`, `runs`).
-        #[arg(long, global = true)]
-        json: bool,
     },
-    /// Inbound triggers: list, set the memory scope.
+    /// Watches: a webhook, a schedule outside your chat, or a command on a schedule.
     #[command(hide = true)]
-    Trigger {
+    Watch {
         #[command(subcommand)]
-        action: Option<TriggerAction>,
-        /// Machine-readable output (`list`).
-        #[arg(long, global = true)]
-        json: bool,
+        action: Option<WatchAction>,
     },
     /// Pending approvals: list, allow (`y <id>`) or deny (`n <id>`).
     Approvals {
@@ -433,7 +427,11 @@ pub(crate) enum UpdateAction {
 #[derive(clap::Subcommand)]
 pub(crate) enum CronAction {
     /// Live crons, next fire first.
-    List,
+    List {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// `add every weekday at 9 standup notes` · `add in 2h check the build`.
     Add {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -448,15 +446,96 @@ pub(crate) enum CronAction {
     /// Fire now (then again on schedule).
     Run { id: String },
     /// What happened on its last fires.
-    Runs { id: String },
+    Runs {
+        id: String,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
-pub(crate) enum TriggerAction {
-    /// Live triggers, next fire first.
-    List,
+pub(crate) enum WatchAction {
+    /// Live watches, next fire first: shell watchers, then triggers.
+    List {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// `add webhook <hook-path> <prompt…>`, `add schedule <every …> <prompt…>`, or `add watcher <when> <name> -- <command>`.
+    Add {
+        #[command(subcommand)]
+        kind: WatchAdd,
+    },
+    /// Remove one (id or its tail).
+    Rm { id: String },
+    /// Pause one (a webhook keeps collecting its deliveries).
+    Pause { id: String },
+    /// Resume at its next occurrence.
+    Resume { id: String },
+    /// Fire now (then again on schedule); a webhook fires when something POSTs to it.
+    Run { id: String },
+    /// What happened on its last fires.
+    Runs {
+        id: String,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// `scope <id> automation|creator`; webhook only, creator is opt-in.
     Scope { id: String, scope: String },
+}
+
+/// What `ka-agent watch add` creates.
+#[derive(clap::Subcommand)]
+pub(crate) enum WatchAdd {
+    /// Each POST to /api/hook/<hook-path> starts a turn.
+    Webhook {
+        /// Path under /api/hook/ (letters, digits, `-`, `_`, `/`), e.g. `ci/ping`.
+        hook_path: String,
+        /// What the agent does with each delivery; the body is appended to it.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        /// Secret-store name the bearer token must match (default `trigger.<hook-path>`).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Regular expression the body must match; a non-match is ignored, not an error.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Largest body accepted, in KiB (16 by default, 64 at most).
+        #[arg(long)]
+        max_body_kib: Option<u64>,
+        /// Tools the turn may use, comma-separated (the role can only narrow them).
+        #[arg(long)]
+        tools: Option<String>,
+        /// Let a cheap no-tool pass decide first whether a delivery is worth a turn.
+        #[arg(long)]
+        preflight: bool,
+    },
+    /// The /cron grammar, run outside your chat with machine memory only.
+    Schedule {
+        /// e.g. `every weekday at 9 check the build`.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// Skip the occurrence unless this shell command exits 0.
+        #[arg(long)]
+        gate: Option<String>,
+        /// Tools the turn may use, comma-separated (the role can only narrow them).
+        #[arg(long)]
+        tools: Option<String>,
+    },
+    /// A command on a schedule with no model; it speaks only when it prints.
+    Watcher {
+        /// The schedule and the watcher's name, e.g. `every 5m build`.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// Ask the model when the command prints, instead of you.
+        #[arg(long)]
+        wake: bool,
+        /// The command, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -939,7 +1018,7 @@ pub(crate) enum SkillsAction {
 /// The footer of `ka-agent --help`: the commands kept out of the main list
 /// (they all work; `ka-agent <command> --help` explains each).
 const ADVANCED_HELP: &str = "\
-More commands: notify hooks persona usage memory trigger mcp import logs briefing
+More commands: notify hooks persona usage memory watch mcp import logs briefing
                run restart pair models key secret identity grant plugin
                skills backup restore transcript export purge completions
                — `ka-agent <command> --help`";

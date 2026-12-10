@@ -22,6 +22,9 @@ use crate::tools::{self, ToolCtx};
 /// status answer): it is no bus envelope, so it takes no sequence number.
 const CLIENT_SEQ: u64 = 0;
 
+/// How many turns `history` answers with at most.
+const HISTORY_MAX: usize = 100;
+
 /// Where a line said on a stream comes from.
 const CONSOLE: &str = "console";
 
@@ -89,6 +92,12 @@ impl OpCtx {
 pub async fn run(ctx: &OpCtx, req: &Value) -> Value {
     let text = |name: &str| req.get(name).and_then(|v| v.as_str()).unwrap_or_default();
     let flag = |name: &str| req.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
+    let number = |name: &str, default: usize| {
+        req.get(name)
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(default)
+    };
     match req.get("op").and_then(|o| o.as_str()).unwrap_or_default() {
         "status" => status(ctx),
         "shutdown" => shutdown(ctx),
@@ -96,6 +105,8 @@ pub async fn run(ctx: &OpCtx, req: &Value) -> Value {
         "command" => command(ctx, text("text")).await,
         "notify" => notify(ctx, text("text")),
         "ask" => ask(ctx, text("text"), flag("background"), flag("wait")).await,
+        "say" => said(ctx, text("text")).await,
+        "history" => history(ctx, number("limit", 20)),
         "tool_list" => tool_list(ctx, text("user")).await,
         "tool_call" => {
             let args = req.get("args").cloned().unwrap_or(Value::Null);
@@ -164,35 +175,104 @@ pub async fn command(ctx: &OpCtx, text: &str) -> Value {
     }
 }
 
-/// A line said on a stream: a router command answers this client, anything
-/// else goes to the model as a console message. The envelope for this client
-/// alone, when it has one.
-pub async fn say(ctx: &OpCtx, text: &str) -> Option<Envelope> {
-    match commands::route(&ctx.runtime, CONSOLE, text).await {
-        Outcome::Reply(text) => Some(Envelope::new(CLIENT_SEQ, AgentEvent::Reply { text })),
-        Outcome::Silent => None,
+/// One line as typed, as `source` for the context's actor.
+enum Line {
+    /// The router answered this client alone.
+    Reply(String),
+    /// A command that says nothing.
+    Silent,
+    /// A message to the model: its text with the `@references` expanded,
+    /// and those references.
+    Message {
+        text: String,
+        refs: Vec<refs::RefSource>,
+    },
+}
+
+async fn line(ctx: &OpCtx, source: &str, text: &str) -> Line {
+    match commands::route(&ctx.runtime, source, text).await {
+        Outcome::Reply(reply) => Line::Reply(reply),
+        Outcome::Silent => Line::Silent,
         Outcome::NotACommand => {
-            let expanded = refs::expand_operator(
+            let (text, refs) = refs::expand(
                 &ctx.store,
-                &ctx.runtime.workspace_for(&Principal::operator()),
+                &ctx.runtime.workspace_for(&ctx.actor),
+                &ctx.actor,
                 text,
             )
             .await;
-            ctx.runtime
-                .handle_message(&expanded, CONSOLE)
-                .await
-                .err()
-                .map(|e| {
-                    Envelope::new(
-                        CLIENT_SEQ,
-                        AgentEvent::Error {
-                            class: "internal".into(),
-                            message: e.to_string(),
-                            retryable: false,
-                        },
-                    )
-                })
+            Line::Message { text, refs }
         }
+    }
+}
+
+/// A line said on a terminal stream, from `console`: a router command
+/// answers this client, anything else goes to the model. The envelope for
+/// this client alone, when it has one.
+pub async fn say(ctx: &OpCtx, text: &str) -> Option<Envelope> {
+    match line(ctx, CONSOLE, text).await {
+        Line::Reply(text) => Some(Envelope::new(CLIENT_SEQ, AgentEvent::Reply { text })),
+        Line::Silent => None,
+        Line::Message { text, refs: _ } => ctx
+            .runtime
+            .handle_message(&text, CONSOLE)
+            .await
+            .err()
+            .map(|e| {
+                Envelope::new(
+                    CLIENT_SEQ,
+                    AgentEvent::Error {
+                        class: "internal".into(),
+                        message: e.to_string(),
+                        retryable: false,
+                    },
+                )
+            }),
+    }
+}
+
+/// `say`: one line as typed, from the context's source. A router command's
+/// reply, or `ok` once the model has the message, its references staged for
+/// the turn that submits them.
+pub async fn said(ctx: &OpCtx, text: &str) -> Value {
+    if text.trim().is_empty() {
+        return json!({"error": "say needs a text"});
+    }
+    match line(ctx, &ctx.source, text).await {
+        Line::Reply(reply) => json!({"ok": true, "reply": reply}),
+        Line::Silent => json!({"ok": true, "reply": ""}),
+        Line::Message { text, refs } => {
+            refs::stage_sources(&ctx.store, &ctx.source, &refs);
+            match ctx.runtime.handle_message(&text, &ctx.source).await {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"error": e.to_string()}),
+            }
+        }
+    }
+}
+
+/// `history`: the actor's last turns, oldest first — what a chat shows on
+/// arrival. The newest `limit` turns, `HISTORY_MAX` at most.
+pub fn history(ctx: &OpCtx, limit: usize) -> Value {
+    match ctx
+        .runtime
+        .recent_turns(limit.clamp(1, HISTORY_MAX), 0, &ctx.actor)
+    {
+        Ok(turns) => json!({
+            "ok": true,
+            "turns": turns
+                .iter()
+                .rev()
+                .map(|(turn, answer)| json!({
+                    "id": turn.id.as_str(),
+                    "inbound": turn.inbound_text,
+                    "answer": answer,
+                    "created_ms": turn.created_ms,
+                    "stop": turn.stop,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Err(e) => json!({"error": e.to_string()}),
     }
 }
 

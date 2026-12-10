@@ -48,6 +48,15 @@ is implemented.
 - Adaptation: `/watch add every 5m <name> -- <command>` creates a cron whose spec text is the command and whose mode is `CronMode::NoAgent("shell")` — a new kind beside `"calendar"` (`crates/ka-agent-core/src/task.rs:130`, calendar reference at `:370`), dispatched through the registered no-agent handler (`crates/ka-agent-runtime/src/runtime/scheduler.rs:393`, `set_no_agent_handler` at `:624`). The handler runs the command with `run_gate`'s exact bounded-exec shape (`sh -c`, workspace cwd, stdin null — `scheduler.rs:654`): exit 0 with empty stdout = silent (re-arm, zero tokens, the `GateOutcome::Skip` shape); non-empty stdout = `⏰ watch <name>: <first lines>` Notice, no model; non-zero exit = the notice plus a failed run row. `--wake` creates a gated Agent cron instead — the existing `--if` machinery already wakes the agent with `<gate-output>` appended and skips silently when empty (`split_gate`, `crates/ka-agent-channels/src/commands/schedule.rs:96`; `spec.gate`, `task.rs:209-213`; `scheduler.rs:316-371`). `/watch [list|rm|pause|resume]` mirrors `/cron` (`schedule.rs:220`). Grants and sandbox rules apply as for any exec. Contract: extend `docs/contract/cron-and-refs.md` with the `shell` no-agent kind.
 - Acceptance: a watcher on a printing command emits the `⏰` notice and records a run; on `exit 0` with no output the occurrence re-arms with no event, no token, no run row; `/watch list` shows name + next fire like `/cron list`.
 - Priority: P0 · effort M · risk 1
+- As built (2026-12): `/watch every <when> <name> -- <command>` (an `add`
+  word is accepted too) is the built-in `no_agent` kind `shell`, run by
+  the scheduler with the gate's bounded exec; `--wake` is an agent cron
+  with `gate = <command>` and `gate_must_print: true`; `/watch` lists
+  watchers and triggers alike, and `/watch rm|pause|resume|run|runs` covers
+  both. The shell has the same surface — `ka-agent watch add watcher
+  <when> <name> [--wake] -- <command>`, beside the webhook and schedule
+  commands (`ka-agent trigger` is renamed `ka-agent watch`). The contract is
+  `docs/contract/cron-and-refs.md`.
 
 ### 2 Vision inbound: photo → model image
 - Research basis: Hermes #13065 — routing every image through an auxiliary vision model adds latency, cost, and information loss ("text description ≠ seeing the image"); users on vision-capable main models want native image input (https://github.com/NousResearch/hermes-agent/issues/13065). First-hand: the 87-use-cases operator diagnoses a Termux bug by sending a screenshot to the agent (https://www.reddit.com/r/openclaw/comments/1sjr3ep/my_87_use_cases_for_openclaw_they_became_more/).

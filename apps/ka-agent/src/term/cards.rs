@@ -37,7 +37,7 @@ pub fn lines(env: &Envelope) -> Vec<String> {
             // deny` triple; any other ask (MCP elicitation) has its own
             // options, where `y` takes the first and `n` declines.
             let hint = if is_permission_ask(options) {
-                "└ y allow · n deny · s allow for this session"
+                "└ y allow · n deny · s allow for this session · a always"
             } else {
                 "└ y accept the first option · n decline"
             };

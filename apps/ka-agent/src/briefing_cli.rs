@@ -31,6 +31,13 @@ pub fn briefing_action(action: Option<BriefingAction>) -> ExitCode {
     let running = crate::admin::is_running(&paths);
     match action {
         None => match briefing::find(&store) {
+            Ok(Some(t)) if t.status == ka_agent_core::TaskStatus::Interrupted => {
+                println!(
+                    "daily briefing paused — `ka-agent cron resume {}` re-arms it",
+                    ka_agent_core::ids::short_id(t.id.as_str())
+                );
+                ExitCode::SUCCESS
+            }
             Ok(Some(t)) => {
                 let at = t.scheduled_at_ms.unwrap_or(0);
                 println!(

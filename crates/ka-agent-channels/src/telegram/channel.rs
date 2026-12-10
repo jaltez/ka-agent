@@ -380,8 +380,17 @@ impl TelegramChannel {
                 eprintln!("telegram: persist chat id: {e}");
             }
         }
-        let pending =
-            std::mem::take(&mut *self.undelivered.lock().unwrap_or_else(|e| e.into_inner()));
+        // Chunks recovered while no chat was known are the operator's:
+        // they wait for an administrator's chat, never a member's.
+        let admin = self
+            .runtime
+            .principal_for_source(&format!("telegram:{uid}"))
+            .is_some_and(|p| p.is_admin());
+        let pending = if admin {
+            std::mem::take(&mut *self.undelivered.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Vec::new()
+        };
         if !pending.is_empty() {
             self.deliver_recovered(&surface.client, chat_id, pending)
                 .await;
@@ -417,7 +426,7 @@ impl TelegramChannel {
     /// one poll interval instead of silence until the next restart.
     /// Same scope as the startup drain: the operator's latest session.
     async fn retry_failed_chunks(&self, client: &TelegramClient, surface: &Arc<SurfaceInner>) {
-        let Some(chat) = surface.chat() else {
+        let Some(chat) = surface.admin_chat() else {
             return;
         };
         let Ok(Some(session)) = self
@@ -1121,22 +1130,19 @@ impl TelegramChannel {
         }
         let full = {
             let cards = surface.cards.lock().unwrap_or_else(|e| e.into_inner());
-            cards
-                .get(short)
-                .map(|(full, _, _)| full.clone())
-                .or_else(|| {
-                    // fallback: suffix match against pending approvals
-                    self.runtime
-                        .session_id_for(&who)
-                        .and_then(|sid| self.store.pending_approvals(&sid).ok())
-                        .and_then(|pending| {
-                            pending
-                                .into_iter()
-                                .map(|a| a.id)
-                                .find(|id| id.as_str().ends_with(short))
-                                .map(|id| id.as_str().to_string())
-                        })
-                })
+            cards.get(short).map(|card| card.full.clone()).or_else(|| {
+                // fallback: suffix match against pending approvals
+                self.runtime
+                    .session_id_for(&who)
+                    .and_then(|sid| self.store.pending_approvals(&sid).ok())
+                    .and_then(|pending| {
+                        pending
+                            .into_iter()
+                            .map(|a| a.id)
+                            .find(|id| id.as_str().ends_with(short))
+                            .map(|id| id.as_str().to_string())
+                    })
+            })
         };
         let Some(full) = full else {
             return CallbackReply::toast("expired");
@@ -1258,12 +1264,16 @@ impl TelegramChannel {
         chat_id: i64,
         surface: &Arc<SurfaceInner>,
     ) {
-        let drained: Vec<TrackedMsg> = surface
-            .tracked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
+        // Only this chat's messages go; what the surface tracks for other
+        // senders is not theirs to clean.
+        let drained: Vec<TrackedMsg> = {
+            let mut tracked = surface.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            let all: Vec<TrackedMsg> = tracked.drain(..).collect();
+            let (drained, kept): (Vec<TrackedMsg>, Vec<TrackedMsg>) =
+                all.into_iter().partition(|m| m.chat == chat_id);
+            tracked.extend(kept);
+            drained
+        };
         if drained.is_empty() {
             let _ = client
                 .send_message(chat_id, "nothing to clean up", None)

@@ -15,6 +15,11 @@ pub struct QueueItem {
     pub enqueued_ms: i64,
     /// Set when the item became a turn (submitted or interrupted).
     pub turned: Option<crate::ids::TurnId>,
+    /// The tool narrowing the queued message must run with — a cron fire's
+    /// `tools`, re-clamped against the role when it drains. `None` = the
+    /// message never asked to narrow.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
 }
 
 impl QueueItem {
@@ -26,7 +31,15 @@ impl QueueItem {
             source: source.to_string(),
             enqueued_ms: crate::now_ms(),
             turned: None,
+            tools: None,
         }
+    }
+
+    /// The same message with the tool allowlist its turn must keep, however
+    /// long it waits in the queue.
+    pub fn narrowed(mut self, tools: Option<Vec<String>>) -> Self {
+        self.tools = tools;
+        self
     }
 }
 
@@ -44,5 +57,20 @@ mod tests {
         assert!(q.id.0.starts_with("q_"));
         assert_eq!(q.source, "telegram:123");
         assert!(q.turned.is_none());
+        assert!(q.tools.is_none());
+    }
+
+    #[test]
+    fn a_narrowed_item_keeps_its_empty_allowlist() {
+        // An empty list is a real narrowing (no tools), not "anything goes".
+        let q = super::QueueItem::new(crate::ids::SessionId::generate(), "later".into(), "cron")
+            .narrowed(Some(Vec::new()));
+        assert_eq!(q.tools, Some(Vec::new()));
+        assert!(
+            super::QueueItem::new(q.session, "x".into(), "cron")
+                .narrowed(None)
+                .tools
+                .is_none()
+        );
     }
 }

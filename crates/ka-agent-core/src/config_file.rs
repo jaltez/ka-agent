@@ -211,6 +211,18 @@ pub fn get(path: &Path, key: &str) -> Result<Option<String>, Error> {
     })
 }
 
+/// Whether two rendered values mean the same setting: compared as parsed
+/// TOML values (`"a"` and `a`, `[1, 2]` and `[1,2]` are equal), so a form
+/// that sends a key back unchanged is recognized as no change.
+pub fn same_value(a: &str, b: &str) -> bool {
+    fn value_of(s: &str) -> toml::Value {
+        s.trim()
+            .parse()
+            .unwrap_or_else(|_| toml::Value::String(s.trim().to_string()))
+    }
+    value_of(a) == value_of(b)
+}
+
 /// Validate `doc` as a full config and atomically replace `path` with it
 /// (parent dirs created, `path.tmp` + rename, mode 0600 on Unix). The
 /// previous file, when one exists, is kept one generation as
@@ -350,6 +362,16 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn same_value_reads_through_quotes_and_spacing() {
+        // A form sends a key back rendered; the file holds it raw.
+        assert!(same_value("Europe/Madrid", "\"Europe/Madrid\""));
+        assert!(same_value("[\"a\", \"b\"]", "[\"a\",\"b\"]"));
+        assert!(same_value("3", "3"));
+        assert!(!same_value("medium", "\"high\""));
+        assert!(!same_value("true", "false"));
+    }
 
     fn tmp_config(name: &str, content: Option<&str>) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(

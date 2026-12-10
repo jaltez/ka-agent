@@ -271,10 +271,25 @@ fn member_realm_is_chat_only() {
     // A chat post routes as `web:ana`, so the role gates apply server-side.
     // `/model` is a member command now (filtered by the group allowlist;
     // this account has no groups, so the full catalog lists).
-    let resp = request(port, "POST", "/chat/send", Some(&cookie), "text=%2Fmodel");
+    let resp = say(port, &cookie, "/model");
     assert_eq!(resp.status, 200);
     assert!(!resp.body.contains("not available"), "{}", resp.body);
     assert!(resp.body.contains("/model"), "{}", resp.body);
+    // The member's status and transcript are theirs to read; the
+    // operator's commands are not theirs to run.
+    for body in [r#"{"op":"status"}"#, r#"{"op":"history"}"#] {
+        let resp = request(port, "POST", "/op", Some(&cookie), body);
+        assert_eq!(resp.status, 200, "{body}: {}", resp.body);
+        assert!(resp.body.contains("\"ok\":true"), "{body}: {}", resp.body);
+    }
+    let command = request(
+        port,
+        "POST",
+        "/op",
+        Some(&cookie),
+        r#"{"op":"command","text":"/help"}"#,
+    );
+    assert_eq!(command.status, 404, "{}", command.body);
 
     // The operator's session is unaffected and sees the users page.
     let admin = login(&daemon);
@@ -390,34 +405,10 @@ fn web_uploads_files_in_the_users_partition() {
     }
 
     // The uploaded @ref is a normal reference for the chat.
-    let chat = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&guest),
-        &format!(
-            "text={}",
-            urlencode(&format!("what is in @attachments/{name}?")).as_str()
-        ),
-        &[("X-Ka-Agent", "1")],
-    );
+    let chat = say(port, &guest, &format!("what is in @attachments/{name}?"));
     assert_eq!(chat.status, 200, "{}", chat.body);
     daemon.child.kill().ok();
     daemon.child.wait().ok();
-}
-
-fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push_str("%20"),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
 }
 
 /// The admin surface added for TUI/CLI parity: models/mode/effort/persona,
@@ -1037,27 +1028,25 @@ fn auth_flow_gates_every_page_and_token_is_single_use() {
         404
     );
 
-    // The chat-send endpoint is CSRF-guarded: no header, no service.
-    let no_header = request_h(port, "POST", "/chat/send", Some(&cookie), "text=hi", &[]);
+    // The operations route is CSRF-guarded: no header, no service.
+    let no_header = request_h(
+        port,
+        "POST",
+        "/op",
+        Some(&cookie),
+        r#"{"op":"say","text":"hi"}"#,
+        &[],
+    );
     assert_eq!(no_header.status, 403, "missing X-Ka-Agent must be refused");
     assert!(no_header.body.contains("X-Ka-Agent"));
 
-    // A command through the router replies as JSON.
-    let cmd = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=%2Fstatus",
-        &[("X-Ka-Agent", "1")],
-    );
+    // A command answers as JSON.
+    let cmd = say(port, &cookie, "/status");
     assert_eq!(cmd.status, 200);
-    cmd.header("content-type").expect("json content type");
     assert!(
         cmd.header("content-type")
-            .unwrap()
-            .starts_with("application/json"),
-        "chat/send replies JSON"
+            .is_some_and(|ct| ct.starts_with("application/json")),
+        "say replies JSON"
     );
     // (The reply body carries the rendered status; the queue line proves it.)
     assert!(cmd.body.contains("queue"), "status JSON: {}", cmd.body);
@@ -1065,56 +1054,28 @@ fn auth_flow_gates_every_page_and_token_is_single_use() {
     // The private toggle's command path: `/new private` answers with the
     // incognito notice, `/status` reports it, and `/new` returns to a
     // normal conversation before the turn tests below.
-    let priv_new = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=%2Fnew+private",
-        &[("X-Ka-Agent", "1")],
-    );
+    let priv_new = say(port, &cookie, "/new private");
     assert_eq!(priv_new.status, 200);
     assert!(
         priv_new.body.contains("private session"),
         "private reply: {}",
         priv_new.body
     );
-    let priv_status = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=%2Fstatus",
-        &[("X-Ka-Agent", "1")],
-    );
+    let priv_status = say(port, &cookie, "/status");
     assert!(
         priv_status.body.contains("private"),
         "status reports the private conversation: {}",
         priv_status.body
     );
-    let back = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=%2Fnew",
-        &[("X-Ka-Agent", "1")],
-    );
+    let back = say(port, &cookie, "/new");
     assert!(
         back.body.contains("new session"),
         "back to normal: {}",
         back.body
     );
 
-    // Non-ASCII form input arrives intact (percent-decoded as UTF-8).
-    let accented = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=%C3%A9",
-        &[("X-Ka-Agent", "1")],
-    );
+    // Non-ASCII input arrives intact.
+    let accented = say(port, &cookie, "\u{e9}");
     assert_eq!(accented.status, 200, "accented send: {}", accented.body);
 
     // Live stream: an open /events socket sees the new message's inbound
@@ -1126,14 +1087,7 @@ fn auth_flow_gates_every_page_and_token_is_single_use() {
     // same broadcast the console path exercises.
     wait_until_idle(port, &cookie);
     let (events, ready) = open_events(port, &cookie);
-    let sent = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=hello+stream",
-        &[("X-Ka-Agent", "1")],
-    );
+    let sent = say(port, &cookie, "hello stream");
     assert_eq!(sent.status, 200);
     let stream = read_events_until(
         events,
@@ -1611,11 +1565,15 @@ fn approvals_card_renders_escaped_and_only_live_asks_decide() {
     );
 }
 
-/// I1: the redesigned panel — chat bubbles with rendered (escaped) Markdown,
-/// the sidebar, one stylesheet, strict CSP.
+/// The chat page is a shell: the server draws no turn. A conversation goes
+/// through the operations — `history` is empty on a fresh root, `say`
+/// starts a turn that `/events` streams, and `history` lists the turn
+/// afterwards — and the page itself carries none of it, under the strict
+/// CSP. Drawing the transcript and the live turn is the script's work
+/// (`crates/ka-agent-web/tests/chat_client.rs` runs it).
 #[test]
-fn chat_page_renders_markdown_and_keeps_csp() {
-    let root = temp_root("redesign");
+fn a_chat_goes_through_the_operations_and_the_page_draws_no_turn() {
+    let root = temp_root("chat-ops");
     let port = free_port();
     let ws = root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
@@ -1628,7 +1586,8 @@ fn chat_page_renders_markdown_and_keeps_csp() {
         ),
     )
     .unwrap();
-    // The scripted ANSWER carries the markup the page must render.
+    // The scripted answer carries markup a renderer must never read as
+    // markup.
     let sc = root.join("md.json");
     std::fs::write(
         &sc,
@@ -1653,36 +1612,81 @@ fn chat_page_renders_markdown_and_keeps_csp() {
     let mut daemon = Daemon { child, data, port };
     wait_web(port, Duration::from_secs(30));
     let cookie = login(&daemon);
-    request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=render+please",
-        &[("X-Ka-Agent", "1")],
+
+    // Nothing has been said: the transcript is empty, and the page has an
+    // empty log for the script to fill.
+    let fresh = request(port, "POST", "/op", Some(&cookie), r#"{"op":"history"}"#);
+    assert_eq!(fresh.status, 200, "{}", fresh.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fresh.body).unwrap()["turns"],
+        serde_json::json!([]),
+        "{}",
+        fresh.body
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let page = loop {
-        let page = request(port, "GET", "/", Some(&cookie), "");
-        if page.body.contains("<strong>bold</strong>") || Instant::now() > deadline {
-            break page;
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    };
+    let page = request(port, "GET", "/", Some(&cookie), "");
+    assert_eq!(page.status, 200);
     assert!(page.body.contains("<style>"), "stylesheet embedded");
     assert!(page.body.contains("class=\"layout\""), "sidebar layout");
-    assert!(page.body.contains("bubble"), "chat bubbles");
-    assert!(page.body.contains("<strong>bold</strong>"), "rendered");
-    assert!(page.body.contains("<code>code</code>"), "code rendered");
+    let chat = page
+        .body
+        .split("<div id='chat'>")
+        .nth(1)
+        .unwrap_or_default();
     assert!(
-        !page.body.contains("<script>alert"),
-        "script text stays text"
+        chat.starts_with("<div id='log' data-source='web:")
+            && chat.contains("'></div><form id='send'>"),
+        "the log is the script's to fill: {chat}"
     );
     assert_eq!(
         page.header("Content-Security-Policy"),
         Some(EXPECTED_CSP),
         "CSP on the chat page"
     );
+
+    // Say something: the turn runs, and the stream carries it.
+    let (events, ready) = open_events(port, &cookie);
+    let sent = say(port, &cookie, "render please");
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    let stream = read_events_until(
+        events,
+        ready,
+        &[
+            "\"ev\":\"inbound\"",
+            "\"ev\":\"final_chunk\"",
+            "\"ev\":\"turn_finished\"",
+        ],
+        Duration::from_secs(120),
+    );
+    assert!(
+        stream.contains("\"ev\":\"final_chunk\""),
+        "the turn's text rides the stream: {stream}"
+    );
+
+    // The transcript holds the turn exactly as it was said and answered…
+    let history = request(port, "POST", "/op", Some(&cookie), r#"{"op":"history"}"#);
+    assert_eq!(history.status, 200, "{}", history.body);
+    let v: serde_json::Value = serde_json::from_str(&history.body).unwrap();
+    let last = v["turns"].as_array().and_then(|t| t.last()).unwrap();
+    assert_eq!(last["inbound"], serde_json::json!("render please"), "{v}");
+    assert_eq!(
+        last["answer"],
+        serde_json::json!("**bold** and `code` and <script>alert(1)</script>"),
+        "{v}"
+    );
+    // …and the page still draws none of it: neither as markup nor as text.
+    let page = request(port, "GET", "/", Some(&cookie), "");
+    for drawn in [
+        "render please",
+        "<strong>bold</strong>",
+        "<script>alert",
+        "alert(1)",
+    ] {
+        assert!(
+            !page.body.contains(drawn),
+            "{drawn} drawn by the server: {}",
+            page.body
+        );
+    }
     daemon.child.kill().ok();
     daemon.child.wait().ok();
     let _ = std::fs::remove_dir_all(&root);
@@ -1985,37 +1989,6 @@ fn every_page_keeps_the_sidebar_and_intents_is_linked() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// E8: a brand-new root's chat page has guidance inside `#log`, not an
-/// empty box.
-#[test]
-fn fresh_chat_page_shows_a_first_visit_hint() {
-    let root = temp_root("fresh");
-    let port = free_port();
-    let mut daemon = spawn_daemon(&root, port);
-    wait_web(port, Duration::from_secs(30));
-    let cookie = login(&daemon);
-
-    let resp = request(port, "GET", "/", Some(&cookie), "");
-    assert_eq!(resp.status, 200);
-    let log = resp
-        .body
-        .split("<div id='log'>")
-        .nth(1)
-        .and_then(|rest| rest.split("</div>").next())
-        .unwrap_or_default();
-    assert!(
-        log.trim().contains("bubble system"),
-        "the fresh #log must carry the system hint, got: {log}"
-    );
-    assert!(
-        log.contains("say hi"),
-        "the hint must say what to do, got: {log}"
-    );
-    daemon.child.kill().ok();
-    daemon.child.wait().ok();
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// E4: two keywords that only appear together non-contiguously in one
 /// message match; a missing term finds nothing.
 #[test]
@@ -2160,14 +2133,7 @@ fn reminder_snooze_moves_the_next_fire() {
     let cookie = login(&daemon);
 
     // Schedule through the same /remind command path the operator uses.
-    let resp = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=%2Fremind+in+1h+stretch",
-        &[("X-Ka-Agent", "1")],
-    );
+    let resp = say(port, &cookie, "/remind in 1h stretch");
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert!(
         resp.body.contains("id "),
@@ -2247,14 +2213,7 @@ fn events_stream_carries_the_final_chunk() {
 
     // First turn against the scripted speaker streams real text.
     let (events, ready) = open_events(port, &cookie);
-    let sent = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=hello+settled",
-        &[("X-Ka-Agent", "1")],
-    );
+    let sent = say(port, &cookie, "hello settled");
     assert_eq!(sent.status, 200);
     let stream = read_events_until(
         events,
@@ -2297,14 +2256,7 @@ fn events_stream_tells_a_last_event_id_from_before_a_restart_that_it_missed_even
     let cookie = login(&daemon);
 
     let (events, ready) = open_events(port, &cookie);
-    let sent = request_h(
-        port,
-        "POST",
-        "/chat/send",
-        Some(&cookie),
-        "text=before+the+restart",
-        &[("X-Ka-Agent", "1")],
-    );
+    let sent = say(port, &cookie, "before the restart");
     assert_eq!(sent.status, 200);
     let stream = read_events_until(
         events,
@@ -2344,6 +2296,141 @@ fn events_stream_tells_a_last_event_id_from_before_a_restart_that_it_missed_even
         stream.contains("\"text\":\"(missed events)\""),
         "the stream must say that events were missed: {stream}"
     );
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `POST /op` runs an operator operation for a session, with the request and
+/// reply JSON the local endpoint speaks. Every session asks for its own
+/// `status`, `say` and `history`; an admin session adds `command`. Every
+/// other name is unknown here, and the CSRF header is required.
+#[test]
+fn op_route_serves_each_session_its_operations_and_nothing_else() {
+    let root = temp_root("op-route");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"guest\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let admin = login(&daemon);
+
+    let status = request(port, "POST", "/op", Some(&admin), r#"{"op":"status"}"#);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let v: serde_json::Value = serde_json::from_str(&status.body).unwrap();
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(v["report"]["status"].is_string(), "{v}");
+
+    let help = request(
+        port,
+        "POST",
+        "/op",
+        Some(&admin),
+        r#"{"op":"command","text":"/help"}"#,
+    );
+    assert_eq!(help.status, 200, "{}", help.body);
+    let v: serde_json::Value = serde_json::from_str(&help.body).unwrap();
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(!v["reply"].as_str().unwrap_or("").is_empty(), "{v}");
+
+    // The chat page's operations, as for any session.
+    let said = request(
+        port,
+        "POST",
+        "/op",
+        Some(&admin),
+        r#"{"op":"say","text":"/status"}"#,
+    );
+    assert_eq!(said.status, 200, "{}", said.body);
+    let v: serde_json::Value = serde_json::from_str(&said.body).unwrap();
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(!v["reply"].as_str().unwrap_or("").is_empty(), "{v}");
+    let history = request(
+        port,
+        "POST",
+        "/op",
+        Some(&admin),
+        r#"{"op":"history","limit":20}"#,
+    );
+    assert_eq!(history.status, 200, "{}", history.body);
+    let v: serde_json::Value = serde_json::from_str(&history.body).unwrap();
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(v["turns"].is_array(), "{v}");
+
+    // A refusal by the operation itself is its reply, not a transport error.
+    let plain = request(
+        port,
+        "POST",
+        "/op",
+        Some(&admin),
+        r#"{"op":"command","text":"not a command"}"#,
+    );
+    assert_eq!(plain.status, 200, "{}", plain.body);
+    let v: serde_json::Value = serde_json::from_str(&plain.body).unwrap();
+    assert_eq!(v, serde_json::json!({"error": "not a command"}));
+
+    // What the local endpoint has and a panel client does not need is as
+    // unknown here as a name that was never an operation.
+    for body in [
+        r#"{"op":"shutdown"}"#,
+        r#"{"op":"reload"}"#,
+        r#"{"op":"notify","text":"hi"}"#,
+        r#"{"op":"tool_call","name":"read","args":{}}"#,
+        r#"{"op":"attach","since":0}"#,
+        r#"{"op":"nope"}"#,
+    ] {
+        let r = request(port, "POST", "/op", Some(&admin), body);
+        assert_eq!(r.status, 404, "{body}: {} {}", r.status, r.body);
+    }
+    assert_eq!(
+        request(port, "POST", "/op", Some(&admin), "not json").status,
+        400
+    );
+    // A link never runs one, the CSRF header is required as on every POST,
+    // and without a session there is nobody to run it for.
+    assert_eq!(request(port, "GET", "/op", Some(&admin), "").status, 404);
+    assert_eq!(
+        request_h(port, "POST", "/op", Some(&admin), r#"{"op":"status"}"#, &[]).status,
+        403
+    );
+    assert_eq!(
+        request_h(
+            port,
+            "POST",
+            "/op",
+            None,
+            r#"{"op":"status"}"#,
+            &[("X-Ka-Agent", "1")]
+        )
+        .status,
+        401
+    );
+
+    // A member session asks for the chat page's operations — status, say,
+    // history — and never for the operator's commands.
+    let code = mint_invite(&daemon, "guest");
+    let redeemed = redeem(port, &code, "ana", "longpassword");
+    assert_eq!(redeemed.status, 303, "{}", redeemed.body);
+    let guest = redeemed.cookie();
+    for body in [
+        r#"{"op":"status"}"#,
+        r#"{"op":"say","text":"/model"}"#,
+        r#"{"op":"history"}"#,
+    ] {
+        let resp = request(port, "POST", "/op", Some(&guest), body);
+        assert_eq!(resp.status, 200, "{body}: {}", resp.body);
+        assert!(resp.body.contains("\"ok\":true"), "{body}: {}", resp.body);
+    }
+    let command = request(
+        port,
+        "POST",
+        "/op",
+        Some(&guest),
+        r#"{"op":"command","text":"/help"}"#,
+    );
+    assert_eq!(command.status, 404, "{}", command.body);
     daemon.child.kill().ok();
     daemon.child.wait().ok();
     let _ = std::fs::remove_dir_all(&root);
@@ -2501,6 +2588,457 @@ fn webhook_dedupes_by_event_id_and_queues_one_turn() {
         .unwrap();
     assert!(text.contains("<event-payload>"), "{text}");
     assert!(text.contains("passed"), "{text}");
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The whole webhook workflow from the shell: `watch add` names the lane
+/// and the secret still to set, an early POST is 404, `secret set` (the ref
+/// the report named) turns the lane on, the delivery runs as a turn of the
+/// trigger's own session, and `runs` / `rm` close it out.
+#[test]
+fn a_webhook_trigger_lives_its_whole_life_from_the_cli() {
+    let root = temp_root("hook-cli");
+    let data = root.join("data");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let cli = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_ka-agent"))
+            .args(args)
+            .env("KA_AGENT_DATA_DIR", &data)
+            .env("KA_AGENT_CONFIG", root.join("ka-agent.toml"))
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let post = || {
+        hook_post(
+            port,
+            "ci/ping",
+            &[("Authorization", "Bearer s3cret"), ("X-Event-ID", "run-7")],
+            r#"{"status":"passed","id":"run-7"}"#,
+        )
+    };
+
+    // Created: the lane's address, and the secret that is missing.
+    let (ok, out) = cli(&["watch", "add", "webhook", "ci/ping", "triage the CI event"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("/api/hook/ci/ping")
+            && out.contains("POST http")
+            && out.contains("ka-agent secret set trigger.ci-ping"),
+        "{out}"
+    );
+    assert!(out.contains("NOT SET"), "{out}");
+    let id = out.split_whitespace().nth(1).unwrap().to_string();
+
+    // Until that secret exists the lane is off, whoever asks.
+    let early = post();
+    assert_eq!(early.status, 404, "{}", early.body);
+    let (ok, out) = cli(&["watch", "list"]);
+    assert!(
+        ok && out.contains("secret trigger.ci-ping (NOT SET"),
+        "{out}"
+    );
+    let (ok, out) = cli(&["secret", "set", "trigger.ci-ping", "s3cret"]);
+    assert!(ok, "{out}");
+    let (ok, out) = cli(&["watch", "list"]);
+    assert!(ok && out.contains("secret trigger.ci-ping (set)"), "{out}");
+
+    // The delivery runs as one turn of the trigger's own session.
+    let accepted = post();
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    assert!(
+        accepted.body.contains("\"queued\":true"),
+        "{}",
+        accepted.body
+    );
+    let conn = rusqlite::Connection::open(daemon.data.join("state.db")).unwrap();
+    let lineage: String = conn
+        .query_row(
+            "SELECT session FROM tasks WHERE kind = 'trigger'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    wait_for_turns(&daemon, &lineage, 1);
+    // The runner owns the run row; it lands as the turn settles.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (ok, runs) = cli(&["watch", "runs", &id]);
+        assert!(ok, "{runs}");
+        if !runs.contains("no runs yet") {
+            assert!(runs.contains("fired") || runs.contains("done"), "{runs}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no run row for {id}: {runs}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Removing it closes the lane.
+    let (ok, out) = cli(&["watch", "rm", &id]);
+    assert!(ok && out.contains("removed"), "{out}");
+    let closed = post();
+    assert_eq!(closed.status, 404, "{}", closed.body);
+    let (ok, out) = cli(&["watch", "list"]);
+    assert!(ok && out.contains("no live watches"), "{out}");
+    // A path that cannot be an address is refused with the rule.
+    let (ok, out) = cli(&["watch", "add", "webhook", "bad path!", "x"]);
+    assert!(!ok && out.contains("1–3 segments"), "{out}");
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One command through the panel's chat, as the signed-in operator; the
+/// router's reply.
+fn chat_command(port: u16, cookie: &str, text: &str) -> String {
+    let resp = say(port, cookie, text);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let v: serde_json::Value =
+        serde_json::from_str(&resp.body).unwrap_or_else(|e| panic!("{e}: {}", resp.body));
+    v["reply"].as_str().unwrap_or("").to_string()
+}
+
+/// A chat message or command as the panel's script sends it: the session's
+/// `say` operation.
+fn say(port: u16, cookie: &str, text: &str) -> Http {
+    let body = serde_json::json!({"op": "say", "text": text}).to_string();
+    request_h(
+        port,
+        "POST",
+        "/op",
+        Some(cookie),
+        &body,
+        &[("X-Ka-Agent", "1")],
+    )
+}
+
+/// The short id a creation reply names in parentheses.
+fn id_in_parens(said: &str) -> String {
+    said.split('(')
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("no id in: {said}"))
+        .to_string()
+}
+
+/// Wait until `sql` (one `?1`, bound to `arg`) counts `want`.
+fn wait_count(daemon: &Daemon, sql: &str, arg: &str, want: i64, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let conn = rusqlite::Connection::open(daemon.data.join("state.db")).unwrap();
+        let got: i64 = conn
+            .query_row(sql, rusqlite::params![arg], |r| r.get(0))
+            .unwrap();
+        if got == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: counted {got}, wanted {want}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `/watch <when> <name> -- <command> --wake` from the panel's chat: the
+/// command runs as the job's gate, and the model is woken only when it
+/// prints — with the output inside `<gate-output>`.
+#[test]
+fn a_wake_watch_wakes_the_model_only_when_its_command_prints() {
+    let root = temp_root("watch-wake");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+
+    let made = chat_command(
+        port,
+        &cookie,
+        "/watch every 1h CI -- printf 'build 42 failed' --wake",
+    );
+    assert!(
+        made.contains("watching CI")
+            && made.contains("asks the model only when the command prints"),
+        "{made}"
+    );
+    let loud = id_in_parens(&made);
+    let made = chat_command(port, &cookie, "/watch every 1h quiet -- true --wake");
+    assert!(made.contains("watching quiet"), "{made}");
+    let quiet = id_in_parens(&made);
+
+    // Run both now: the printing one wakes the model with its output; the
+    // silent one records nothing and asks nothing.
+    assert!(
+        chat_command(port, &cookie, &format!("/watch run {loud}")).contains("armed"),
+        "the printing watcher runs"
+    );
+    assert!(
+        chat_command(port, &cookie, &format!("/watch run {quiet}")).contains("armed"),
+        "the silent watcher runs"
+    );
+    wait_count(
+        &daemon,
+        "SELECT COUNT(*) FROM turns WHERE inbound_text LIKE '%' || ?1 || '%' \
+         AND inbound_text LIKE '%gate-output%'",
+        "build 42 failed",
+        1,
+        "the printing watcher woke the model",
+    );
+    wait_count(
+        &daemon,
+        "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.ref_id \
+         WHERE t.id LIKE '%' || ?1 AND r.status = 'fired'",
+        &loud,
+        1,
+        "the waking fire is recorded",
+    );
+    std::thread::sleep(Duration::from_secs(4));
+    let conn = rusqlite::Connection::open(daemon.data.join("state.db")).unwrap();
+    let asked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turns WHERE inbound_text LIKE '%' || ?1 || '%'",
+            rusqlite::params![r#""quiet" watcher"#],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(asked, 0, "a silent command never wakes the model");
+    let silent_runs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.ref_id \
+             WHERE t.id LIKE '%' || ?1",
+            rusqlite::params![quiet],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(silent_runs, 0, "silence records no run");
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `/watch <when> <name> -- <command>`: no model at all — the command runs
+/// on its schedule, only its output is news, and a run row records it.
+#[test]
+fn a_shell_watcher_runs_its_command_with_no_model() {
+    let root = temp_root("watch-shell");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+
+    let made = chat_command(
+        port,
+        &cookie,
+        "/watch in 2s deploy -- printf 'shipped to prod'",
+    );
+    assert!(
+        made.contains("watching deploy") && made.contains("no model"),
+        "{made}"
+    );
+    let id = id_in_parens(&made);
+    wait_count(
+        &daemon,
+        "SELECT COUNT(*) FROM runs r JOIN tasks t ON t.id = r.ref_id \
+         WHERE t.id LIKE '%' || ?1 AND r.status = 'fired'",
+        &id,
+        1,
+        "the watcher ran its command",
+    );
+    let conn = rusqlite::Connection::open(daemon.data.join("state.db")).unwrap();
+    let turns: i64 = conn
+        .query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(turns, 0, "a shell watcher asks no model");
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM tasks WHERE id LIKE '%' || ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "succeeded", "a one-shot watcher settles");
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The tasks page covers `/watch`: every kind can be created there, each
+/// row says what it is, and the row actions manage it.
+#[test]
+fn tasks_page_creates_and_manages_watchers_and_triggers() {
+    let root = temp_root("tasks-watch");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+
+    // Every kind has its form, and nothing is watched yet.
+    let page = request(port, "GET", "/tasks", Some(&cookie), "");
+    for marker in [
+        "new watcher",
+        "new schedule trigger",
+        "new webhook trigger",
+        "action=/tasks/webhook",
+        "nothing watched from outside",
+    ] {
+        assert!(page.body.contains(marker), "the page misses {marker:?}");
+    }
+
+    // A watcher, a schedule trigger, and a webhook whose prompt carries
+    // dashes and quotes of its own.
+    let made = request(
+        port,
+        "POST",
+        "/tasks/add",
+        Some(&cookie),
+        "kind=watcher&args=every%201h%20build%20--%20printf%20ok",
+    );
+    assert!(
+        made.body.contains("watching build") && made.body.contains("no model"),
+        "{}",
+        made.body
+    );
+    let made = request(
+        port,
+        "POST",
+        "/tasks/add",
+        Some(&cookie),
+        "kind=schedule&args=every%20day%20at%209%20check%20the%20build",
+    );
+    assert!(made.body.contains("created — schedule"), "{}", made.body);
+    let made = request(
+        port,
+        "POST",
+        "/tasks/webhook",
+        Some(&cookie),
+        "path=ci/ping&prompt=triage%20it%20carefully%20--%20and%20say%20%22why%22\
+         &filter=%22status%22%3A%20%22failed%22&max_body=32",
+    );
+    assert!(
+        made.body.contains("/api/hook/ci/ping")
+            && made.body.contains("secret trigger.ci-ping: NOT SET"),
+        "{}",
+        made.body
+    );
+
+    // A broken one is refused with the rule.
+    let bad = request(
+        port,
+        "POST",
+        "/tasks/webhook",
+        Some(&cookie),
+        "path=bad%20path!&prompt=x",
+    );
+    assert!(bad.body.contains("1–3 segments"), "{}", bad.body);
+    let bad = request(
+        port,
+        "POST",
+        "/tasks/webhook",
+        Some(&cookie),
+        "path=x/y&prompt=x&max_body=many",
+    );
+    assert!(bad.body.contains("a number of KiB"), "{}", bad.body);
+
+    // The stored webhook kept its prompt, its filter and its cap whole.
+    let conn = rusqlite::Connection::open(daemon.data.join("state.db")).unwrap();
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM tasks WHERE title = 'hook ci/ping'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let spec = ka_agent_core::TriggerSpec::from_payload(&payload).unwrap();
+    assert_eq!(spec.text, "triage it carefully -- and say \"why\"");
+    assert_eq!(spec.filter.as_deref(), Some(r#""status": "failed""#));
+    assert_eq!(spec.body_cap(), 32 * 1024);
+    let triggers: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE kind = 'trigger'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(triggers, 2, "the refused webhook stored nothing");
+    let short_of = |needle: &str| -> String {
+        let id: String = conn
+            .query_row(
+                "SELECT id FROM tasks WHERE title LIKE '%' || ?1 || '%'",
+                rusqlite::params![needle],
+                |r| r.get(0),
+            )
+            .unwrap();
+        ka_agent_core::ids::short_id(&id).to_string()
+    };
+    let (hook, schedule) = (short_of("hook ci/ping"), short_of("check the build"));
+
+    // The page lists the watcher as what it is, and both triggers with
+    // what matters about them.
+    let page = request(port, "GET", "/tasks", Some(&cookie), "");
+    assert!(page.body.contains("cron · watcher"), "{}", page.body);
+    // Each trigger row carries its actions.
+    assert!(page.body.contains("action=/tasks/trigger"), "{}", page.body);
+    assert!(
+        page.body.contains("hook ci/ping")
+            && page.body.contains("/api/hook/ci/ping")
+            && page.body.contains("NOT SET"),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains("check the build") && page.body.contains("daily 09:00"),
+        "{}",
+        page.body
+    );
+
+    // The row actions manage a trigger: a webhook does not "run" — it
+    // pauses and resumes for its next delivery — and a schedule runs on
+    // demand.
+    let act = |id: &str, action: &str| {
+        request(
+            port,
+            "POST",
+            "/tasks/trigger",
+            Some(&cookie),
+            &format!("id={id}&action={action}"),
+        )
+    };
+    let said = act(&hook, "trigger");
+    assert!(
+        said.body.contains("it fires when something POSTs to it"),
+        "{}",
+        said.body
+    );
+    assert!(act(&hook, "pause").body.contains("paused"));
+    let said = act(&hook, "resume");
+    assert!(
+        said.body
+            .contains("resumed — waiting for the next delivery"),
+        "{}",
+        said.body
+    );
+    assert!(
+        act(&schedule, "trigger")
+            .body
+            .contains("armed for the next tick")
+    );
+    // An unknown id is said, not ignored.
+    let said = act("zzzzzzzz", "remove");
+    assert!(said.body.contains("no trigger matches"), "{}", said.body);
+    assert!(act(&hook, "remove").body.contains("removed"));
+    let page = request(port, "GET", "/tasks", Some(&cookie), "");
+    assert!(!page.body.contains("hook ci/ping"), "{}", page.body);
 
     daemon.child.kill().ok();
     daemon.child.wait().ok();

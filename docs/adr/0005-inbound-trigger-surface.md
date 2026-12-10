@@ -155,6 +155,11 @@ The `/watch` channel command (v3 #1) is a separate, later surface for
 ingress and preflight land regardless, and `/watch` will reuse
 `TriggerSpec` + `CronSpec::from_words` when it arrives.
 
+*Shipped:* `/watch webhook <path> <prompt…>` and `/watch schedule <every
+…> <prompt…>` create the two kinds from chat, on the rules in
+`docs/contract/cron-and-refs.md`; `/watch` also carries the shell watchers
+of v3 #1.
+
 ## Consequences
 
 - The HTTP surface grows by one prefix with its own auth domain; the
@@ -171,9 +176,13 @@ ingress and preflight land regardless, and `/watch` will reuse
 
 ## Non-goals
 
-- A trigger-creation chat/CLI surface (that is `/watch`, v3 #1, and the
-  `cron_manage` extension — later stages; tests create rows through the
-  store/runtime API).
+- A trigger-creation *chat* surface (`/watch`, v3 #1) and the
+  `cron_manage` extension — later stages. *Amended:* every creation
+  surface shipped — `ka-agent watch add webhook|schedule|watcher`, `/watch
+  webhook|schedule` (list, pause, resume, run, runs, rm and scope beside
+  them), the web Tasks page and the model's `cron_manage` (`watch`,
+  `webhook`) — all on the rules in `docs/contract/cron-and-refs.md`;
+  without them nothing could create a trigger outside tests.
 - Retry/redelivery of failed fires (at-least-once *delivery*, not
   processing; the operator re-arms).
 - Per-trigger rate limits (the shared 30/min bucket covers the lane; a

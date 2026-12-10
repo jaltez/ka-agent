@@ -133,8 +133,11 @@ impl Store {
             )?,
             tasks: exec(
                 &tx,
-                "DELETE FROM tasks WHERE kind = 'reminder' \
-                 AND status IN ('succeeded','failed','cancelled','missed') AND updated_ms < ?",
+                "DELETE FROM tasks WHERE ((kind = 'reminder' \
+                 AND status IN ('succeeded','failed','cancelled','missed')) \
+                 OR (kind IN ('cron','trigger') \
+                 AND status IN ('succeeded','failed','cancelled','missed'))) \
+                 AND updated_ms < ?",
                 now_ms - TASKS_DAYS * day,
             )?,
             checkpoints: exec(

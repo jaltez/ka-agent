@@ -307,7 +307,8 @@ fn nav_page_sub(
         title,
         format!(
             "<div class=\"layout\"><aside><div class=\"brand\">Ka Agent<span class=\"who\">{who}</span></div>\
-             <button class=\"ghost themebtn\" id=\"theme-toggle\" type=\"button\">theme: system</button>{nav}</aside>\
+             <button class=\"ghost themebtn\" id=\"theme-toggle\" type=\"button\">theme: system</button>\
+             <form method=post action=/logout><button class=\"ghost\" type=\"submit\">sign out</button></form>{nav}</aside>\
              <main><div class=\"pagehead\"><div><h1>{title}</h1>{sub}</div></div>{body}</main></div>"
         ),
     ))
@@ -329,10 +330,55 @@ fn result_page(
         title,
         "",
         format!(
-            "<div class=\"{class}\">{}</div><p><a href=\"{active}\">back to {title}</a></p>",
+            "<div class=\"{class}\" style=\"white-space:pre-wrap\">{}</div><p><a href=\"{active}\">back to {title}</a></p>",
             escape_html(message)
         ),
     )
+}
+
+/// A JSON refusal with the status a client checks: never an `error` body
+/// served as a success.
+fn json_error(message: &str) -> crate::Response {
+    crate::Response::base(
+        400,
+        "application/json",
+        serde_json::json!({ "error": message }).to_string(),
+    )
+}
+
+/// A fingerprint of the config file as a page last saw it. The settings
+/// form carries it, and a save from a page that predates a change is
+/// refused instead of writing every other key back to its stale value.
+fn config_stamp(path: &std::path::Path) -> String {
+    std::fs::metadata(path)
+        .map(|m| {
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{}:{modified}", m.len())
+        })
+        .unwrap_or_else(|_| "0:0".to_string())
+}
+
+/// Why the config file cannot be read, when it cannot. A hand edit that
+/// broke the TOML is said on the pages that edit the file, instead of a
+/// blank form that cannot say why.
+fn config_problem(path: &std::path::Path) -> Option<String> {
+    ka_agent_core::config_file::read_doc(path).err().map(|e| {
+        format!(
+            "config.toml does not parse: {e} — fix that line (the last good file is beside it as \
+             .bak); nothing can be saved here until it reads again"
+        )
+    })
+}
+
+/// The problem as a red line, or nothing.
+fn problem_flash(problem: Option<String>) -> String {
+    problem
+        .map(|p| format!("<p class='bad'>{}</p>", escape_html(&p)))
+        .unwrap_or_default()
 }
 
 /// `GET /models`: the current model and its key, the mode/effort pickers,
@@ -600,11 +646,12 @@ pub fn config_page(runtime: &Runtime) -> crate::Response {
         .map(|t| escape_html(&t))
         .unwrap_or_else(|e| escape_html(&e.to_string()));
     let body = format!(
-        "<p class=\"muted\">file <code>{}</code> · changes apply now, next turn or after a restart (see each row); the form below edits only keys the panel may touch.</p>\
+        "{problem}<p class=\"muted\">file <code>{}</code> · changes apply now, next turn or after a restart (see each row); the form below edits only keys the panel may touch.</p>\
          {}<h2>Every key</h2><div class=\"tablewrap\"><table><tr><th>key</th><th>type</th><th>applies</th><th>default</th><th>current</th></tr>{rows}</table></div>\
          <h2>config.toml</h2><details><summary class=\"muted\">show the raw file</summary><pre><code>{raw}</code></pre></details>",
         escape_html(&path.display().to_string()),
-        settings_form(runtime)
+        settings_form(runtime),
+        problem = problem_flash(config_problem(&path)),
     );
     nav_page_sub(
         runtime,
@@ -1191,7 +1238,7 @@ pub fn logs(runtime: &Runtime) -> crate::Response {
 
 /// `POST /doctor/fix`: the binary's safe repairs (0700 roots, 0600 secret
 /// files), with the child's own output.
-pub fn doctor_fix(runtime: &Runtime) -> crate::Response {
+pub async fn doctor_fix(runtime: &Runtime) -> crate::Response {
     let Ok(exe) = std::env::current_exe() else {
         return result_page(
             runtime,
@@ -1201,13 +1248,15 @@ pub fn doctor_fix(runtime: &Runtime) -> crate::Response {
             false,
         );
     };
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("doctor").arg("--fix");
     if let Some(cfg) = runtime.config_path() {
         cmd.arg("--config").arg(cfg);
     }
     cmd.env("KA_AGENT_DATA_DIR", runtime.data_root());
-    let (ok, text) = match cmd.output() {
+    // Awaited, not blocked on: a child that runs for seconds must not
+    // stall the event loop every other page and stream shares.
+    let (ok, text) = match cmd.output().await {
         Ok(o) => {
             let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if !o.status.success() {
@@ -1265,7 +1314,7 @@ pub fn keys_secret_rm(runtime: &Runtime, body: &str) -> crate::Response {
 
 /// `POST /backup`: run the binary's own `backup` (no user path input) and
 /// show its output. Restore is destructive and stays in the CLI.
-pub fn backup_now(runtime: &Runtime) -> crate::Response {
+pub async fn backup_now(runtime: &Runtime) -> crate::Response {
     let Some(cfg) = runtime.config_path() else {
         return result_page(
             runtime,
@@ -1284,12 +1333,12 @@ pub fn backup_now(runtime: &Runtime) -> crate::Response {
             false,
         );
     };
-    let out = std::process::Command::new(exe)
-        .arg("backup")
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("backup")
         .arg("--config")
         .arg(&cfg)
-        .env("KA_AGENT_DATA_DIR", runtime.data_root())
-        .output();
+        .env("KA_AGENT_DATA_DIR", runtime.data_root());
+    let out = cmd.output().await;
     let (ok, text) = match out {
         Ok(o) => {
             let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -1326,15 +1375,15 @@ pub fn backup_now(runtime: &Runtime) -> crate::Response {
 /// The full `ka-agent doctor --json` (pin, contract hash, sandbox, live
 /// checks), rendered beside the in-process checks. Args are fixed: the
 /// admin page supplies no input.
-fn full_doctor(runtime: &Runtime) -> Option<String> {
+async fn full_doctor(runtime: &Runtime) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("doctor").arg("--json");
     if let Some(cfg) = runtime.config_path() {
         cmd.arg("--config").arg(cfg);
     }
     cmd.env("KA_AGENT_DATA_DIR", runtime.data_root());
-    let out = cmd.output().ok()?;
+    let out = cmd.output().await.ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let checks = v["checks"].as_array()?;
@@ -1363,7 +1412,7 @@ fn full_doctor(runtime: &Runtime) -> Option<String> {
 /// `GET /doctor`: the in-process half of `ka-agent doctor` — config,
 /// model key, store, data-root permissions, web publication and channel
 /// tokens, each with the remedy.
-pub fn doctor(runtime: &Runtime) -> crate::Response {
+pub async fn doctor(runtime: &Runtime) -> crate::Response {
     let mut rows: Vec<(bool, String, String)> = Vec::new(); // (ok, check, detail)
     let cfg = runtime.config();
     rows.push((
@@ -1481,7 +1530,7 @@ pub fn doctor(runtime: &Runtime) -> crate::Response {
              <form method=post action=/doctor/fix style=\"margin:.6rem 0\">\
              <button>apply safe fixes (0700 roots, 0600 secrets)</button></form>\
              <h2>Full doctor</h2>{}",
-            full_doctor(runtime).unwrap_or_else(|| {
+            full_doctor(runtime).await.unwrap_or_else(|| {
                 "<div class=\"empty\">the full doctor could not run here</div>".to_string()
             })
         ),
@@ -1688,6 +1737,14 @@ fn settings_form(runtime: &Runtime) -> String {
                 escape_html(spec.default)
             ),
         };
+        // Each control remembers the value it was rendered with: the
+        // page's script leaves an untouched one out of the save.
+        let control = match control.split_once(' ') {
+            Some((tag, rest)) => {
+                format!("{tag} data-initial='{}' {rest}", escape_html(&current))
+            }
+            None => control,
+        };
         rows.push_str(&format!(
             "<tr><td><code>{}</code><div class='muted small'>{}</div></td>\
              <td>{control}</td><td class='muted small nowrap'>{}</td></tr>",
@@ -1696,11 +1753,21 @@ fn settings_form(runtime: &Runtime) -> String {
             spec.apply.label()
         ));
     }
+    // A file that no longer parses is said here, and the form cannot
+    // save anything until it reads again.
+    let problem = problem_flash(config_problem(&path));
+    let save = if problem.is_empty() {
+        "<button class='primary'>save</button>"
+    } else {
+        "<button class='primary' disabled title='fix the config file first'>save</button>"
+    };
     format!(
-        "<div class=\"card\"><div class=\"cardhead\"><span class=\"k\">editable here</span><span class=\"tag\">web-safe keys</span></div>\
-         <form method='post' action='/settings'><div class=\"tablewrap\"><table>{rows}</table></div>\
-         <p><button class='primary'>save</button> \
-         <span class='muted small'>empty fields are left alone; each key shows when it applies</span></p></form></div>"
+        "{problem}<div class=\"card\"><div class=\"cardhead\"><span class=\"k\">editable here</span><span class=\"tag\">web-safe keys</span></div>\
+         <form method='post' action='/settings'><input type=hidden name=config_stamp value='{}'>\
+         <div class=\"tablewrap\"><table>{rows}</table></div>\
+         <p>{save} \
+         <span class='muted small'>only the keys you change are written; each key shows when it applies</span></p></form></div>",
+        escape_html(&config_stamp(&path))
     )
 }
 
@@ -1768,6 +1835,18 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
     let identities = store.list_identities().unwrap_or_default();
     let mut identity_rows = String::new();
     for id in &identities {
+        // A `web:` identity is an account's panel login: it follows the
+        // account's role, and re-rolling or unlinking it here would cut
+        // that account off from its own login.
+        if id.channel == "web" {
+            identity_rows.push_str(&format!(
+                "<tr><td><code>{}:{}</code></td><td class='muted'>panel login of {} — follows the account (set its role on the Users page)</td></tr>",
+                escape_html(&id.channel),
+                escape_html(&id.address),
+                escape_html(id.username.as_deref().unwrap_or(&id.address))
+            ));
+            continue;
+        }
         let options: String = std::iter::once(ka_agent_core::ADMIN_ROLE.to_string())
             .chain(cfg.roles.iter().map(|r| r.name.clone()))
             .map(|name| {
@@ -1823,9 +1902,7 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
          <input name=address placeholder=\"12345 / @user:domain\" style=\"flex:1\" required>\
          <select name=role>{role_options}</select> <button class=primary>link identity</button></form></div>\
          <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new web user</span></div>\
-         <form method=post action=/pair/issue class=formrow>\
-         <select name=role>{role_options}</select> <button class=primary>issue pairing code</button></form>\
-         <p class=\"muted small\">Open <code>/pair</code> in that browser and enter the code; it gets that role's chat only (10 minutes, one use).</p></div>",
+         <p class=\"muted small\">Web accounts are made by invite: <a href=\"/users\">Users → mint an invite</a>. The person redeems it at <code>/invite</code> and signs in at <code>/login</code>.</p></div>",
         count = profiles.len(),
         role_count = cfg.roles.len(),
         identity_count = identities.len(),
@@ -2228,6 +2305,18 @@ pub fn identity_link(runtime: &Runtime, body: &str) -> crate::Response {
 pub fn identity_unlink(runtime: &Runtime, body: &str) -> crate::Response {
     let channel = form_field(body, "channel");
     let address = form_field(body, "address");
+    if channel == "web" {
+        return result_page(
+            runtime,
+            "/profiles",
+            "Profiles & roles",
+            &format!(
+                "a web identity ({channel}:{address}) is an account's panel login — unlinking it \
+                 here would cut that account off; disable the account on the Users page instead"
+            ),
+            false,
+        );
+    }
     match runtime.store().unlink_identity(&channel, &address) {
         Ok(true) => {
             let mut rec = ka_agent_core::AuditRecord::new(
@@ -2265,26 +2354,40 @@ pub fn identity_unlink(runtime: &Runtime, body: &str) -> crate::Response {
 
 /// `POST /identities/role`: reassign one identity's role (audited with the
 /// admin role, like the CLI).
-pub fn identity_role(store: &Store, body: &str) -> crate::Response {
+pub fn identity_role(runtime: &Runtime, store: &Store, body: &str) -> crate::Response {
     let channel = form_field(body, "channel");
     let address = form_field(body, "address");
     let role = form_field(body, "role");
+    let refused = |why: &str| result_page(runtime, "/profiles", "Profiles & roles", why, false);
     if channel.is_empty() || address.is_empty() || role.trim().is_empty() {
-        return Response::bad_request("channel, address and role are required");
+        return refused("channel, address and role are all needed");
     }
-    match store.set_identity_role(&channel, &address, role.trim()) {
+    if channel == "web" {
+        return refused(
+            "a web identity is an account's panel login — it follows the account's role; set \
+             that on the Users page instead",
+        );
+    }
+    // The same rule as `ka-agent identity role`: the role exists or nothing moves.
+    let role = role.trim();
+    if role != ka_agent_core::ADMIN_ROLE && !runtime.config().roles.iter().any(|r| r.name == role) {
+        return refused(&format!(
+            "role {role:?} is not defined — add it to the config first"
+        ));
+    }
+    match store.set_identity_role(&channel, &address, role) {
         Ok(_) => {
             let mut rec = ka_agent_core::AuditRecord::new(
                 "operator",
                 ka_agent_core::audit::actions::IDENTITY_ROLE,
                 &format!("{channel}:{address}"),
-                Some(format!("role → {}", role.trim())),
+                Some(format!("role → {role}")),
             )
             .with_role(ka_agent_core::ADMIN_ROLE);
             let _ = store.append_audit(&mut rec);
             Response::see_other("/profiles")
         }
-        Err(e) => Response::json(serde_json::json!({"error": e.to_string()}).to_string()),
+        Err(e) => refused(&format!("the role was not changed: {e}")),
     }
 }
 
@@ -2420,48 +2523,6 @@ pub fn serve_file(runtime: &Runtime, role: &str, username: &str, raw: &str) -> c
     resp
 }
 
-pub fn pair_issue(runtime: &Runtime, store: &Store, body: &str) -> crate::Response {
-    let cfg = runtime.config();
-    let role = form_field(body, "role").trim().to_string();
-    if role != ka_agent_core::ADMIN_ROLE && !cfg.roles.iter().any(|r| r.name == role) {
-        return Response::bad_request("role is not defined in the config");
-    }
-    let code = match ka_agent_channels::pairing::issue_for_role(store, "web", Some(&role)) {
-        Ok(code) => code,
-        Err(e) => {
-            return Response::base(500, "text/plain", format!("pairing: {e}\n"));
-        }
-    };
-    let mut rec = ka_agent_core::AuditRecord::new(
-        "operator",
-        ka_agent_core::audit::actions::IDENTITY_PAIR,
-        "web (pairing code issued)",
-        Some(format!("role {role}")),
-    )
-    .with_role(ka_agent_core::ADMIN_ROLE);
-    let _ = store.append_audit(&mut rec);
-    let base = store
-        .meta_get("web.url")
-        .ok()
-        .flatten()
-        .filter(|u| !u.is_empty())
-        .map(|u| match u.split_once("://") {
-            Some((scheme, rest)) => {
-                let authority = rest.split('/').next().unwrap_or(rest);
-                format!("{scheme}://{authority}")
-            }
-            None => u,
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:8480".to_string());
-    let body = format!(
-        "<div class='card' style='max-width:34rem'>         <div class='k'>role {role}</div>         <p style='font-size:1.6rem;letter-spacing:.08em'><code>{code}</code></p>         <p>Open <code>{base}/pair</code> in the browser and enter it.          The code is valid for 10 minutes and works once.</p>         <p class='muted'>Losing the browser cookie means issuing a new code.</p>         <p><a href='/profiles'>back to profiles</a></p></div>",
-        role = escape_html(&role),
-        code = escape_html(&code),
-        base = escape_html(&base)
-    );
-    nav_page(runtime, "/profiles", "Pairing code", body)
-}
-
 /// `POST /profiles/create|use`: run the operator CLI (no shell) and report
 /// its output. Profiles are a global concept; a pinned data root refuses.
 pub async fn profile_action(action: &str, body: &str) -> crate::Response {
@@ -2512,18 +2573,10 @@ pub async fn profile_action(action: &str, body: &str) -> crate::Response {
     Response::see_other("/profiles")
 }
 
-/// `GET /`: the chat page (last 20 turns, live updates via /events).
-pub fn chat_page(runtime: &Runtime, store: &Store) -> crate::Response {
-    chat_page_user(runtime, store, &ka_agent_core::Principal::operator())
-}
-
-/// The chat page for one user: their own history, their own composer.
-pub fn chat_page_user(
-    runtime: &Runtime,
-    store: &Store,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
-    let _ = store;
+/// The chat page for one user: a shell with their own composer. The
+/// transcript, the session chips and everything the user says go through
+/// the operations (`/op`); what happens after arrives on `/events`.
+pub fn chat_page_user(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Response {
     let body = chat_markup(runtime, who);
     if who.is_admin() {
         // The operator's panel: full navigation.
@@ -2532,7 +2585,8 @@ pub fn chat_page_user(
     // A member reaches the conversation only: no operator navigation, just
     // the brand and the chat itself (same chrome the role realm had).
     let shell = format!(
-        "<div class=\"layout\"><aside><div class=\"brand\">{}<span class=\"who\">{}</span></div></aside>\
+        "<div class=\"layout\"><aside><div class=\"brand\">{}<span class=\"who\">{}</span>\
+         <form method=post action=/logout><button class=\"ghost\" type=\"submit\">sign out</button></form></div></aside>\
          <main><div class=\"pagehead\"><div><h1>Chat</h1></div></div>{body}</main></div>",
         escape_html(&runtime.persona_name()),
         escape_html(&who.username)
@@ -2540,134 +2594,37 @@ pub fn chat_page_user(
     Response::html(html_page(&runtime.persona_name(), "Chat", shell))
 }
 
-/// Rendered when another role's turn owns the single-session core: no
-/// history, no cross-role data.
-pub fn chat_page_busy(user: &str) -> crate::Response {
-    let body = format!(
-        "<main><h1>Chat</h1><div class='card'>your previous message is still running — the next one queues behind it ({})</div></main>",
-        escape_html(user)
-    );
-    crate::Response::html(html_page("Ka Agent", "Chat", body))
-}
-
+/// The chat itself: a toolbar, a log the script fills from `history`, and
+/// the composer. The script reads the session from `status`, so nothing
+/// here comes from the runtime but the brand.
 fn chat_markup(runtime: &Runtime, who: &ka_agent_core::Principal) -> String {
-    let now = runtime.now_zoned();
-    let mut turns_html = String::new();
-    if let Ok(turns) = runtime.recent_turns(20, 0, who) {
-        if turns.is_empty() {
-            // A blank first visit says nothing: one hint bubble, the same
-            // shape every other empty state in the panel uses.
-            turns_html.push_str(
-                "<div class='bubble system'>Ka is ready — say hi; commands start with /</div>",
-            );
-        }
-        for (t, answer) in turns.iter().rev() {
-            // A private conversation's usage-only row carries no text —
-            // render nothing rather than a pair of blank bubbles.
-            if t.inbound_text.is_empty() && answer.is_empty() {
-                continue;
-            }
-            let at = jiff::Timestamp::from_millisecond(t.created_ms)
-                .map(|ts| ts.to_zoned(now.time_zone().clone()))
-                .unwrap_or_else(|_| now.clone());
-            let time = format!("{:02}:{:02}", at.hour(), at.minute());
-            // The answer is rendered by the shared Markdown renderer (it
-            // escapes first, so only its own tags appear); the operator's
-            // words stay verbatim.
-            let answer_html =
-                ka_agent_core::markdown::render(answer, ka_agent_core::markdown::Target::Html);
-            turns_html.push_str(&format!(
-                "<div class='bubble user'>{}</div>\
-                 <div class='bubble assistant'><div class='muted'>{} · {}</div>{}</div>",
-                escape_html(&t.inbound_text),
-                time,
-                escape_html(ka_agent_core::ids::short_id(t.id.as_str())),
-                answer_html
-            ));
-        }
-    }
-    let mode = runtime.effective_mode_for(&who.username);
-    let model = runtime
-        .model_for(who, false)
-        .unwrap_or_else(|| "no model".into());
-    let approvals = runtime
-        .pending_approval_cards(who)
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let waiting = if approvals > 0 {
-        format!("<a class='chip warn' href='/approvals'>{approvals} approval(s) waiting</a>")
+    // The approvals chip leads to an operator page a chat-only session
+    // has no route to.
+    let waiting = if who.is_admin() {
+        "<a class='chip warn' id='chip-approvals' href='/approvals' hidden></a>"
     } else {
-        String::new()
+        ""
     };
     format!(
         "<div id='chatbar'><span class='chip'>{persona} · {role}</span>\
-         <span class='chip'>mode <b id='chip-mode'>{mode}</b></span>\
-         <span class='chip' id='chip-model'>{model}</span>\
+         <span class='chip'>mode <b id='chip-mode'></b></span>\
+         <span class='chip' id='chip-model'></span>\
          <span class='chip' id='chip-ctx' hidden>ctx</span>{waiting}\
          <span class='spacer'></span>\
          <button type='button' data-cmd='/new' title='start a fresh session'>new</button>\
          <button type='button' data-cmd='/retry' title='re-send the last failed turn'>retry</button>\
          <button type='button' data-cmd='/stop' title='abort the running reply'>stop</button>\
          <button type='button' data-cmd='/undo' title='revert the last file change of this session'>undo</button></div>\
-         <div id='chat'><div id='log'>{turns_html}</div>\
+         <div id='chat'><div id='log' data-source='{source}'></div>\
          <form id='send'><textarea id='text' rows='2' placeholder='talk to ka (Enter sends, Shift+Enter newline)'></textarea>\
          <label class='filebtn' title='attach a file (up to 8 MiB)'>attach<input type='file' id='file' hidden></label>\
          <button type='button' id='private' title='start a private conversation (nothing is remembered)'>private</button><button class='primary'>send</button></form></div>\
          <script src=\"/static/chat.js\" defer></script>",
         persona = escape_html(&runtime.persona_name()),
         role = escape_html(&who.role),
-        mode = escape_html(&mode),
-        model = escape_html(&model),
-        waiting = waiting
+        waiting = waiting,
+        source = escape_html(&format!("web:{}", who.username)),
     )
-}
-
-/// `POST /chat/send`: a command or a message from the web chat (fetch).
-pub async fn chat_send(runtime: &Runtime, store: &Store, body: &str) -> crate::Response {
-    chat_send_for(
-        runtime,
-        store,
-        body,
-        "web",
-        &ka_agent_core::Principal::operator(),
-    )
-    .await
-}
-
-/// The same for one user's browser session: every command and turn runs as
-/// `source` (the user is derived from it server-side).
-pub async fn chat_send_for(
-    runtime: &Runtime,
-    store: &Store,
-    body: &str,
-    source: &str,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
-    let text = crate::url_decode(&form_field_url(body, "text").replace('+', " "));
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Response::bad_request("empty text");
-    }
-    match ka_agent_channels::commands::route(runtime, source, &text).await {
-        ka_agent_channels::commands::Outcome::Reply(r) => {
-            Response::json(serde_json::json!({"reply": r}).to_string())
-        }
-        ka_agent_channels::commands::Outcome::Silent => {
-            Response::json(serde_json::json!({"ok": true}).to_string())
-        }
-        ka_agent_channels::commands::Outcome::NotACommand => {
-            let (expanded, refs) =
-                ka_agent_channels::refs::expand(store, &runtime.workspace_for(who), who, &text)
-                    .await;
-            ka_agent_channels::refs::stage_sources(store, source, &refs);
-            match runtime.handle_message(&expanded, source).await {
-                Ok(()) => Response::json(serde_json::json!({"ok": true}).to_string()),
-                Err(e) => {
-                    Response::json(serde_json::json!({"reply": format!("! {e}")}).to_string())
-                }
-            }
-        }
-    }
 }
 
 /// Read one field from an urlencoded body WITHOUT decoding (for callers
@@ -2683,11 +2640,114 @@ fn form_field_url(body: &str, name: &str) -> String {
     String::new()
 }
 
-/// `GET /tasks`: reminders and crons — create them with the same grammar
-/// the chat uses, and pause/resume/trigger/remove each cron.
+/// Row forms share one style: inline, tight, no margins of their own.
+const INLINE_FORMS: &str = "<style>form.inline{display:inline-flex;gap:.3rem;align-items:center;margin:.1rem}form.inline input{width:auto}form.inline button{margin:0}</style>";
+
+/// The pause/resume toggle a live row carries.
+fn pause_toggle(paused: bool) -> &'static str {
+    if paused {
+        "<input type=hidden name=action value=resume><button class=sm>resume</button>"
+    } else {
+        "<input type=hidden name=action value=pause><button class=sm>pause</button>"
+    }
+}
+
+/// A paused row reads as paused, not by its store status.
+fn row_status(status: ka_agent_core::TaskStatus) -> String {
+    match status {
+        ka_agent_core::TaskStatus::Interrupted => "Interrupted (paused)".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The triggers table of `/tasks`: one row per webhook or schedule
+/// trigger — a webhook with its lane's address and whether its secret is
+/// set, a schedule with its cadence and next fire.
+fn trigger_rows(runtime: &Runtime, triggers: &[ka_agent_core::Task], now: &jiff::Zoned) -> String {
+    use ka_agent_runtime::trigger_ops;
+    if triggers.is_empty() {
+        return "<div class=\"empty\">nothing watched from outside — add a trigger above</div>"
+            .to_string();
+    }
+    let base = trigger_ops::hook_base(runtime.store());
+    let mut table = String::new();
+    for t in triggers {
+        let spec = t
+            .payload
+            .as_deref()
+            .and_then(ka_agent_core::TriggerSpec::from_payload);
+        let (kind, next, detail) = match spec.as_ref() {
+            Some(s) if s.kind == ka_agent_core::TriggerKind::Webhook => {
+                let path = s.hook_path.as_deref().unwrap_or("?");
+                let secret = trigger_ops::secret_name(s);
+                let state = if trigger_ops::secret_is_set(&secret) {
+                    "set"
+                } else {
+                    "NOT SET — the lane answers 404"
+                };
+                (
+                    "webhook",
+                    "on delivery".to_string(),
+                    format!(
+                        "<code>{}{}</code><br>secret <code>{}</code> {state}",
+                        escape_html(base.as_deref().unwrap_or("")),
+                        escape_html(&format!("/api/hook/{path}")),
+                        escape_html(&secret)
+                    ),
+                )
+            }
+            Some(s) => (
+                "schedule",
+                t.scheduled_at_ms
+                    .map(|at| escape_html(&ka_agent_core::when::describe(at, now)))
+                    .unwrap_or_else(|| "-".into()),
+                escape_html(&trigger_ops::cadence(s)),
+            ),
+            None => ("trigger", "-".to_string(), String::new()),
+        };
+        let id = escape_html(t.id.as_str());
+        let run = if kind == "schedule" {
+            format!(
+                "<form method=post action=/tasks/trigger class=inline>\
+                 <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=trigger>\
+                 <button class=sm>run now</button></form>"
+            )
+        } else {
+            String::new()
+        };
+        table.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{kind}</td><td>{next}</td><td>{detail}</td><td>{}</td><td>{}</td>\
+             <td class=\"actions\"><form method=post action=/tasks/trigger class=inline>\
+             <input type=hidden name=id value=\"{id}\">{}</form>{run}\
+             <form method=post action=/tasks/trigger class=inline>\
+             <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=remove>\
+             <button class=\"sm danger\">remove</button></form></td></tr>",
+            escape_html(ka_agent_core::ids::short_id(t.id.as_str())),
+            escape_html(&t.title),
+            escape_html(&row_status(t.status)),
+            pause_toggle(matches!(
+                t.status,
+                ka_agent_core::TaskStatus::Interrupted
+            )),
+        ));
+    }
+    format!(
+        "<div class=\"tablewrap\"><table><tr><th>id</th><th>kind</th><th>next</th><th>lane / cadence</th><th>title</th><th>status</th><th></th></tr>{table}</table></div>"
+    )
+}
+
+/// `GET /tasks`: reminders, crons (shell watchers among them) and the
+/// triggers — created with the same grammar the chat uses, and
+/// pause/resume/trigger/remove on each row.
 pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Response {
     let now = runtime.now_zoned();
     let rows = match runtime.scheduled_tasks() {
+        Ok(r) => r,
+        Err(e) => {
+            return result_page(runtime, "/tasks", "Tasks & cron", &e.to_string(), false);
+        }
+    };
+    let triggers = match runtime.list_triggers() {
         Ok(r) => r,
         Err(e) => {
             return result_page(runtime, "/tasks", "Tasks & cron", &e.to_string(), false);
@@ -2712,47 +2772,54 @@ pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Respo
             .filter(|s| !s.tools.is_empty())
             .map(|s| format!("<code>{}</code>", escape_html(&s.tools.join(","))))
             .unwrap_or_else(|| "—".into());
-        let status = format!("{:?}", t.status);
+        // A watcher is a cron by storage, not by nature: say which.
+        let kind = match spec.as_ref() {
+            Some(s) if t.kind == "cron" && s.mode.is_shell_watch() => "cron · watcher",
+            Some(s) if t.kind == "cron" && s.gate_must_print => "cron · wake-watch",
+            _ => t.kind.as_str(),
+        };
+        let paused = matches!(t.status, ka_agent_core::TaskStatus::Interrupted);
+        let id = escape_html(t.id.as_str());
         let actions = if t.kind == "reminder" {
             format!(
                 "<form method=post action=/tasks/snooze class=inline>\
                  <input type=hidden name=id value=\"{id}\">\
                  <input name=when placeholder=30m size=6><button class=sm>snooze</button></form>\
                  <form method=post action=/tasks/cancel class=inline>\
-                 <input type=hidden name=id value=\"{id}\"><button class=\"sm danger\">cancel</button></form>",
-                id = escape_html(t.id.as_str())
+                 <input type=hidden name=id value=\"{id}\"><button class=\"sm danger\">cancel</button></form>"
             )
         } else {
-            let paused = matches!(t.status, ka_agent_core::TaskStatus::Interrupted);
-            let toggle = if paused {
-                "<input type=hidden name=action value=resume><button class=sm>resume</button>"
-            } else {
-                "<input type=hidden name=action value=pause><button class=sm>pause</button>"
-            };
             format!(
                 "<form method=post action=/tasks/cron class=inline>\
-                 <input type=hidden name=id value=\"{id}\">{toggle}</form>\
+                 <input type=hidden name=id value=\"{id}\">{}</form>\
                  <form method=post action=/tasks/cron class=inline>\
                  <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=trigger>\
                  <button class=sm>run now</button></form>\
                  <form method=post action=/tasks/cron class=inline>\
                  <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=remove>\
                  <button class=\"sm danger\">remove</button></form>",
-                id = escape_html(t.id.as_str())
+                pause_toggle(paused)
             )
         };
         table.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"actions\">{}</td></tr>",
             escape_html(ka_agent_core::ids::short_id(t.id.as_str())),
-            escape_html(&t.kind),
+            escape_html(kind),
             escape_html(&role),
             next,
             escape_html(&t.title),
             tools,
-            escape_html(&status),
+            escape_html(&row_status(t.status)),
             actions
         ));
     }
+    let scheduled = if table.is_empty() {
+        "<div class=\"empty\">nothing scheduled</div>".to_string()
+    } else {
+        format!(
+            "<div class=\"tablewrap\"><table><tr><th>id</th><th>kind</th><th>role</th><th>next</th><th>title</th><th>tools</th><th>status</th><th></th></tr>{table}</table></div>"
+        )
+    };
     let body = format!(
         "<div class=\"grid2\">\
          <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new cron</span></div>\
@@ -2769,6 +2836,31 @@ pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Respo
          <textarea name=args rows=3 placeholder=\"tomorrow 9am call the bank\"></textarea></label>\
          <button class=primary>set reminder</button></form>\
          <p class=\"muted small\">Reminders notify; they never spend a model turn.</p></div>\
+         <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new watcher</span></div>\
+         <form method=post action=/tasks/add>\
+         <input type=hidden name=kind value=watcher>\
+         <label class=field><span>Schedule, a name, then the command — exactly like <code>/watch</code></span>\
+         <textarea name=args rows=3 placeholder=\"every 5m build -- make test\"></textarea></label>\
+         <button class=primary>start watcher</button></form>\
+         <p class=\"muted small\">Runs the command with no model; you hear from it only when it prints. Add <code>--wake</code> to ask the model instead.</p></div>\
+         <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new schedule trigger</span></div>\
+         <form method=post action=/tasks/add>\
+         <input type=hidden name=kind value=schedule>\
+         <label class=field><span>Schedule + prompt, exactly like <code>/watch schedule</code></span>\
+         <textarea name=args rows=3 placeholder=\"every weekday at 9 check the build\"></textarea></label>\
+         <button class=primary>start trigger</button></form>\
+         <p class=\"muted small\">A prompt that runs in its own session with machine memory only — nothing comes back into the chat.</p></div>\
+         <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new webhook trigger</span></div>\
+         <form method=post action=/tasks/webhook>\
+         <label class=field><span>Path under <code>/api/hook/</code></span><input name=path placeholder=\"ci/ping\" required></label>\
+         <label class=field><span>What to do with each delivery (its body is appended)</span>\
+         <textarea name=prompt rows=3 placeholder=\"a CI run finished: summarize it\"></textarea></label>\
+         <label class=field><span>Only deliveries whose body matches this regex (optional)</span>\
+         <input name=filter placeholder=\"&quot;status&quot;: &quot;failed&quot;\"></label>\
+         <label class=field><span>Largest delivery accepted, KiB (16–64; 16 if left empty)</span>\
+         <input name=max_body type=number min=16 max=64 placeholder=\"16\"></label>\
+         <button class=primary>start webhook</button></form>\
+         <p class=\"muted small\">The lane answers 404 until its secret is set; the reply says which.</p></div>\
          </div>\
          <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">calendar digest</span></div>\
          <form method=post action=/tasks/calendar class=formrow>\
@@ -2776,27 +2868,23 @@ pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Respo
          <button>run /calendar</button></form>\
          <p class=\"muted small\">The same command as the chat: a daily digest at <code>calendar.digest_time</code>, or render today's.</p></div>\
          <h2>Scheduled</h2>\
-         {}",
-        if table.is_empty() {
-            "<div class=\"empty\">nothing scheduled</div>".to_string()
-        } else {
-            format!(
-                "<div class=\"tablewrap\"><table><tr><th>id</th><th>kind</th><th>role</th><th>next</th><th>title</th><th>tools</th><th>status</th><th></th></tr>{table}</table></div>\
-                 <style>form.inline{{display:inline-flex;gap:.3rem;align-items:center;margin:.1rem}}form.inline input{{width:auto}}form.inline button{{margin:0}}</style>"
-            )
-        }
+         {scheduled}\
+         <h2>Triggers</h2>\
+         {}{INLINE_FORMS}",
+        trigger_rows(runtime, &triggers, &now)
     );
     nav_page_sub(
         runtime,
         "/tasks",
         "Tasks & cron",
-        "Scheduled prompts and reminders, with the same grammar as /cron and /remind — plus pause, resume, trigger and remove.",
+        "Scheduled prompts, reminders, shell watchers and triggers — the same grammar as /cron, /remind and /watch — plus pause, resume, trigger and remove.",
         body,
     )
 }
 
-/// `POST /tasks/add`: run the router's own `/cron add` / `/remind` so the
-/// web and the chat share one parser and one reply.
+/// `POST /tasks/add`: run the router's own `/cron add`, `/remind`,
+/// `/watch` or `/watch schedule` so the web and the chat share one parser
+/// and one reply.
 pub async fn tasks_add(runtime: &Runtime, body: &str) -> crate::Response {
     let kind = form_field(body, "kind");
     let args = form_field(body, "args").trim().to_string();
@@ -2811,11 +2899,13 @@ pub async fn tasks_add(runtime: &Runtime, body: &str) -> crate::Response {
     }
     let command = match kind.as_str() {
         "reminder" => format!("/remind {args}"),
+        "watcher" => format!("/watch {args}"),
+        "schedule" => format!("/watch schedule {args}"),
         _ => format!("/cron add {args}"),
     };
     match ka_agent_channels::commands::route(runtime, "web", &command).await {
         ka_agent_channels::commands::Outcome::Reply(reply) => {
-            let ok = !reply.starts_with('!');
+            let ok = !reply.starts_with('!') && !reply.starts_with("usage:");
             result_page(runtime, "/tasks", "Tasks & cron", &reply, ok)
         }
         ka_agent_channels::commands::Outcome::Silent => {
@@ -2827,6 +2917,99 @@ pub async fn tasks_add(runtime: &Runtime, body: &str) -> crate::Response {
     }
 }
 
+/// `POST /tasks/webhook`: the webhook form's own fields, through the same
+/// creation the `/watch webhook` command uses (so a prompt may carry
+/// anything, quotes and dashes included).
+pub fn tasks_webhook(
+    runtime: &Runtime,
+    who: &ka_agent_core::Principal,
+    body: &str,
+) -> crate::Response {
+    use ka_agent_runtime::trigger_ops::WebhookArgs;
+    let path = form_field(body, "path");
+    let prompt = form_field(body, "prompt");
+    let filter = form_field(body, "filter");
+    if path.trim().is_empty() || prompt.trim().is_empty() {
+        return result_page(
+            runtime,
+            "/tasks",
+            "Tasks & cron",
+            "the webhook needs a path and a prompt",
+            false,
+        );
+    }
+    let max_body_bytes = match form_field(body, "max_body").trim() {
+        "" => None,
+        n => match n
+            .parse::<u64>()
+            .ok()
+            .and_then(|kib| ka_agent_runtime::trigger_ops::body_cap_kib(Some(kib)).ok())
+        {
+            Some(cap) => cap,
+            None => {
+                return result_page(
+                    runtime,
+                    "/tasks",
+                    "Tasks & cron",
+                    "the size is a number of KiB (16 to 64)",
+                    false,
+                );
+            }
+        },
+    };
+    let reply = ka_agent_channels::commands::add_webhook_trigger(
+        runtime,
+        "web",
+        who,
+        &WebhookArgs {
+            hook_path: &path,
+            prompt: &prompt,
+            secret: None,
+            filter: Some(filter.trim()).filter(|f| !f.is_empty()),
+            max_body_bytes,
+            tools: Vec::new(),
+            preflight: false,
+        },
+    );
+    let ok = !reply.starts_with('!') && !reply.starts_with("usage:");
+    result_page(runtime, "/tasks", "Tasks & cron", &reply, ok)
+}
+
+/// `POST /tasks/trigger`: pause/resume/trigger/remove one trigger — the
+/// same `trigger_ops` `/watch` and `ka-agent watch` use.
+pub fn tasks_trigger(runtime: &Runtime, body: &str) -> crate::Response {
+    use ka_agent_runtime::trigger_ops;
+    let id = form_field(body, "id");
+    let action = form_field(body, "action");
+    let task = match trigger_ops::resolve_for(runtime.store(), &id, ka_agent_core::OPERATOR_USER) {
+        Ok(t) => t,
+        Err(e) => return result_page(runtime, "/tasks", "Tasks & cron", &e, false),
+    };
+    let now = runtime.now_zoned();
+    let result = match action.as_str() {
+        "pause" => trigger_ops::pause(runtime.store(), &task).map(|()| "paused".to_string()),
+        "resume" => {
+            trigger_ops::resume(runtime.store(), &task, &now).map(|(what, next)| match next {
+                Some(ms) => {
+                    format!(
+                        "resumed — {what} {}",
+                        ka_agent_core::when::describe(ms, &now)
+                    )
+                }
+                None => format!("resumed — {what}"),
+            })
+        }
+        "trigger" => trigger_ops::fire_now(runtime.store(), &task)
+            .map(|()| "armed for the next tick".to_string()),
+        "remove" => trigger_ops::remove(runtime.store(), &task).map(|()| "removed".to_string()),
+        other => Err(format!("unknown action {other:?}")),
+    };
+    match result {
+        Ok(msg) => result_page(runtime, "/tasks", "Tasks & cron", &msg, true),
+        Err(e) => result_page(runtime, "/tasks", "Tasks & cron", &e, false),
+    }
+}
+
 /// `POST /tasks/cron`: pause/resume/trigger/remove one cron (same code as
 /// `ka-agent cron`).
 /// `POST /tasks/calendar`: the router's `/calendar` (add/today).
@@ -2834,7 +3017,7 @@ pub async fn tasks_calendar(runtime: &Runtime, body: &str) -> crate::Response {
     let args = form_field(body, "args").trim().to_string();
     match ka_agent_channels::commands::route(runtime, "web", &format!("/calendar {args}")).await {
         ka_agent_channels::commands::Outcome::Reply(reply) => {
-            let ok = !reply.starts_with('!');
+            let ok = !reply.starts_with('!') && !reply.starts_with("usage:");
             result_page(runtime, "/tasks", "Tasks & cron", &reply, ok)
         }
         _ => result_page(
@@ -3200,13 +3383,22 @@ pub async fn memory_forget(runtime: &Runtime, body: &str) -> crate::Response {
 /// The fetch path of the approval card buttons (chat.js).
 pub async fn approvals_decide_json(runtime: &Runtime, body: &str, source: &str) -> crate::Response {
     let id = form_field(body, "id");
+    // A missing or unknown decision is refused: nothing here falls back to
+    // "deny" — a form that lost its button must not deny an approval.
     let decision = match form_field(body, "decision").as_str() {
         "y" => ApprovalDecision::Allow,
-        _ => ApprovalDecision::Deny,
+        "n" => ApprovalDecision::Deny,
+        "session" => {
+            return match runtime.decide_for_session(&id, source).await {
+                Ok(()) => Response::json(serde_json::json!({"ok": true}).to_string()),
+                Err(e) => json_error(&e.to_string()),
+            };
+        }
+        other => return json_error(&format!("unknown decision {other:?} — use y, n or session")),
     };
     match runtime.decide(&id, decision, source).await {
         Ok(()) => Response::json(serde_json::json!({"ok": true}).to_string()),
-        Err(e) => Response::json(serde_json::json!({"error": e.to_string()}).to_string()),
+        Err(e) => json_error(&e.to_string()),
     }
 }
 
@@ -3559,7 +3751,18 @@ pub fn memory_candidate(
     let id = form_field(body, "id");
     let applied = match form_field(body, "decision").as_str() {
         "y" => runtime.accept_candidate(&id, who),
-        _ => runtime.reject_candidate(&id, who),
+        "n" => runtime.reject_candidate(&id, who),
+        other => {
+            return Response::html(runtime_page(
+                runtime,
+                "Memory",
+                format!(
+                    "<p>unknown decision {}: nothing was changed — use accept or reject</p>\
+                     <p><a href=\"/memory\">back</a></p>",
+                    escape_html(other)
+                ),
+            ));
+        }
     };
     match applied {
         // Ok(false): unknown or already-settled candidate — say so instead of
@@ -3685,7 +3888,16 @@ pub async fn approvals_decide(runtime: &Runtime, body: &str, source: &str) -> cr
     }
     let decision = match form_field(body, "decision").as_str() {
         "y" => ApprovalDecision::Allow,
-        _ => ApprovalDecision::Deny,
+        "n" => ApprovalDecision::Deny,
+        other => {
+            return result_page(
+                runtime,
+                "/approvals",
+                "Approvals",
+                &format!("unknown decision {other:?} — nothing was changed; use allow or deny"),
+                false,
+            );
+        }
     };
     match runtime.decide(&id, decision, source).await {
         Ok(()) => Response::redirect("/approvals"),
@@ -3766,10 +3978,16 @@ pub fn intents(runtime: &Runtime, store: &Store) -> crate::Response {
             )
         })
         .collect();
-    let body = format!(
-        "<table><tr><th>id</th><th>tool</th><th>status</th><th>summary</th></tr>{}</table>",
-        rows.join("")
-    );
+    let body = if intents.is_empty() {
+        "<div class=\"empty\">no external-write intents yet — a tool that acts outside the \
+         workspace records each attempt here</div>"
+            .to_string()
+    } else {
+        format!(
+            "<table><tr><th>id</th><th>tool</th><th>status</th><th>summary</th></tr>{}</table>",
+            rows.join("")
+        )
+    };
     nav_page_sub(
         runtime,
         "/intents",
@@ -3814,7 +4032,7 @@ pub fn usage(runtime: &Runtime, store: &Store, format: Option<&str>) -> crate::R
         let mut out = String::from("day,user,model,turns,tokens,cost_usd\n");
         for (day, user, model, turns, tokens, cost) in &buckets {
             out.push_str(&format!(
-                "{day},{},\"{}\" ,{turns},{tokens},{cost:.6}\n",
+                "{day},{},\"{}\",{turns},{tokens},{cost:.6}\n",
                 csv_field(user),
                 model.replace('"', "\"\"")
             ));
@@ -4004,6 +4222,16 @@ pub async fn settings_apply(runtime: &Runtime, body: &str) -> crate::Response {
     let Some(path) = runtime.config_path() else {
         return Response::see_other("/status");
     };
+    // A page rendered before the file last changed would write every other
+    // key back to its stale value: it is refused, and nothing is written.
+    let stamp = crate::url_decode(&form_field_url(body, "config_stamp").replace('+', " "));
+    if !stamp.trim().is_empty() && stamp.trim() != config_stamp(&path) {
+        return status_with_flash(
+            runtime,
+            "<p class='bad'>the config changed since this page was loaded — nothing was written; \
+             reload the page and apply your change again</p>",
+        );
+    }
     use ka_agent_core::config_keys::{KEYS, KeySpec};
     let mut pending: Vec<(&'static KeySpec, String)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -4030,12 +4258,24 @@ pub async fn settings_apply(runtime: &Runtime, body: &str) -> crate::Response {
     }
     let mut applied: Vec<String> = Vec::new();
     for (spec, rendered) in &pending {
+        // A field sent back with the value it already has is not a change:
+        // it is neither written nor reported as saved.
+        let unchanged = ka_agent_core::config_file::get(&path, spec.path)
+            .ok()
+            .flatten()
+            .is_some_and(|current| ka_agent_core::config_file::same_value(&current, rendered));
+        if unchanged {
+            continue;
+        }
         match ka_agent_core::config_file::set(&path, spec.path, rendered) {
             Ok(_) => applied.push(format!("{} = {rendered}", spec.path)),
             Err(e) => errors.push(format!("{}: {e}", spec.path)),
         }
     }
     let mut flash = String::new();
+    if applied.is_empty() && errors.is_empty() {
+        flash = "<p class='muted'>nothing to save — no value changed</p>".into();
+    }
     if !applied.is_empty() {
         match ka_agent_core::DaemonConfig::load(&path) {
             Ok(cfg) => {
@@ -4049,7 +4289,7 @@ pub async fn settings_apply(runtime: &Runtime, body: &str) -> crate::Response {
                         String::new()
                     } else {
                         format!(
-                            " — restart needed for: {}",
+                            " — restart needed for: {} — run `ka-agent restart`",
                             escape_html(&restart.join(", "))
                         )
                     }

@@ -158,7 +158,7 @@ default_role = "member"             # role an auto-provisioned user gets
 | KBs | KBs whose `kb_access` intersects the user's groups, plus owned, plus all for admin; `kagent__kb_search`, `@kb:` refs and the web KB route share the check | `no knowledge base matches` |
 | Budget | the user's `quota_daily_usd` when set, else the role cap, else the profile; `meta["budget:user:<username>"]` | that user pauses; nobody else |
 | Audit | every row carries the acting username beside the chain, and the role | n/a (stamped) |
-| Cron, Trigger | creator username in the payload; tools re-clamped at every fire (a trigger's role is re-resolved from the user row first — ADR-0005); `/cron list`, `/reminders` and `/cron rm` are scoped to the caller's user | a user never sees or cancels another's jobs; a demoted user's trigger narrows at the next fire |
+| Cron, Trigger, Watch | creator username in the payload; tools re-clamped at every fire (a trigger's role is re-resolved from the user row first — ADR-0005); `/cron list`, `/reminders`, `/cron rm`, `/watch` and every `/watch <verb> <id>` are scoped to the caller's user; a gate and a shell watcher (`--if`, `/watch … -- <command>`) are the operator's alone, from a local surface — a member's web session is a local surface and still not the operator's | a user never sees or cancels another's jobs; a demoted user's trigger narrows at the next fire; no subject's surface can schedule a shell command |
 | Users | `user disable` clears web sessions, silences identities, pauses crons; identity resolution refuses disabled users | no reply + one `<channel>.unauthorized` audit row |
 
 ## Web relay and browser sessions
@@ -170,8 +170,9 @@ default_role = "member"             # role an auto-provisioned user gets
   per 15 minutes lock that username out (audited).
 - Sessions live in the `web_sessions` table (survive restarts, swept on
   access) behind the same `HttpOnly; SameSite=Strict` cookie.
-- A non-admin user's cookie reaches `/` (their chat and history),
-  `/chat/send`, `/upload`, `/file/*` and `/events` only. `/events` is
+- A non-admin user's cookie reaches `/` (their chat, a shell the script
+  fills), `/op` (`status`, `say` and `history` — never `command`),
+  `/upload`, `/file/*` and `/events` only. `/events` is
   filtered server-side: a stream carries envelopes stamped with its own
   `web:<user>` source, never another user's turns or admin-only events.
 - Admin (the user whose role is `admin`) sees the full panel; the role is

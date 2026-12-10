@@ -83,6 +83,7 @@ fn spec(text: &str, recurrence_ms: Option<i64>) -> CronSpec {
         role: None,
         username: None,
         tools: Vec::new(),
+        gate_must_print: false,
     }
 }
 
@@ -186,9 +187,11 @@ async fn recurring_cron_skips_missed_occupations() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A failing no-agent cron is marked `failed` and NOT re-armed.
+/// A no-agent handler that fails (the calendar host was down) is a blip,
+/// not a dead job: the occurrence is recorded `failed` and said on the
+/// surface, and a recurring job keeps its cadence.
 #[tokio::test]
-async fn failing_no_agent_cron_fails_without_rearm() {
+async fn a_failing_no_agent_cron_keeps_its_cadence() {
     let root = root("failing");
     let store = store_at(&root.join("data"));
     let notes = Arc::new(Notes::default());
@@ -202,12 +205,45 @@ async fn failing_no_agent_cron_fails_without_rearm() {
         .unwrap();
     rt.fire_due_tasks().await.unwrap();
 
+    let live = store.cron_tasks().unwrap();
+    assert_eq!(live.len(), 1, "a blip must not kill a recurring job");
     assert!(
-        store.cron_tasks().unwrap().is_empty(),
-        "failed cron leaves the live set"
+        live[0].scheduled_at_ms.unwrap() > now,
+        "re-armed strictly after now"
     );
     let seen = notes.0.lock().unwrap().join("\n");
-    assert!(seen.contains("error[cron]"), "failure surfaced: {seen}");
+    assert!(
+        seen.contains("could not run: boom") && seen.contains("tries again at its next fire"),
+        "failure surfaced: {seen}"
+    );
+    let runs = store.runs_for(live[0].id.as_str(), 5).unwrap();
+    assert_eq!(runs[0].status, "failed");
+    assert_eq!(runs[0].error_message.as_deref(), Some("handler failed"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A one-shot whose handler fails is spent (`failed`), and it says so.
+#[tokio::test]
+async fn a_failing_one_shot_no_agent_cron_is_spent() {
+    let root = root("failing-once");
+    let store = store_at(&root.join("data"));
+    let notes = Arc::new(Notes::default());
+    let rt = runtime_with(&root, Arc::clone(&store), Arc::clone(&notes));
+    rt.set_no_agent_handler("echo", Arc::new(|_: &str| Err("boom".to_string())));
+
+    rt.add_cron(spec("bad", None), ka_agent_core::now_ms() - 1, &op())
+        .unwrap();
+    rt.fire_due_tasks().await.unwrap();
+
+    assert!(
+        store.cron_tasks().unwrap().is_empty(),
+        "a spent one-shot leaves the live set"
+    );
+    let seen = notes.0.lock().unwrap().join("\n");
+    assert!(
+        seen.contains("could not run: boom"),
+        "failure surfaced: {seen}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -225,7 +261,7 @@ async fn unknown_no_agent_kind_is_refused() {
     rt.fire_due_tasks().await.unwrap();
 
     let seen = notes.0.lock().unwrap().join("\n");
-    assert!(seen.contains("no handler for kind"), "surface saw: {seen}");
+    assert!(seen.contains("nothing handles kind"), "surface saw: {seen}");
     assert!(store.cron_tasks().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -426,7 +462,7 @@ async fn recurring_beyond_grace_skips_and_rearms_oneshot_is_missed() {
 
     let seen = notes.0.lock().unwrap().join("\n");
     assert!(
-        seen.contains("skipped a missed occurrence (overdue by 2h); re-armed"),
+        seen.contains("skipped a missed occurrence (overdue by 2h)"),
         "surface saw: {seen}"
     );
     assert!(seen.contains("'once' missed (overdue by 2h)"), "{seen}");
@@ -646,5 +682,121 @@ async fn cron_gates_skip_and_inject() {
     assert!(note.contains("echo[report]"), "{note}");
     let run = store.runs_for(ok.as_str(), 1).unwrap();
     assert_eq!(run.first().map(|r| r.status.as_str()), Some("fired"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `/watch <when> <name> -- <command>` (the built-in shell watcher): the
+/// command runs with no model and the watcher speaks only when it prints.
+/// Silence re-arms with no event and no run row; output is a `⏰ watch`
+/// notice with the first lines; a failing command is said once, recorded
+/// `failed`, and a recurring watcher keeps its cadence.
+#[tokio::test]
+async fn a_shell_watcher_speaks_only_when_its_command_prints() {
+    let root = root("shell-watch");
+    let store = store_at(&root.join("data"));
+    let notes = Arc::new(Notes::default());
+    let rt = runtime_with(&root, Arc::clone(&store), Arc::clone(&notes));
+    assert!(
+        rt.has_no_agent_handler(ka_agent_core::SHELL_WATCH),
+        "the shell watcher is built in"
+    );
+    let watch = || ka_agent_core::CronMode::NoAgent(ka_agent_core::SHELL_WATCH.into());
+    let now = ka_agent_core::now_ms();
+
+    let mut loud = spec("printf 'build ok\\nsecond line'", None);
+    loud.mode = watch();
+    let said = rt
+        .add_cron_as(loud, now - 1, &op(), Some("build".into()))
+        .unwrap();
+    let mut quiet = spec("true", Some(3_600_000));
+    quiet.mode = watch();
+    let silent = rt
+        .add_cron_as(quiet, now - 1, &op(), Some("idle".into()))
+        .unwrap();
+    let mut broken = spec("exit 3", Some(3_600_000));
+    broken.mode = watch();
+    let failed = rt
+        .add_cron_as(broken, now - 1, &op(), Some("flaky".into()))
+        .unwrap();
+
+    rt.fire_due_tasks().await.unwrap();
+
+    let seen = notes.0.lock().unwrap().join("\n");
+    assert!(
+        seen.contains("⏰ watch build: build ok\nsecond line"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("⏰ watch flaky: exited with exit status 3"),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("idle"),
+        "a silent watcher says nothing: {seen}"
+    );
+    // The one-shot settled; the recurring ones keep their cadence.
+    assert_eq!(
+        store.get_task(&said).unwrap().unwrap().status,
+        ka_agent_core::TaskStatus::Succeeded
+    );
+    for id in [&silent, &failed] {
+        let row = store.get_task(id).unwrap().unwrap();
+        assert_eq!(row.status, ka_agent_core::TaskStatus::Queued, "{row:?}");
+    }
+    let runs = store.runs_for(said.as_str(), 5).unwrap();
+    assert_eq!(runs.first().map(|r| r.status.as_str()), Some("fired"));
+    assert!(
+        store.runs_for(silent.as_str(), 5).unwrap().is_empty(),
+        "silence records no run"
+    );
+    let runs = store.runs_for(failed.as_str(), 5).unwrap();
+    assert_eq!(runs.first().map(|r| r.status.as_str()), Some("failed"));
+    // Only the watchers are listed as watches, by their names.
+    let listed = rt
+        .list_shell_watches_for(ka_agent_core::OPERATOR_USER)
+        .unwrap();
+    let mut names: Vec<String> = listed.iter().map(|t| t.title.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["flaky", "idle"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A wake-watch (`--wake`) runs only when its command prints: a silent
+/// exit 0 is silence — no event, no run row — where a plain gate would run.
+#[tokio::test]
+async fn a_wake_watch_runs_only_when_its_command_prints() {
+    let root = root("wake-watch");
+    let store = store_at(&root.join("data"));
+    let notes = Arc::new(Notes::default());
+    let rt = runtime_with(&root, Arc::clone(&store), Arc::clone(&notes));
+    rt.set_no_agent_handler("echo", Arc::new(|arg: &str| Ok(format!("echo[{arg}]"))));
+
+    let mut quiet = spec("quiet-check", Some(3_600_000));
+    quiet.gate = Some("true".into());
+    quiet.gate_must_print = true;
+    let silent = rt
+        .add_cron(quiet, ka_agent_core::now_ms() - 1, &op())
+        .unwrap();
+    rt.fire_due_tasks().await.unwrap();
+    assert!(
+        store.runs_for(silent.as_str(), 5).unwrap().is_empty(),
+        "silence records no run"
+    );
+    assert_eq!(
+        store.get_task(&silent).unwrap().unwrap().status,
+        ka_agent_core::TaskStatus::Queued
+    );
+
+    let mut loud = spec("loud-check", Some(3_600_000));
+    loud.gate = Some("echo ready".into());
+    loud.gate_must_print = true;
+    let woke = rt
+        .add_cron(loud, ka_agent_core::now_ms() - 1, &op())
+        .unwrap();
+    rt.fire_due_tasks().await.unwrap();
+    let seen = notes.0.lock().unwrap().join("\n");
+    assert!(seen.contains("echo[loud-check]"), "{seen}");
+    let runs = store.runs_for(woke.as_str(), 1).unwrap();
+    assert_eq!(runs.first().map(|r| r.status.as_str()), Some("fired"));
     let _ = std::fs::remove_dir_all(&root);
 }

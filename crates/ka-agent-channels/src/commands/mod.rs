@@ -16,6 +16,7 @@ mod rules;
 mod schedule;
 mod session;
 mod update;
+mod watch;
 /// The interactive pickers (`/model`, `/mode`, `/effort`) exported for
 /// the surfaces that render them natively (Telegram's keyboards build
 /// on the same strings).
@@ -24,6 +25,7 @@ mod skills;
 
 pub use misc::{fmt_interval, local_compact};
 pub use schedule::{cron_add, cron_list_text};
+pub use watch::add_webhook_trigger;
 
 use ka_agent_runtime::Runtime;
 use std::pin::Pin;
@@ -282,6 +284,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         reach: Reach::Everywhere,
         run: schedule::run_cron,
+    },
+    CommandSpec {
+        name: "watch",
+        args: "[list|webhook|schedule|every <when> <name> -- <command>]",
+        summary: "watchers: a command on a schedule (no model), a webhook, or a prompt outside this chat",
+        example: "/watch every 5m build -- make test",
+        telegram: true,
+        aliases: &[],
+        reach: Reach::Everywhere,
+        run: watch::run_watch,
     },
     CommandSpec {
         name: "calendar",
@@ -575,6 +587,42 @@ pub fn allowed_for(runtime: &Runtime, role: &str, name: &str) -> bool {
         || FLOOR.contains(&spec.name)
 }
 
+/// The command a mistyped word most likely meant: the closest name or
+/// alias within a typo or two (one for short words, none for the very
+/// short). `None` when nothing is close.
+fn closest_command(name: &str) -> Option<&'static str> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for c in COMMANDS {
+        for candidate in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
+            let d = edit_distance(name, candidate);
+            let limit = match candidate.len() {
+                0..=2 => 0,
+                3..=4 => 1,
+                _ => 2,
+            };
+            if d <= limit && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, candidate));
+            }
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// Levenshtein distance between two words.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut next = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            next.push((row[j] + cost).min(row[j + 1] + 1).min(next[j] + 1));
+        }
+        row = next;
+    }
+    row[b.len()]
+}
+
 /// Route one inbound line. `source` is the channel identity
 /// (`telegram:12345`, `matrix:@a:b`) used for provenance.
 pub async fn route(runtime: &Runtime, source: &str, text: &str) -> Outcome {
@@ -586,14 +634,23 @@ pub async fn route(runtime: &Runtime, source: &str, text: &str) -> Outcome {
     }
     // `/status@my_bot`: Telegram appends the bot's name in groups.
     let word = word.split('@').next().unwrap_or(word);
-    let Some(name) = word.strip_prefix('/') else {
+    let Some(typed) = word.strip_prefix('/') else {
         return Outcome::NotACommand;
     };
+    // `/Status` is `/status`: a phone capitalizes the first letter, and
+    // a command somebody typed should not be called unknown for that.
+    let lower = typed.to_ascii_lowercase();
+    let name = lower.as_str();
     let Some(spec) = COMMANDS
         .iter()
         .find(|c| c.name == name || c.aliases.contains(&name))
     else {
-        return Outcome::Reply(format!("unknown command {word} — /help lists them"));
+        return Outcome::Reply(match closest_command(name) {
+            Some(near) => {
+                format!("unknown command {word} — did you mean /{near}? (/help lists them all)")
+            }
+            None => format!("unknown command {word} — /help lists them"),
+        });
     };
     if matches!(spec.reach, Reach::Local) && !ka_agent_core::is_local_source(source) {
         return Outcome::Reply(format!(
@@ -775,6 +832,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_capitalized_command_is_the_command_and_a_typo_get_a_suggestion() {
+        let runtime = test_runtime();
+        // A phone capitalizes the first letter; that is still the command.
+        assert_eq!(
+            route(&runtime, "console", "/HELP").await,
+            Outcome::Reply(help_text())
+        );
+        // A typo names the command it most likely meant.
+        assert_eq!(
+            route(&runtime, "console", "/statu").await,
+            Outcome::Reply(
+                "unknown command /statu — did you mean /status? (/help lists them all)".into()
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn start_deep_link_payload_is_ignored() {
         let runtime = test_runtime();
         // The router resolves the sender to a user: link the identity the
@@ -898,5 +972,335 @@ mod tests {
             reply.contains("/skill <name> <text>") || reply.contains("skills enable"),
             "{reply}"
         );
+    }
+
+    /// `/watch` through the router; every reply is text.
+    async fn watch(runtime: &Runtime, source: &str, text: &str) -> String {
+        let Outcome::Reply(reply) = route(runtime, source, text).await else {
+            panic!("expected a reply to {text}")
+        };
+        reply
+    }
+
+    /// The short id a listing line starts with, found by what it names.
+    fn id_of(list: &str, needle: &str) -> String {
+        list.lines()
+            .find(|l| l.contains(needle))
+            .and_then(|l| l.split('[').nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{list}"))
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn watch_separates_a_command_a_prompt_and_a_webhook() {
+        let runtime = test_runtime();
+        // No command and no prompt marker: the two kinds spend differently,
+        // so the watch refuses to guess.
+        let which = watch(&runtime, "console", "/watch every 5m check the build").await;
+        assert!(which.starts_with("usage: /watch every"), "{which}");
+
+        // A shell watcher: no model, heard from only when it prints.
+        let made = watch(&runtime, "console", "/watch every 1h build -- printf ok").await;
+        assert!(made.starts_with("watching build"), "{made}");
+        assert!(
+            made.contains("no model") && made.contains("only when it prints"),
+            "{made}"
+        );
+        let made = watch(
+            &runtime,
+            "console",
+            "/watch add every 1h deploy -- printf shipped --wake",
+        )
+        .await;
+        assert!(
+            made.contains("asks the model only when the command prints"),
+            "{made}"
+        );
+
+        // A schedule trigger: the model, outside the chat.
+        let made = watch(
+            &runtime,
+            "console",
+            "/watch schedule every day at 9 summarize the inbox",
+        )
+        .await;
+        assert!(
+            made.contains("created — schedule") && made.contains("machine memory only"),
+            "{made}"
+        );
+
+        // A webhook trigger: the lane's address and the secret to set.
+        let made = watch(
+            &runtime,
+            "console",
+            r#"/watch webhook ci/ping triage it --filter '"failed"'"#,
+        )
+        .await;
+        assert!(
+            made.contains("created — webhook ci/ping")
+                && made.contains("/api/hook/ci/ping")
+                && made.contains("NOT SET"),
+            "{made}"
+        );
+
+        // The list shows every kind, one line each.
+        let list = watch(&runtime, "console", "/watch").await;
+        assert_eq!(list.lines().count(), 4, "{list}");
+        assert!(
+            list.contains("build") && list.contains("(no model)"),
+            "{list}"
+        );
+        assert!(
+            list.contains("deploy") && list.contains("wakes the model"),
+            "{list}"
+        );
+        assert!(
+            list.contains("schedule daily 09:00") && list.contains("summarize the inbox"),
+            "{list}"
+        );
+        assert!(
+            list.contains("webhook ci/ping") && list.contains("secret trigger.ci-ping (NOT SET"),
+            "{list}"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_operations_cover_triggers_and_watchers() {
+        let runtime = test_runtime();
+        watch(&runtime, "console", "/watch every 1h build -- printf ok").await;
+        watch(&runtime, "console", "/watch webhook ci/ping triage it").await;
+        let list = watch(&runtime, "console", "/watch list").await;
+        let watcher = id_of(&list, "build");
+        let hook = id_of(&list, "ci/ping");
+
+        // Nothing has run yet.
+        let said = watch(&runtime, "console", &format!("/watch runs {watcher}")).await;
+        assert!(
+            said.contains(&format!("watch {watcher}: no runs yet")),
+            "{said}"
+        );
+        let said = watch(&runtime, "console", &format!("/watch runs {hook}")).await;
+        assert!(
+            said.contains(&format!("trigger {hook}: no runs yet")),
+            "{said}"
+        );
+
+        // A paused watcher says how to lift the pause; resumed it has a
+        // next fire.
+        let said = watch(&runtime, "console", &format!("/watch pause {watcher}")).await;
+        assert!(said.contains(&format!("watch {watcher} paused")), "{said}");
+        let said = watch(&runtime, "console", &format!("/watch run {watcher}")).await;
+        assert!(said.contains("is paused — resume it"), "{said}");
+        let said = watch(&runtime, "console", &format!("/watch resume {watcher}")).await;
+        assert!(said.contains("resumed — next"), "{said}");
+
+        // A webhook fires when something POSTs to it; paused, it waits for
+        // deliveries. The memory scope is a webhook's alone.
+        let said = watch(&runtime, "console", &format!("/watch run {hook}")).await;
+        assert!(
+            said.contains("it fires when something POSTs to it"),
+            "{said}"
+        );
+        let said = watch(&runtime, "console", &format!("/watch scope {hook} creator")).await;
+        assert!(
+            said.contains(&format!("trigger {hook} memory scope creator")),
+            "{said}"
+        );
+        let said = watch(
+            &runtime,
+            "console",
+            &format!("/watch scope {watcher} creator"),
+        )
+        .await;
+        assert!(said.contains("no trigger matches"), "{said}");
+        let said = watch(&runtime, "console", &format!("/watch pause {hook}")).await;
+        assert!(said.contains(&format!("trigger {hook} paused")), "{said}");
+        let said = watch(&runtime, "console", &format!("/watch resume {hook}")).await;
+        assert!(said.contains("waiting for the next delivery"), "{said}");
+
+        // Every removal word removes, and then nothing is watched.
+        let said = watch(&runtime, "console", &format!("/watch unwatch {watcher}")).await;
+        assert!(said.contains(&format!("watch {watcher} removed")), "{said}");
+        let said = watch(&runtime, "console", &format!("/watch remove {hook}")).await;
+        assert!(said.contains(&format!("trigger {hook} removed")), "{said}");
+        let said = watch(&runtime, "console", "/watch").await;
+        assert!(said.starts_with("nothing watched yet"), "{said}");
+        // Missing and unknown ids say so.
+        assert!(
+            watch(&runtime, "console", "/watch rm")
+                .await
+                .contains("usage:")
+        );
+        let said = watch(&runtime, "console", "/watch rm zzzzzzzz").await;
+        assert!(said.contains("nothing watched matches"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_shell_watcher_is_the_operators_and_local_only() {
+        let runtime = test_runtime();
+        runtime
+            .store()
+            .link_identity("telegram", "42", "test")
+            .unwrap();
+        runtime
+            .store()
+            .link_identity_to_user("web", "ana", "test", "member", "ana")
+            .unwrap();
+        // The operator, from the phone: a watcher runs a shell command on
+        // the computer.
+        let said = watch(
+            &runtime,
+            "telegram:42",
+            "/watch every 1h build -- make test",
+        )
+        .await;
+        assert!(
+            said.contains("add it from the terminal, CLI or web panel"),
+            "{said}"
+        );
+        // A member, anywhere: never a watcher, never a gate.
+        let said = watch(&runtime, "web:ana", "/watch every 1h build -- make test").await;
+        assert!(said.contains("only the operator can add one"), "{said}");
+        let said = watch(
+            &runtime,
+            "web:ana",
+            "/watch schedule every day at 9 hi --if 'true'",
+        )
+        .await;
+        assert!(said.contains("only the operator can add"), "{said}");
+        // The same rule closes `/cron add --if`: a member's web session is
+        // a local surface, and still not the operator's.
+        let said = watch(&runtime, "web:ana", "/cron add every 1h hi --if 'true'").await;
+        assert!(said.contains("only the operator can add"), "{said}");
+        assert!(
+            runtime.list_crons().unwrap().iter().all(|t| t
+                .payload
+                .as_deref()
+                .and_then(ka_agent_core::CronSpec::from_payload)
+                .is_none_or(|s| s.gate.is_none())),
+            "no gate was stored"
+        );
+        // Their prompts and webhooks are theirs to watch.
+        let said = watch(&runtime, "web:ana", "/watch webhook team/ping triage").await;
+        assert!(said.contains("created — webhook team/ping"), "{said}");
+        // The member sees their own; the operator sees everyone's.
+        let own = watch(&runtime, "web:ana", "/watch").await;
+        assert!(own.contains("team/ping"), "{own}");
+        let all = watch(&runtime, "console", "/watch").await;
+        assert!(all.contains("team/ping"), "{all}");
+        // And nobody removes anybody's watch: an id resolves among the
+        // caller's.
+        let id = id_of(&all, "team/ping");
+        runtime
+            .store()
+            .link_identity_to_user("web", "bo", "test", "member", "bo")
+            .unwrap();
+        let said = watch(&runtime, "web:bo", &format!("/watch rm {id}")).await;
+        assert!(said.contains("nothing watched matches"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_mistyped_verb_is_corrected_and_a_broken_watch_says_what_is_missing() {
+        let runtime = test_runtime();
+        let said = watch(&runtime, "console", "/watch webhok ci/ping x").await;
+        assert!(said.contains("did you mean /watch webhook"), "{said}");
+        // A missing piece names the usage.
+        assert!(
+            watch(&runtime, "console", "/watch webhook")
+                .await
+                .contains("usage:")
+        );
+        assert!(
+            watch(&runtime, "console", "/watch webhook ci/ping")
+                .await
+                .contains("usage:")
+        );
+        assert!(
+            watch(&runtime, "console", "/watch every 1h build --")
+                .await
+                .contains("the command follows --")
+        );
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch webhook ci/ping x --max-body many",
+        )
+        .await;
+        assert!(said.contains("--max-body is a size in KiB"), "{said}");
+        // A quoted filter keeps its spaces.
+        let said = watch(
+            &runtime,
+            "console",
+            r#"/watch webhook ci/ping triage --filter '"status": "failed"'"#,
+        )
+        .await;
+        assert!(said.contains("created — webhook ci/ping"), "{said}");
+        let payload = runtime.store().trigger_tasks().unwrap()[0]
+            .payload
+            .clone()
+            .unwrap();
+        assert_eq!(
+            ka_agent_core::TriggerSpec::from_payload(&payload)
+                .unwrap()
+                .filter
+                .as_deref(),
+            Some(r#""status": "failed""#)
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_is_always_a_prompt_even_with_a_command_separator_in_it() {
+        let runtime = test_runtime();
+        // A prompt may carry ` -- ` like any text: it is never read as a
+        // command, and nothing is scheduled to run one.
+        let made = watch(
+            &runtime,
+            "console",
+            "/watch schedule every 1h summarize -- carefully",
+        )
+        .await;
+        assert!(made.contains("created — schedule"), "{made}");
+        let texts: Vec<String> = runtime
+            .list_triggers()
+            .unwrap()
+            .iter()
+            .filter_map(|t| ka_agent_core::TriggerSpec::from_payload(t.payload.as_deref()?))
+            .map(|s| s.text)
+            .collect();
+        assert!(
+            texts.contains(&"summarize -- carefully".to_string()),
+            "{texts:?}"
+        );
+        assert!(
+            runtime
+                .list_shell_watches_for(ka_agent_core::OPERATOR_USER)
+                .unwrap()
+                .is_empty(),
+            "no watcher came of a prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_size_cap_outside_its_bounds_is_refused() {
+        let runtime = test_runtime();
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch webhook ci/ping triage --max-body 8",
+        )
+        .await;
+        assert!(
+            said.starts_with("! [watch] --max-body: the size cap is 16–64 KiB, not 8"),
+            "{said}"
+        );
+        assert!(runtime.list_triggers().unwrap().is_empty());
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch webhook ci/ping triage --max-body 64",
+        )
+        .await;
+        assert!(said.contains("created — webhook ci/ping"), "{said}");
     }
 }

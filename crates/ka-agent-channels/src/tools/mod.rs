@@ -235,14 +235,14 @@ pub static BUILTINS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "cron_list",
-        description: "List the scheduled agent jobs (crons) with their next fire time.",
+        description: "List the scheduled agent jobs (crons, shell watchers included) and the triggers (webhook and schedule), with their next fire time; given an id, that job's last runs instead.",
         schema: schedule::list_schema,
         effect: Effect::Read,
         run: schedule::list,
     },
     ToolSpec {
         name: "cron_manage",
-        description: "Schedule, pause, resume, remove or trigger a recurring agent job. Each run is a full agent turn: minimum interval 60 s.",
+        description: "Schedule, pause, resume, remove or trigger a scheduled agent job; watch schedules the same prompt as a trigger that runs in its own session with machine memory only; webhook starts a turn on each POST to a lane (the operator sets its secret). Each agent run is a full turn: minimum interval 60 s.",
         schema: schedule::manage_schema,
         effect: Effect::Schedule,
         run: schedule::manage,

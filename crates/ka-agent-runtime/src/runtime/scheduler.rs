@@ -143,6 +143,77 @@ pub(crate) fn watchdog_action(
     }
 }
 
+/// The longest text a reminder may carry: it is one notification, and
+/// every channel can carry this much of one.
+const NOTICE_TEXT_MAX: usize = 1000;
+
+/// What notices call a scheduled job: the first line of its title, capped
+/// (the briefing's title runs to paragraphs).
+fn job_name(title: &str) -> String {
+    let mut chars = title.trim().chars();
+    let head: String = chars.by_ref().take(60).collect();
+    let longer = chars.next().is_some();
+    match (head.trim_end(), longer) {
+        ("", _) => "(untitled)".to_string(),
+        (_, false) => head.to_string(),
+        (head, true) => format!("{head}…"),
+    }
+}
+
+/// The first lines of a watcher's output, as a notice carries them: at
+/// most 12 lines and 800 characters, cut with an ellipsis.
+fn watch_excerpt(out: &str) -> String {
+    let mut kept = String::new();
+    for line in out.trim_end().lines().take(12) {
+        if kept.len() + line.len() > 800 {
+            kept.push('…');
+            break;
+        }
+        kept.push_str(line.trim_end());
+        kept.push('\n');
+    }
+    kept.trim_end().to_string()
+}
+
+/// Why a cron occurrence did not run: what its run row records, what the
+/// creator is told, and on whose surfaces.
+struct NotRun<'a> {
+    /// The run row's status (`skipped`, `missed`, `failed`) while the job
+    /// keeps its cadence.
+    status: &'static str,
+    /// The run row's detail.
+    why: &'static str,
+    /// What happened, said once on the creator's surfaces.
+    note: String,
+    /// The creator's source, when the fire is theirs to stamp.
+    stamp: Option<&'a str>,
+}
+
+/// One `runs` row for a cron occurrence (`ka-agent cron runs <id>`): what
+/// happened, not just that the row moved on.
+fn record_cron_run(
+    store: &ka_agent_store::Store,
+    task: &ka_agent_core::Task,
+    status: &str,
+    error: Option<&str>,
+) {
+    let now = ka_agent_core::now_ms();
+    let run = ka_agent_store::RunRow {
+        id: ka_agent_core::RunId::generate(),
+        kind: "cron".into(),
+        ref_id: Some(task.id.as_str().to_string()),
+        status: status.into(),
+        stop: None,
+        error_class: None,
+        error_message: error.map(str::to_string),
+        cost_usd: None,
+        tokens: None,
+        started_ms: now,
+        ended_ms: Some(now),
+    };
+    let _ = store.insert_run(&run);
+}
+
 impl Runtime {
     /// Schedule a reminder at an absolute time (parsing is the router's
     /// job: every surface shares one grammar).
@@ -161,8 +232,18 @@ impl Runtime {
         if text.trim().is_empty() {
             return Err(Error::Refused("a reminder needs a text".into()));
         }
+        if text.trim().chars().count() > NOTICE_TEXT_MAX {
+            return Err(Error::Refused(format!(
+                "a reminder is one short notification — keep it under {NOTICE_TEXT_MAX} characters"
+            )));
+        }
         let mut task = ka_agent_core::Task::new(text.trim().to_string(), "reminder", false);
         task.scheduled_at_ms = Some(at_ms);
+        // It rings for whoever asked, and only they can see or cancel it.
+        task.payload = Some(format!(
+            r#"{{"username":{}}}"#,
+            serde_json::json!(who.username)
+        ));
         self.sh.store.insert_task(&task)?;
         self.sh.scheduler_tick.notify_one();
         Ok(task.id)
@@ -173,9 +254,21 @@ impl Runtime {
     /// `first_at_ms`.
     pub fn add_cron(
         &self,
+        spec: ka_agent_core::CronSpec,
+        first_at_ms: i64,
+        who: &ka_agent_core::Principal,
+    ) -> Result<ka_agent_core::TaskId, Error> {
+        self.add_cron_as(spec, first_at_ms, who, None)
+    }
+
+    /// [`Self::add_cron`] under a title of the caller's choosing (a shell
+    /// watcher is named, not called by its command).
+    pub fn add_cron_as(
+        &self,
         mut spec: ka_agent_core::CronSpec,
         first_at_ms: i64,
         who: &ka_agent_core::Principal,
+        title: Option<String>,
     ) -> Result<ka_agent_core::TaskId, Error> {
         if self.session_private_for(who) {
             return Err(Error::Refused(
@@ -189,7 +282,8 @@ impl Runtime {
         if spec.role.is_none() {
             spec.role = Some(who.role.clone());
         }
-        let mut task = ka_agent_core::Task::new(spec.text.clone(), "cron", false);
+        let mut task =
+            ka_agent_core::Task::new(title.unwrap_or_else(|| spec.text.clone()), "cron", false);
         task.scheduled_at_ms = Some(first_at_ms);
         task.payload = Some(spec.to_payload());
         self.sh.store.insert_task(&task)?;
@@ -208,6 +302,28 @@ impl Runtime {
             return self.list_crons();
         }
         Ok(self.sh.store.cron_tasks_for_user(username)?)
+    }
+
+    /// One user's shell watchers (`/watch <when> <name> -- <command>`),
+    /// next fire first; the operator sees every subject's.
+    pub fn list_shell_watches_for(
+        &self,
+        username: &str,
+    ) -> Result<Vec<ka_agent_core::Task>, Error> {
+        Ok(self
+            .list_crons_for_user(username)?
+            .into_iter()
+            .filter(crate::trigger_ops::is_watcher)
+            .collect())
+    }
+
+    /// One user's triggers (webhook and schedule), next fire first; the
+    /// operator sees every subject's.
+    pub fn list_triggers_for(&self, username: &str) -> Result<Vec<ka_agent_core::Task>, Error> {
+        if username == ka_agent_core::OPERATOR_USER {
+            return self.list_triggers();
+        }
+        Ok(self.sh.store.trigger_tasks_for_user(username)?)
     }
 
     /// Live reminders and crons, next fire first (`/reminders`).
@@ -385,15 +501,104 @@ impl Runtime {
         }
     }
 
-    /// One user's scheduled work: their own crons; reminders are the
-    /// operator's and never shown to a subject.
+    /// Where a user's own scheduled output (a cron's answer, a reminder)
+    /// is delivered when no channel started it: the source of their oldest
+    /// linked identity, which every channel surface routes to that user's
+    /// own chat. `fallback` when they have none.
+    pub(super) fn delivery_source_for_user(&self, username: &str, fallback: &str) -> String {
+        self.sh
+            .store
+            .list_identities()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|row| row.username.as_deref() == Some(username))
+            .map(|row| format!("{}:{}", row.channel, row.address))
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// The source a scheduled turn's events are stamped with: a member's
+    /// own identity, so the turn answers on their surfaces and never the
+    /// operator's. `None` (the logical source) for the operator and for
+    /// every turn a channel started.
+    pub(super) fn delivery_stamp(
+        &self,
+        who: &ka_agent_core::Principal,
+        source: &str,
+    ) -> Option<String> {
+        (!who.is_admin() && super::events::is_scheduled(Some(source)))
+            .then(|| self.delivery_source_for_user(&who.username, source))
+    }
+
+    /// Where a reminder rings: its creator's own chat when they are a
+    /// member (an unstamped event goes to the operator's).
+    fn reminder_stamp(&self, task: &ka_agent_core::Task) -> Option<String> {
+        let owner = ka_agent_store::task_username(task);
+        (owner != ka_agent_core::OPERATOR_USER)
+            .then(|| self.delivery_source_for_user(&owner, &format!("web:{owner}")))
+    }
+
+    /// Whether a scheduled turn of `who`'s is still in flight: the
+    /// session's running turn is one, or its queue holds one.
+    pub(super) fn scheduled_in_flight(&self, who: &ka_agent_core::Principal) -> bool {
+        let scheduled = |s: &str| super::events::is_scheduled(Some(s));
+        if self
+            .current_turn_source_for(who)
+            .is_some_and(|s| scheduled(&s))
+        {
+            return true;
+        }
+        self.session_id_for(who).is_some_and(|sid| {
+            self.sh
+                .store
+                .queued_items(&sid)
+                .map(|items| items.iter().any(|item| scheduled(&item.source)))
+                .unwrap_or(false)
+        })
+    }
+
+    /// A cron occurrence that did not run — skipped, or it failed before
+    /// doing anything. A recurring job keeps its cadence (re-armed at
+    /// `next`, strictly after now); a one-shot, or a schedule with no next
+    /// occurrence left, is spent (`failed`). The run row records `why`;
+    /// the note says what happened, on the creator's surfaces.
+    fn occurrence_not_run(
+        &self,
+        task: &ka_agent_core::Task,
+        spec: &ka_agent_core::CronSpec,
+        why: NotRun<'_>,
+        next: Option<i64>,
+    ) {
+        self.sh
+            .emit_from(AgentEvent::Notice { text: why.note }, why.stamp);
+        let recurring = spec.recurrence_ms.is_some_and(|rec| rec > 0);
+        if recurring
+            && let Some(next) = next
+            && self.sh.store.rearm_task(&task.id, next).unwrap_or(false)
+        {
+            record_cron_run(&self.sh.store, task, why.status, Some(why.why));
+            return;
+        }
+        let _ = self.sh.store.settle_task(&task.id, "failed");
+        record_cron_run(&self.sh.store, task, "failed", Some(why.why));
+    }
+
+    /// One user's scheduled work: their own crons and their own reminders
+    /// (the operator sees everyone's).
     pub fn scheduled_tasks_for(&self, username: &str) -> Result<Vec<ka_agent_core::Task>, Error> {
         if username == ka_agent_core::OPERATOR_USER {
             return self.scheduled_tasks();
         }
-        let mut tasks = self.list_crons_for_user(username)?;
-        tasks.sort_by_key(|t| t.scheduled_at_ms.unwrap_or(i64::MAX));
-        Ok(tasks)
+        Ok(self.sh.store.scheduled_tasks_for_user(username)?)
+    }
+
+    /// When a scheduled prompt due at `at_ms` is held by quiet hours: the
+    /// instant it waits for. `None` outside the window.
+    pub fn quiet_hours_hold(&self, at_ms: i64) -> Option<i64> {
+        let cfg = self.cfg();
+        let at = jiff::Timestamp::from_millisecond(at_ms)
+            .ok()?
+            .to_zoned(cfg.time_zone());
+        cfg.notify.quiet_until(&at)
     }
 
     /// Cancel one scheduled task by id prefix, scoped to `username` (a
@@ -407,7 +612,7 @@ impl Runtime {
             return self.cancel_scheduled(id_prefix);
         }
         let allowed: Vec<_> = self
-            .list_crons_for_user(username)?
+            .scheduled_tasks_for(username)?
             .into_iter()
             .filter(|t| ka_agent_core::ids::id_matches(t.id.as_str(), id_prefix.trim()))
             .collect();
@@ -528,21 +733,7 @@ impl Runtime {
         // One `runs` row per cron fire (`ka-agent cron runs <id>`): what
         // happened, not just that the row moved on.
         let record = |task: &ka_agent_core::Task, status: &str, error: Option<&str>| {
-            let now = ka_agent_core::now_ms();
-            let run = ka_agent_store::RunRow {
-                id: ka_agent_core::RunId::generate(),
-                kind: "cron".into(),
-                ref_id: Some(task.id.as_str().to_string()),
-                status: status.into(),
-                stop: None,
-                error_class: None,
-                error_message: error.map(str::to_string),
-                cost_usd: None,
-                tokens: None,
-                started_ms: now,
-                ended_ms: Some(now),
-            };
-            let _ = self.sh.store.insert_run(&run);
+            record_cron_run(&self.sh.store, task, status, error);
         };
         for task in due {
             // Claim: the snapshot is stale the moment another surface
@@ -558,23 +749,33 @@ impl Runtime {
                     // explicitly by the operator.
                     let title = task.title.clone();
                     let this_late_by = late_by(&task);
+                    // It rings where its creator is: a member's reminder
+                    // in their own chat, never the operator's.
+                    let stamp = self.reminder_stamp(&task);
                     if this_late_by > LATE_GRACE_MS {
-                        self.sh.emit(AgentEvent::Reminder {
-                            id: task.id.to_string(),
-                            text: format!(
-                                "missed: {title} (overdue by {})",
-                                ka_agent_core::fmt_interval(this_late_by)
-                            ),
-                        });
+                        self.sh.emit_from(
+                            AgentEvent::Reminder {
+                                id: task.id.to_string(),
+                                text: format!(
+                                    "missed: {title} (overdue by {}) — it will not ring again; \
+                                     /remind <when> <text> reschedules it",
+                                    ka_agent_core::fmt_interval(this_late_by)
+                                ),
+                            },
+                            stamp.as_deref(),
+                        );
                         let _ = self.sh.store.settle_task(&task.id, "missed");
                         continue;
                     }
                     // Structured so every surface can render it its own
                     // way (the chat shows ⏰, phones a notification).
-                    self.sh.emit(AgentEvent::Reminder {
-                        id: task.id.to_string(),
-                        text: format!("{title}{}", late_suffix(this_late_by)),
-                    });
+                    self.sh.emit_from(
+                        AgentEvent::Reminder {
+                            id: task.id.to_string(),
+                            text: format!("{title}{}", late_suffix(this_late_by)),
+                        },
+                        stamp.as_deref(),
+                    );
                     let _ = self.sh.store.settle_task(&task.id, "succeeded");
                     fired.push(title);
                 }
@@ -585,37 +786,60 @@ impl Runtime {
                         let _ = self.sh.store.settle_task(&task.id, "failed");
                         continue;
                     };
+                    let short = ka_agent_core::ids::short_id(task.id.as_str()).to_string();
+                    // What notices call the job: its title, capped.
+                    let name = job_name(&task.title);
+                    // The job belongs to its creator: the fire runs in
+                    // that user's partition and its notices reach that
+                    // user (an unstamped event is the operator's).
+                    let fire_user = spec
+                        .username
+                        .clone()
+                        .unwrap_or_else(|| ka_agent_core::OPERATOR_USER.to_string());
+                    let stamp = (fire_user != ka_agent_core::OPERATOR_USER)
+                        .then(|| self.delivery_source_for_user(&fire_user, "cron"));
                     let this_late_by = late_by(&task);
                     let recurring = spec.recurrence_ms.is_some_and(|rec| rec > 0);
+                    // Where a skipped occurrence leaves a recurring job. A
+                    // one-shot has no next occurrence: its interval is
+                    // zero, and asking for one would never return.
+                    let next_slot = if recurring {
+                        next_for(&spec, task.scheduled_at_ms.unwrap_or(now))
+                    } else {
+                        None
+                    };
                     if this_late_by > LATE_GRACE_MS {
                         if recurring {
-                            // A recurring job outlives one missed occupation:
-                            // skip it and re-arm strictly after now.
-                            let note = match next_for(&spec, task.scheduled_at_ms.unwrap_or(now)) {
-                                Some(next) => {
-                                    let _ = self.sh.store.rearm_task(&task.id, next);
-                                    format!(
-                                        "cron '{}' skipped a missed occurrence (overdue by {}); re-armed",
-                                        spec.text,
+                            // A recurring job outlives one missed
+                            // occupation: skip it and re-arm strictly
+                            // after now.
+                            self.occurrence_not_run(
+                                &task,
+                                &spec,
+                                NotRun {
+                                    status: "missed",
+                                    why: "missed occurrence",
+                                    note: format!(
+                                        "cron '{name}' skipped a missed occurrence (overdue by {}); \
+                                         the next one fires as scheduled",
                                         ka_agent_core::fmt_interval(this_late_by)
-                                    )
-                                }
-                                None => {
-                                    let _ = self.sh.store.settle_task(&task.id, "failed");
-                                    "cron re-arm overflow".to_string()
-                                }
-                            };
-                            self.sh.emit(AgentEvent::Notice { text: note });
-                            record(&task, "missed", None);
+                                    ),
+                                    stamp: stamp.as_deref(),
+                                },
+                                next_slot,
+                            );
                             continue;
                         }
-                        self.sh.emit(AgentEvent::Notice {
-                            text: format!(
-                                "cron '{}' missed (overdue by {})",
-                                spec.text,
-                                ka_agent_core::fmt_interval(this_late_by)
-                            ),
-                        });
+                        self.sh.emit_from(
+                            AgentEvent::Notice {
+                                text: format!(
+                                    "cron '{name}' missed (overdue by {}) — a one-shot does not \
+                                     fire again; re-add it if you still want it",
+                                    ka_agent_core::fmt_interval(this_late_by)
+                                ),
+                            },
+                            stamp.as_deref(),
+                        );
                         let _ = self.sh.store.settle_task(&task.id, "missed");
                         record(&task, "missed", None);
                         continue;
@@ -633,10 +857,6 @@ impl Runtime {
                     // pause the job (it cannot succeed until the operator
                     // acts). Budget reached: skip this occurrence (the
                     // window rolls tomorrow).
-                    let fire_user = spec
-                        .username
-                        .clone()
-                        .unwrap_or_else(|| ka_agent_core::OPERATOR_USER.to_string());
                     // The role is re-resolved from the user row at fire time:
                     // a stale `spec.role` snapshot must never widen a
                     // demoted user's cron (D9 re-auth rule).
@@ -653,39 +873,49 @@ impl Runtime {
                     if spec.mode == ka_agent_core::CronMode::Agent {
                         if let Err(why) = self.preflight(&fire_principal) {
                             let _ = self.sh.store.set_task_status(&task.id, "interrupted");
-                            self.sh.emit(AgentEvent::Notice {
-                                text: format!(
-                                    "cron '{}' paused: {why} — then `ka-agent cron resume {}`",
-                                    spec.text,
-                                    ka_agent_core::ids::short_id(task.id.as_str())
-                                ),
-                            });
+                            self.sh.emit_from(
+                                AgentEvent::Notice {
+                                    text: format!(
+                                        "cron '{name}' paused: {why} — then `ka-agent cron resume {short}` re-arms it"
+                                    ),
+                                },
+                                stamp.as_deref(),
+                            );
                             record(&task, "blocked", Some(&why));
                             continue;
                         }
                         let exceeded = self.budget_verdict_for(&fire_user)
                             == ka_agent_core::BudgetVerdict::Exceeded;
                         if exceeded {
-                            let next = if recurring {
-                                next_for(&spec, task.scheduled_at_ms.unwrap_or(now))
+                            if recurring {
+                                self.occurrence_not_run(
+                                    &task,
+                                    &spec,
+                                    NotRun {
+                                        status: "skipped",
+                                        why: "daily budget reached",
+                                        note: format!(
+                                            "cron '{name}' skipped: today's budget is reached; the \
+                                             next occurrence fires as usual"
+                                        ),
+                                        stamp: stamp.as_deref(),
+                                    },
+                                    next_slot,
+                                );
                             } else {
-                                None
-                            };
-                            match next {
-                                Some(next) => {
-                                    let _ = self.sh.store.rearm_task(&task.id, next);
-                                }
-                                None => {
-                                    let _ = self.sh.store.settle_task(&task.id, "failed");
-                                }
+                                let _ = self.sh.store.settle_task(&task.id, "failed");
+                                record(&task, "failed", Some("daily budget reached"));
+                                self.sh.emit_from(
+                                    AgentEvent::Notice {
+                                        text: format!(
+                                            "cron '{name}' was not run: today's budget is reached — \
+                                             a one-shot does not fire again; re-add it when the \
+                                             budget resets"
+                                        ),
+                                    },
+                                    stamp.as_deref(),
+                                );
                             }
-                            self.sh.emit(AgentEvent::Notice {
-                                text: format!(
-                                    "cron '{}' skipped: today's budget is reached",
-                                    spec.text
-                                ),
-                            });
-                            record(&task, "skipped", Some("daily budget reached"));
                             continue;
                         }
                     }
@@ -699,6 +929,19 @@ impl Runtime {
                                 .workspace_for_user(&fire_principal.username, &fire_principal.role),
                         ) {
                             GateOutcome::Pass(out) => {
+                                // A wake-watch runs only when its command
+                                // printed: a silent exit 0 is silence — no
+                                // event, no run row.
+                                if spec.gate_must_print && out.trim().is_empty() {
+                                    self.settle_occurrence(
+                                        &task,
+                                        recurring,
+                                        next_slot,
+                                        stamp.as_deref(),
+                                        true,
+                                    );
+                                    continue;
+                                }
                                 gate_output = out;
                             }
                             GateOutcome::Skip => {
@@ -719,16 +962,77 @@ impl Runtime {
                                 continue;
                             }
                             GateOutcome::Fail(why) => {
-                                self.sh.emit(AgentEvent::Error {
-                                    class: "cron".into(),
-                                    retryable: retryable_class("cron"),
-                                    message: format!("{}: gate `{gate}`: {why}", task.id.as_str()),
-                                });
-                                record(&task, "failed", Some("gate"));
-                                let _ = self.sh.store.settle_task(&task.id, "failed");
+                                // The gate itself could not run (timeout,
+                                // spawn error): this occurrence is not
+                                // judged. A recurring job tries again at
+                                // its next fire; a one-shot is spent.
+                                self.sh.emit_from(
+                                    AgentEvent::Notice {
+                                        text: format!(
+                                            "cron {short} '{name}': its gate could not run — {why}"
+                                        ),
+                                    },
+                                    stamp.as_deref(),
+                                );
+                                if recurring {
+                                    self.occurrence_not_run(
+                                        &task,
+                                        &spec,
+                                        NotRun {
+                                            status: "failed",
+                                            why: "gate did not run",
+                                            note: format!(
+                                                "cron '{name}' skipped: its gate could not run; the \
+                                                 next occurrence tries it again"
+                                            ),
+                                            stamp: stamp.as_deref(),
+                                        },
+                                        next_slot,
+                                    );
+                                } else {
+                                    record(&task, "failed", Some("gate did not run"));
+                                    let _ = self.sh.store.settle_task(&task.id, "failed");
+                                }
                                 continue;
                             }
                         }
+                    }
+                    // Never two scheduled turns at once in one session: a
+                    // recurring fire that lands while an earlier scheduled
+                    // turn is still running (or waiting) is skipped, and
+                    // the job keeps its cadence instead of stacking up.
+                    if recurring
+                        && spec.mode == ka_agent_core::CronMode::Agent
+                        && self.scheduled_in_flight(&fire_principal)
+                    {
+                        self.occurrence_not_run(
+                            &task,
+                            &spec,
+                            NotRun {
+                                status: "skipped",
+                                why: "a scheduled turn is still in flight",
+                                note: format!(
+                                    "cron '{name}' skipped: an earlier scheduled turn is still \
+                                     running; the next occurrence fires as usual"
+                                ),
+                                stamp: stamp.as_deref(),
+                            },
+                            next_slot,
+                        );
+                        continue;
+                    }
+                    // A shell watcher is zero-token and speaks only when
+                    // its command prints.
+                    if spec.mode.is_shell_watch() {
+                        self.fire_shell_watch(
+                            &task,
+                            &spec,
+                            &fire_principal,
+                            stamp.as_deref(),
+                            recurring,
+                            next_slot,
+                        );
+                        continue;
                     }
                     let ok = match &spec.mode {
                         ka_agent_core::CronMode::Agent => {
@@ -743,8 +1047,12 @@ impl Runtime {
                                     ),
                                     "☀ daily briefing".to_string(),
                                 )
+                            } else if spec.gate_must_print {
+                                // A wake-watch is announced as the watcher
+                                // that spoke, not as the cron it rides on.
+                                (spec.text.clone(), format!("⏰ watch {name}"))
                             } else {
-                                (spec.text.clone(), format!("cron: {}", spec.text))
+                                (spec.text.clone(), format!("cron: {name}"))
                             };
                             let prompt = if gate_output.trim().is_empty() {
                                 prompt
@@ -754,9 +1062,18 @@ impl Runtime {
                                     gate_output.trim_end()
                                 )
                             };
-                            self.sh.emit(AgentEvent::Notice {
-                                text: format!("{label}{}", late_suffix(this_late_by)),
-                            });
+                            // The briefing's header goes out with its answer
+                            // (a silent one says so itself): only lateness
+                            // is announced up front.
+                            let late = late_suffix(this_late_by);
+                            if spec.source != crate::briefing::SOURCE || !late.is_empty() {
+                                self.sh.emit_from(
+                                    AgentEvent::Notice {
+                                        text: format!("{label}{late}"),
+                                    },
+                                    stamp.as_deref(),
+                                );
+                            }
                             let turn_source = if spec.source == crate::briefing::SOURCE {
                                 crate::briefing::SOURCE
                             } else {
@@ -774,28 +1091,72 @@ impl Runtime {
                             {
                                 Ok(()) => true,
                                 Err(e) => {
-                                    self.sh.emit(AgentEvent::Error {
-                                        class: "cron".into(),
-                                        retryable: retryable_class("cron"),
-                                        message: format!("{}: {e}", task.id.as_str()),
-                                    });
+                                    self.sh.emit_from(
+                                        AgentEvent::Notice {
+                                            text: format!(
+                                                "cron {short} '{name}' could not start: {e}"
+                                            ),
+                                        },
+                                        stamp.as_deref(),
+                                    );
                                     false
                                 }
                             }
                         }
                         ka_agent_core::CronMode::NoAgent(kind) => {
-                            match self.run_no_agent(kind, &spec.text) {
-                                Ok(out) => {
-                                    self.sh.emit(AgentEvent::Notice { text: out });
-                                    true
-                                }
-                                Err(e) => {
-                                    self.sh.emit(AgentEvent::Error {
-                                        class: "cron".into(),
-                                        retryable: retryable_class("cron"),
-                                        message: format!("{}: {e}", task.id.as_str()),
-                                    });
-                                    false
+                            if !self.has_no_agent_handler(kind) {
+                                // Nothing can ever run this job: it dies
+                                // here, visibly.
+                                self.sh.emit_from(
+                                    AgentEvent::Notice {
+                                        text: format!(
+                                            "cron {short} '{name}' is dropped: nothing handles \
+                                             kind {kind:?} — re-add it once that handler exists"
+                                        ),
+                                    },
+                                    stamp.as_deref(),
+                                );
+                                false
+                            } else {
+                                match self.run_no_agent(kind, &spec.text) {
+                                    Ok(out) => {
+                                        self.sh.emit_from(
+                                            AgentEvent::Notice { text: out },
+                                            stamp.as_deref(),
+                                        );
+                                        true
+                                    }
+                                    Err(e) => {
+                                        // A handler that fails (the calendar
+                                        // host was down) is a blip, not a
+                                        // dead job: said once, the
+                                        // occurrence is recorded failed — a
+                                        // recurring job keeps its cadence, a
+                                        // one-shot is spent.
+                                        let said =
+                                            format!("cron {short} '{name}' could not run: {e}");
+                                        if recurring {
+                                            self.occurrence_not_run(
+                                                &task,
+                                                &spec,
+                                                NotRun {
+                                                    status: "failed",
+                                                    why: "handler failed",
+                                                    note: format!(
+                                                        "{said} — it tries again at its next fire"
+                                                    ),
+                                                    stamp: stamp.as_deref(),
+                                                },
+                                                next_slot,
+                                            );
+                                            continue;
+                                        }
+                                        self.sh.emit_from(
+                                            AgentEvent::Notice { text: said },
+                                            stamp.as_deref(),
+                                        );
+                                        false
+                                    }
                                 }
                             }
                         }
@@ -817,14 +1178,15 @@ impl Runtime {
                                 }
                                 // Overflowing schedule: unarmable, fail visibly.
                                 None => {
-                                    self.sh.emit(AgentEvent::Error {
-                                        class: "cron".into(),
-                                        retryable: retryable_class("cron"),
-                                        message: format!(
-                                            "{}: recurrence overflow",
-                                            task.id.as_str()
-                                        ),
-                                    });
+                                    self.sh.emit_from(
+                                        AgentEvent::Notice {
+                                            text: format!(
+                                                "cron {short} '{name}' is dropped: recurrence \
+                                                 overflow — its schedule has no next occurrence"
+                                            ),
+                                        },
+                                        stamp.as_deref(),
+                                    );
                                     let _ = self.sh.store.settle_task(&task.id, "failed");
                                     continue;
                                 }
@@ -1499,6 +1861,18 @@ impl Runtime {
         reg.insert(kind.to_string(), f);
     }
 
+    /// Whether a no-agent cron kind has a handler (an unknown kind is a
+    /// job nothing can ever run).
+    pub fn has_no_agent_handler(&self, kind: &str) -> bool {
+        kind == ka_agent_core::SHELL_WATCH
+            || self
+                .sh
+                .no_agent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(kind)
+    }
+
     /// Dispatch a no-agent cron handler by kind.
     pub fn run_no_agent(&self, kind: &str, arg: &str) -> Result<String, Error> {
         let handler = {
@@ -1508,6 +1882,106 @@ impl Runtime {
         match handler {
             Some(f) => f(arg).map_err(Error::Refused),
             None => Err(Error::Refused(format!("no handler for kind {kind:?}"))),
+        }
+    }
+
+    /// One occurrence of a shell watcher (`/watch <when> <name> --
+    /// <command>`): the command runs in the creator's workspace under the
+    /// gate's ceiling, and the watcher speaks only when it prints.
+    /// Silence is the watcher working — no event, no run row. Output is a
+    /// `⏰ watch` notice; a command that exits non-zero, or cannot run at
+    /// all, is said once and recorded `failed` — and a recurring watcher
+    /// keeps its cadence.
+    fn fire_shell_watch(
+        &self,
+        task: &ka_agent_core::Task,
+        spec: &ka_agent_core::CronSpec,
+        who: &ka_agent_core::Principal,
+        stamp: Option<&str>,
+        recurring: bool,
+        next_slot: Option<i64>,
+    ) {
+        let name = job_name(&task.title);
+        let workspace = self.workspace_for_user(&who.username, &who.role);
+        let (said, ran) = match run_shell_gate(&spec.text, &workspace, GATE_TIMEOUT) {
+            ShellGate::Exited { status, stdout, .. }
+                if status.success() && stdout.trim().is_empty() =>
+            {
+                self.settle_occurrence(task, recurring, next_slot, stamp, true);
+                return;
+            }
+            ShellGate::Exited { status, stdout, .. } if status.success() => {
+                (format!("⏰ watch {name}: {}", watch_excerpt(&stdout)), true)
+            }
+            ShellGate::Exited {
+                status,
+                stdout,
+                stderr,
+            } => {
+                let why = if stderr.trim().is_empty() {
+                    &stdout
+                } else {
+                    &stderr
+                };
+                let how = status
+                    .code()
+                    .map(|code| format!("exit status {code}"))
+                    .unwrap_or_else(|| "a signal".to_string());
+                let detail = if why.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", watch_excerpt(why))
+                };
+                (format!("⏰ watch {name}: exited with {how}{detail}"), false)
+            }
+            ShellGate::Failed(why) => (format!("⏰ watch {name}: could not run — {why}"), false),
+        };
+        self.sh.emit_from(AgentEvent::Notice { text: said }, stamp);
+        record_cron_run(
+            &self.sh.store,
+            task,
+            if ran { "fired" } else { "failed" },
+            (!ran).then_some("command failed"),
+        );
+        self.settle_occurrence(task, recurring, next_slot, stamp, ran);
+    }
+
+    /// Where an occurrence leaves its job once it is over: a recurring one
+    /// re-arms at its next slot (dropped visibly when it has none), a
+    /// one-shot settles — `succeeded` when it ran, `failed` when it did
+    /// not.
+    fn settle_occurrence(
+        &self,
+        task: &ka_agent_core::Task,
+        recurring: bool,
+        next_slot: Option<i64>,
+        stamp: Option<&str>,
+        ran: bool,
+    ) {
+        if !recurring {
+            let _ = self
+                .sh
+                .store
+                .settle_task(&task.id, if ran { "succeeded" } else { "failed" });
+            return;
+        }
+        match next_slot {
+            Some(next) => {
+                let _ = self.sh.store.rearm_task(&task.id, next);
+            }
+            None => {
+                self.sh.emit_from(
+                    AgentEvent::Notice {
+                        text: format!(
+                            "{} is dropped: recurrence overflow — its schedule has no next \
+                             occurrence",
+                            task.id.as_str()
+                        ),
+                    },
+                    stamp,
+                );
+                let _ = self.sh.store.settle_task(&task.id, "failed");
+            }
         }
     }
 }
@@ -1590,6 +2064,14 @@ pub(super) fn run_shell_gate(
         Ok(child) => child,
         Err(e) => return ShellGate::Failed(format!("spawn: {e}")),
     };
+    // Both pipes are drained while the shell runs: a gate that prints
+    // more than a pipe holds would otherwise block on its own output and
+    // die at the ceiling.
+    let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        pipe.map(|pipe| std::thread::spawn(move || drain(pipe)))
+    };
+    let stdout = reader(child.child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = reader(child.child.stderr.take().map(|p| Box::new(p) as _));
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.poll() {
@@ -1610,13 +2092,17 @@ pub(super) fn run_shell_gate(
             }
         }
     };
+    let text = |reader: Option<std::thread::JoinHandle<String>>| {
+        reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default()
+    };
     ShellGate::Exited {
         status,
-        stdout: drain(child.child.stdout.take()),
-        stderr: drain(child.child.stderr.take()),
+        stdout: text(stdout),
+        stderr: text(stderr),
     }
 }
-
 /// The shell a gate runs in: `sh -c <gate>` (Windows `cmd /C`).
 fn shell_command(gate: &str) -> std::process::Command {
     if cfg!(windows) {
@@ -1630,11 +2116,22 @@ fn shell_command(gate: &str) -> std::process::Command {
     }
 }
 
-/// Everything a pipe still holds, decoded lossily.
-fn drain(pipe: Option<impl std::io::Read>) -> String {
+/// How much of one pipe's output is kept; the rest is read and dropped.
+const DRAIN_CAP: usize = 256 * 1024;
+
+/// Everything a pipe still holds, decoded lossily, up to [`DRAIN_CAP`]
+/// bytes.
+fn drain(mut pipe: impl std::io::Read) -> String {
     let mut buf = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buf);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = DRAIN_CAP.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
     }
     String::from_utf8_lossy(&buf).into_owned()
 }
@@ -2009,6 +2506,30 @@ mod tests {
         assert!(
             !stray_wrote(&ws, started),
             "the grandchild outlived the gate's ceiling"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A gate that prints more than a pipe holds still exits: its output
+    /// is drained while it runs instead of after.
+    #[test]
+    fn a_gate_with_large_output_passes() {
+        let ws = gate_scratch("large-output");
+        let started = Instant::now();
+        match run_gate_within(
+            "head -c 300000 /dev/zero | tr '\\0' x",
+            &ws,
+            Duration::from_secs(10),
+        ) {
+            GateOutcome::Pass(out) => {
+                assert_eq!(out.chars().count(), 4096, "the caller keeps its 4 KiB");
+                assert!(out.chars().all(|c| c == 'x'));
+            }
+            other => panic!("expected a pass, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the gate blocked on its own output"
         );
         let _ = std::fs::remove_dir_all(&ws);
     }

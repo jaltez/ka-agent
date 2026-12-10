@@ -148,6 +148,7 @@ impl Runtime {
                 live_text: String::new(),
                 current_turn: None,
                 current_turn_source: None,
+                current_turn_delivery: None,
                 turn_started_at: None,
                 tool_started: HashMap::new(),
                 tool_excerpt: HashMap::new(),

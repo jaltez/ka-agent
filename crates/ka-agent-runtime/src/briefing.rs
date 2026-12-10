@@ -68,6 +68,7 @@ pub fn enable(store: &Store, at_local: &str, now: &jiff::Zoned) -> Result<(TaskI
         role: None,
         username: None,
         tools: Vec::new(),
+        gate_must_print: false,
     };
     let first_at =
         ka_agent_core::when::next_local(hh, mm, &ka_agent_core::when::DayRule::Daily, now);
@@ -115,7 +116,8 @@ pub fn disable(store: &Store) -> Result<bool, ka_agent_store::StoreError> {
 pub fn trigger_now(store: &Store) -> Result<bool, ka_agent_store::StoreError> {
     match find(store)? {
         Some(t) => {
-            store.update_task_schedule(&t.id, Some(ka_agent_core::now_ms()), "queued")?;
+            // One already firing is not pushed a second time.
+            store.requeue_task(&t.id, ka_agent_core::now_ms())?;
             Ok(true)
         }
         None => Ok(false),
@@ -200,6 +202,7 @@ mod b13_tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         let mut task = Task::new("daily briefing".into(), "cron", false);
         task.payload = Some(spec.to_payload());
@@ -269,6 +272,7 @@ mod b13_tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         let fired = fire_prompt(&spec, "today: 2 reminders due");
         assert!(fired.starts_with("OLD SNAPSHOT"), "fired: {fired}");

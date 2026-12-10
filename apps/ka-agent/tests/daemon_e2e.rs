@@ -456,7 +456,10 @@ fn cron_and_approvals_cli() {
     assert!(cli(&["cron", "resume", &id]).1.contains("resumed — next"));
     assert!(cli(&["cron", "runs", &id]).1.contains("no runs yet"));
     let (ok, out) = cli(&["cron", "add", "every", "fortnight", "x"]);
-    assert!(!ok && out.contains("bad duration"), "{out}");
+    assert!(
+        !ok && out.contains("`every fortnight` needs `at <time>`"),
+        "{out}"
+    );
     let (ok, out) = cli(&["approvals"]);
     assert!(ok && out.contains("no pending approvals"), "{out}");
     let (ok, out) = cli(&["approvals", "y", "nope"]);

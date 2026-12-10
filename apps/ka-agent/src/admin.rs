@@ -31,6 +31,17 @@ fn sock_path(paths: &Paths) -> std::path::PathBuf {
 /// Send one request, read one reply line. A reply carrying `"error"`
 /// becomes [`AdminError::Daemon`].
 pub fn request(paths: &Paths, req: &serde_json::Value) -> Result<serde_json::Value, AdminError> {
+    request_within(paths, req, Duration::from_secs(3))
+}
+
+/// [`request`] with its own read timeout: a request that holds its reply
+/// until a turn settles (`ask --wait`) must outlive the 3 s a status
+/// query gets.
+pub fn request_within(
+    paths: &Paths,
+    req: &serde_json::Value,
+    read_timeout: Duration,
+) -> Result<serde_json::Value, AdminError> {
     let sock = sock_path(paths);
     let mut stream = ipc::connect_blocking(paths).map_err(|e| {
         if matches!(
@@ -42,7 +53,7 @@ pub fn request(paths: &Paths, req: &serde_json::Value) -> Result<serde_json::Val
             AdminError::Io(e)
         }
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     stream.write_all(format!("{req}\n").as_bytes())?;
     stream.flush()?;

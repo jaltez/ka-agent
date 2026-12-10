@@ -228,11 +228,18 @@ pub(super) async fn drive(
         }
         // Turn-scoped events carry the source they belong to: surfaces with
         // per-identity delivery route replies to the originating chat.
-        let turn_source = {
+        let (turn_source, private, delivery) = {
             let g = st.lock();
-            g.live.as_ref().and_then(|l| l.current_turn_source.clone())
+            let live = g.live.as_ref();
+            (
+                live.and_then(|l| l.current_turn_source.clone()),
+                g.session.private,
+                live.and_then(|l| l.current_turn_delivery.clone()),
+            )
         };
-        let emit = |ev: AgentEvent| sh.emit_from(ev, turn_source.as_deref());
+        // A member's scheduled turn answers on their own surfaces.
+        let stamp = delivery.or_else(|| turn_source.clone());
+        let emit = |ev: AgentEvent| sh.emit_tagged(ev, stamp.as_deref(), private);
         // Any event is activity: the idle reap's clock resets.
         {
             let mut g = st.lock();
@@ -663,7 +670,7 @@ pub(super) async fn drive(
                         if escalated {
                             // The admin queue: no turn source, so every
                             // operator surface sees it.
-                            sh.emit_from(card.to_event(), None);
+                            sh.emit_tagged(card.to_event(), None, private);
                             emit(AgentEvent::Notice {
                                 text: format!(
                                     "waiting for the operator to approve ({})",
@@ -672,7 +679,7 @@ pub(super) async fn drive(
                             });
                         } else {
                             // The acting user's own card, on their surface.
-                            sh.emit_from(card.to_event(), turn_source.as_deref());
+                            sh.emit_tagged(card.to_event(), stamp.as_deref(), private);
                         }
                     }
                     continue;
@@ -891,10 +898,13 @@ pub(super) async fn drive(
                     emit(AgentEvent::Notice {
                         text: match budget.daily_usd_cap {
                             Some(cap) => format!(
-                                "daily budget (${cap:.2}) reached — paused until tomorrow (override via CLI)"
+                                "daily budget (${cap:.2}) reached — paused; /resume works once the \
+                                 window rolls (tomorrow), or after you raise budgets.daily_usd"
                             ),
                             None => {
-                                "daily token budget reached — paused until tomorrow".to_string()
+                                "daily token budget reached — paused; /resume works once the window \
+                                 rolls (tomorrow), or after you raise budgets.daily_tokens"
+                                    .to_string()
                             }
                         },
                     });
@@ -951,15 +961,36 @@ pub(super) async fn drive(
                 // `[SILENT]`: a scheduled turn with nothing to say delivers
                 // nothing (the turn still finishes).
                 let silent = text.trim_start().starts_with("[SILENT]");
-                let scheduled = st
-                    .lock()
-                    .live
-                    .as_ref()
-                    .is_some_and(|l| is_scheduled(l.current_turn_source.as_deref()));
-                if let Some(tid) = &turn_id
-                    && !silent
-                    && !text.trim().is_empty()
-                {
+                let (scheduled, briefing) = {
+                    let g = st.lock();
+                    let source = g
+                        .live
+                        .as_ref()
+                        .and_then(|l| l.current_turn_source.as_deref());
+                    (
+                        source.is_some_and(|s| is_scheduled(Some(s))),
+                        source == Some(crate::briefing::SOURCE),
+                    )
+                };
+                // The briefing's header travels with its answer, and a
+                // silent one says so itself: a bare "☀ daily briefing" on a
+                // quiet day would read like a lost message.
+                let answered = !silent && !text.trim().is_empty();
+                if briefing && scheduled {
+                    let header = if silent {
+                        "☀ daily briefing — nothing notable today"
+                    } else if answered {
+                        "☀ daily briefing"
+                    } else {
+                        ""
+                    };
+                    if !header.is_empty() {
+                        emit(AgentEvent::Notice {
+                            text: header.to_string(),
+                        });
+                    }
+                }
+                if answered && let Some(tid) = &turn_id {
                     if scheduled {
                         // Its streamed deltas were suppressed while it ran:
                         // deliver the whole answer once, here.

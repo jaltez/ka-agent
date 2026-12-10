@@ -18,8 +18,9 @@ front, `docs/design/web-relay.md`).
 - `GET /login` (username + password) sets a server-side
   `HttpOnly; SameSite=Strict` cookie backed by the `web_sessions` table, so
   sessions survive a daemon restart; they are swept on access at expiry.
-- A non-admin user is **chat-only**: `/`, `/chat/send`, `/upload`,
-  `/file/*`, `/events` and the static scripts. Every other page answers
+- A non-admin user is **chat-only**: `/`, `/op` (`status`, `say` and
+  `history` — never `command`), `/upload`, `/file/*`, `/events` and the
+  static scripts. Every other page answers
   `403 this web session is chat-only`. `/events` is filtered to envelopes
   stamped with the user's own `web:<username>` source, so escalations and
   other users' turns never reach it.
@@ -38,12 +39,19 @@ _M7, SEED.md §10 Phase 4; redesigned v0.8._
 A loopback-only HTTP/1.1 server inside the daemon (`ka-agent-web`), serving
 server-rendered HTML plus one embedded stylesheet (no external assets, no
 CDN, no asset pipeline; light/dark via `prefers-color-scheme`). The chat
-page loads `/static/chat.js` — the only script, same-origin under a strict
-CSP — for SSE streaming; it builds DOM nodes only (never `innerHTML`), so
-model Markdown can never become markup. Answers are rendered Markdown: the
-same subset as every other surface (bold, `code`, http(s) links, bullets,
-headings, fences), server-side for history and client-side for live turns
-(streamed raw, redrawn rendered when the turn settles).
+page is a shell — the chatbar's chips, an empty `#log` and the composer —
+and talks to the daemon the way the terminal client does, through the
+operator protocol (`admin-socket.md`): the script asks `status` for the
+session (mode, model, private), `history` for the transcript, and reads
+`/events` for what happens next. It loads `/static/chat.js` — the only
+script, same-origin under a strict CSP — and builds DOM nodes only (never
+`innerHTML`), so model Markdown can never become markup. Answers are
+rendered Markdown: the same subset as every other surface (bold, `code`,
+http(s) links, bullets, headings, fences), drawn by the script for every
+turn, the transcript's and the live one alike: streamed raw while the
+turn runs, redrawn rendered when it settles, and the whole answer — which
+the daemon delivers right after `turn_finished` — lands in that same
+bubble, once. The server renders no turn.
 
 ## Enabling it
 
@@ -74,9 +82,9 @@ dashboard` mints a one-shot token in the daemon's store (`meta` key
    `web_sessions`; otherwise `401`. Sessions expire after 24 h and are
    swept on access.
 4. Every mutating form POST requires the `X-Ka-Agent: 1` header —
-   `/chat/send`, `/upload`, `/pair` (removed), `/identities/*`, `/roles/*`,
-   `/settings`, `/approvals/decide` and every other mutation. A POST
-   without it is refused before it can act.
+   `/op`, `/upload`, `/login`, `/invite`, `/logout`,
+   `/identities/*`, `/roles/*`, `/settings`, `/approvals/decide` and every
+   other mutation. A POST without it is refused before it can act.
 
 ## Routes
 
@@ -87,16 +95,17 @@ bearer-token `/api/*` group requires a valid session cookie.
 |---|---|---|
 | GET | `/healthz` | `ok` (unauthenticated liveness) |
 | GET | `/auth?token=…` | login, sets the cookie |
-| GET | `/` | chat: bubbles (last 20 turns, a first-visit hint when there are none), SSE live updates, Markdown rendered; the composer carries a `🕶` button that starts a private conversation (`/new private`) |
+| GET | `/` | chat: a shell the script fills — the last 20 turns from `history` (a first-visit hint when there are none), SSE live updates, Markdown rendered; `#log` carries the viewer's `data-source` (`web:<user>`) and a streamed event lands only in the pages of that source — or in every page when it carries none — so two tabs signed in as different users never show each other's reply; the composer carries a `🕶` button that starts a private conversation (`/new private`) |
 | GET | `/static/chat.js` | the chat script (same-origin, CSP-gated, `no-store`) |
 | GET | `/static/ui.js` | the UI script: theme preference (system/light/dark via `localStorage` + `data-theme`), loaded on every page |
-| POST | `/chat/send` | a chat message or command (`text=`; requires the `X-Ka-Agent: 1` header, so only the panel's own JS can post) → JSON `{"reply"}` or `{"ok":true}` |
+| POST | `/op` | one operator operation as JSON, for the panel's script (`admin-socket.md`, Operations; requires the `X-Ka-Agent: 1` header): every session asks for its own `status`, `say` and `history` — the chat page is made of them — and an admin session adds `command`; the request and the reply are exactly as the local endpoint speaks them, with the session's user and source (`web:<user>`) standing in for the operator; every other name is `404`, a body over 64 KiB `413`, a body that is not JSON `400` |
 | GET | `/events` | the SSE stream (one `data:` frame per sequenced bus envelope; `id:` carries the `seq` so a reconnect with `Last-Event-ID` replays exactly the gap the daemon still holds; a seq from before a daemon restart, or one older than that, yields one `(missed events)` notice instead, since seqs never repeat across starts — the rule is in `admin-socket.md`, Resuming) |
 | POST | `/api/notify` | `{"text"}` → a notice on every surface. **Bearer-only**: `Authorization: Bearer <web.api_token>`; `404` while no token is configured, `401` for a wrong one; 16 KiB bodies, 30 req/min |
 | POST | `/api/ask` | `{"text","background","wait"}` → queues a turn (`api` / `api-bg` source); with `wait:true` the reply is held until the turn settles (300 s cap) and carries `{"ok","queued","reply","stop"}`; same bearer auth as `/api/notify` |
-| POST | `/api/hook/<trigger>` | webhook ingress (ADR-0005): the trigger's **own** per-trigger secret is the only auth (`Authorization: Bearer <secret>`; `404` while it is unconfigured, `401` for a wrong one — the shared `web.api_token` plays no part here); body cap 16 KiB default / 64 KiB per-trigger (`413`), optional regex filter (no match → `200 {"ok":true,"filtered":true}`), dedupe by `X-Event-ID`/`event.id` (replay → `200 {"ok":true,"dup":true}`); acceptance arms the trigger → `200 {"ok":true,"queued":true}` |
+| POST | `/api/hook/<trigger>` | webhook ingress (ADR-0005): the trigger's **own** per-trigger secret is the only auth (`Authorization: Bearer <secret>`; `404` while it is unconfigured, `401` for a wrong one — the shared `web.api_token` plays no part here); body cap 16 KiB default / 64 KiB per-trigger (`413`), optional regex filter (no match → `200 {"ok":true,"filtered":true}`), dedupe by `X-Event-ID`/`event.id` — one of them is required (`400 {"error":"event id required"}`); a replay → `200 {"ok":true,"dup":true}`; acceptance arms the trigger → `200 {"ok":true,"queued":true}`. Triggers are created with `ka-agent watch add webhook` (`cron-and-refs.md`) |
 | GET | `/login` · `/invite` | the account forms (password, or invite code + password) |
 | POST | `/login` · `/invite` | sign in / redeem an invite and create the account; sets the session cookie |
+| POST | `/logout` | ends the session: its `web_sessions` row is deleted and the cookie expires with the answer → `303 /login` |
 | GET | `/users` | accounts: create (invite), disable/enable, reset password, export, purge, groups, role, quota |
 | POST | `/users/invite` · `/users/disable` · `/users/enable` · `/users/reset` · `/users/export` · `/users/purge` | the `ka-agent user …` operations (mutations require `X-Ka-Agent: 1`) |
 | GET | `/groups` | groups with membership, `models_allow` and `models_default` |
@@ -132,12 +141,14 @@ bearer-token `/api/*` group requires a valid session cookie.
 | GET | `/logs` | the tail (300 lines) of `<data>/logs/daemon.log`, the same file `ka-agent logs` reads |
 | POST | `/upload` | one attachment (`X-Ka-Filename`, raw body, `X-Ka-Agent: 1`, max 8 MiB) under the caller user's `attachments/`; replies with the `@attachments/…` ref |
 | GET | `/file/<name>` | serve one direct child of the caller user's `attachments/` or workspace; traversal and symlink escapes are refused |
-| POST | `/settings` | the status page form, one control per `config_keys::KEYS` entry marked `web` (see below): format-preserving writes + live reload; each key shows when it applies; unknown keys are ignored; invalid values are refused |
+| POST | `/settings` | the status page form, one control per `config_keys::KEYS` entry marked `web` (see below): format-preserving writes + live reload; only keys whose value actually changed are written and named in the flash (`nothing to save — no value changed` otherwise); a page saved over a config edited since it was rendered is refused whole; unknown keys are ignored; invalid values are refused |
 | GET | `/usage` | the status-page usage view: spend per day **and model** (30 d), CSS bars, today vs the cap (`?user=<u>` adds the per-user split, `?format=csv` downloads) |
-| GET | `/tasks` | reminders and crons, next fire first, with role/tools, the create forms (same grammar as `/cron add` and `/remind`), and pause/resume/run-now/remove per cron |
-| POST | `/tasks/add` | `kind=cron\|reminder` + `args=` runs the router's own command and shows its reply |
+| GET | `/tasks` | reminders, crons (shell watchers among them, marked) and triggers, next fire first, with role/tools — a webhook with its lane's address and whether its secret is set; the create forms (same grammar as `/cron add`, `/remind`, `/watch` and `/watch schedule`, plus a webhook form), and pause/resume/run-now/remove per row (`run now` is schedule-only) |
+| POST | `/tasks/add` | `kind=cron\|reminder\|watcher\|schedule` + `args=` runs the router's own command and shows its reply |
 | POST | `/tasks/calendar` | `args=` runs the router's `/calendar` (add/today) and shows its reply |
 | POST | `/tasks/cron` | `id=` + `action=pause\|resume\|trigger\|remove` — the same `cron_ops` the CLI uses |
+| POST | `/tasks/webhook` | `path=` + `prompt=` + optional `filter=`, `max_body=` (KiB, 16–64) — the same creation as `/watch webhook`, from fields, so a prompt may carry quotes and dashes; shows its reply |
+| POST | `/tasks/trigger` | `id=` + `action=pause\|resume\|trigger\|remove` — the same `trigger_ops` `/watch` and `ka-agent watch` use |
 | POST | `/tasks/cancel` | `id=` (prefix ok) cancels a reminder or cron → `303 /tasks`; unknown/ambiguous ids render an explaining page |
 | POST | `/tasks/snooze` | `id=` + `when=` (the `/remind` grammar: `30m`, `18:30`, `tomorrow 9am`, …) moves one reminder's next fire → `303 /tasks`; crons keep their cadence |
 | GET | `/skills` | the skill library and a matrix of which engine home (admin + each role) has each skill, plus pending proposals |
@@ -152,8 +163,8 @@ bearer-token `/api/*` group requires a valid session cookie.
 | POST | `/memory/candidate` | `id=` + `decision=y\|n` applies a review decision → `303` |
 | POST | `/memory/forget` | `id=` removes one accepted entry → `303 /memory`; an unknown id renders an error page instead of a silent redirect |
 | GET | `/approvals` | pending asks with allow/deny/allow-for-session forms |
-| POST | `/approvals/decide` | `id=` + `decision=y\|n\|session` → `303 /approvals` (JSON when the `X-Ka-Agent` header is present — the inline chat card's fetch path) |
-| GET | `/audit` | the last 50 audit-chain records (seq, time, actor, **role**, action, subject) |
+| POST | `/approvals/decide` | `id=` + `decision=y\|n\|session` → `303 /approvals` (JSON when the `X-Ka-Agent` header is present — the inline chat card's fetch path). A missing or unknown `decision` is refused (`unknown decision …`) — nothing falls back to deny |
+| POST | `/memory/candidate` | `id=` + `decision=y\|n` applies a review decision → `303`; a missing or unknown decision is refused the same way, nothing falls back to discard |
 | GET | `/intents` | the last 20 MCP intents and their status |
 
 Every page above renders inside a grouped sidebar (Chat, Operator, System);
@@ -227,10 +238,14 @@ surface; every finding fixed and covered by tests:
 - [x] **Cookie flags.** `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age`.
 - [x] **CSRF.** Mutations are POST-only, the cookie is `SameSite=Strict`, and
       cookies are the only credential — no cross-site form can carry them.
-- [x] **XSS.** Every user-derived string goes through `escape_html`
-      (`&`, `<`, `>`, `"`, `'`). The e2e test seeds a turn containing
-      `<script>` and an event handler and asserts the page contains the
-      escaped entity and no raw tag.
+- [x] **XSS.** Every user-derived string the server renders goes through
+      `escape_html` (`&`, `<`, `>`, `"`, `'`); the chat page renders no turn
+      at all — its script builds DOM nodes and writes text through
+      `textContent`, never `innerHTML`. `crates/ka-agent-web/tests/
+      chat_client.rs` runs the real script over a hostile transcript and a
+      hostile stream and asserts no markup, no markup sink and only
+      http(s) links and the session's own files; the e2e test seeds a turn
+      containing `<script>` and asserts the page carries none of it.
 - [x] **No external surface.** No CDN, no external asset, no outbound request
       is made by the UI; the responses are inline HTML + a small inline
       stylesheet.
@@ -260,19 +275,24 @@ engine no longer holds.
 
 ## Verification
 
-- `crates/ka-agent-web/tests/http_units.rs` — escaping and URL decoding,
-  including malformed percent escapes.
+- `crates/ka-agent-web/tests/chat_client.rs` — the chat script itself, run
+  over a small document: the transcript, the chips, the live turn (tool
+  rows, approvals, files, plan, errors), sends and commands as operations,
+  and that nothing a model or a user said ever becomes markup or a
+  non-http address.
 - `apps/ka-agent/tests/web_e2e.rs` — the real binary over real sockets:
   unauthenticated `401` on every page, login → cookie flags → page matrix,
   single-use token replay, POST-only mutations, loopback-only bind, the
-  memory editor round-trip, XSS escaping of seeded turn text, refusal of an
-  oversized declared `Content-Length` (no unbounded buffering), settings
-  refusals for an out-of-range `approval_ttl_secs` and an unknown model
-  selector (with the config file left untouched), an escaped persona name
-  in the page title, the sidebar on every page (history/audit/intents
-  included), the first-visit chat hint, AND-ing history search, the
-  per-model usage split, the forget-unknown-id error page, reminder
-  snooze, and the `final_chunk` settle on the SSE stream.
+  memory editor round-trip, a chat through the operations (empty
+  transcript → `say` → stream → `history`) with the page drawing none of
+  it, `POST /op` per session (an admin's `command` is `404` for a member),
+  refusal of an oversized declared `Content-Length` (no unbounded
+  buffering), settings refusals for an out-of-range `approval_ttl_secs`
+  and an unknown model selector (with the config file left untouched), an
+  escaped persona name in the page title, the sidebar on every page
+  (history/audit/intents included), AND-ing history search, the per-model
+  usage split, the forget-unknown-id error page, reminder snooze, and the
+  `final_chunk` settle on the SSE stream.
 
 An approval decision only lands when the live engine still has the ask
 pending (`Runtime::decide` → `UnknownApproval` otherwise); the e2e test

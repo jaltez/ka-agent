@@ -80,11 +80,16 @@ consumed and ignored instead of stalling the decoder.
 
 ## Approval and proposal cards
 
-Cards print as permanent blocks above the live area: `y` allows, `n` denies,
-`s` allows for the session (the one-letter answers resolve against the
-newest pending card; the full forms `/y <id> [session]`, `/n <id>`,
-`/memory accept|reject <id>`, `/skills accept|reject <id>` still work).
-Answering a card discharges it: a later bare `y`/`n`/`s` is an ordinary
+Cards print as permanent blocks above the live area with their shortcuts
+on the last line: an approval card takes `y` allow, `n` deny, `s` allow for
+this session and `a` always (the engine's fixed permission triple; any
+other ask takes `y` for its first option and `n` to decline); a memory or
+skill proposal takes `y` keep/install and `n` discard. The one-letter
+answers resolve against the newest pending card of their own kind — `s`
+and `a` on a proposal card are an ordinary message — and the full forms
+`/y <id> [session|always]`, `/n <id>`, `/memory accept|reject <id>`,
+`/skills accept|reject <id>` still work. Answering a card discharges it: a
+later bare `y`/`n`/`s` is an ordinary
 message to the model, never a command against an already-settled id.
 
 A turn that ends in a retryable error (`rate_limit`, `network`) prints

@@ -503,22 +503,20 @@ pub(crate) fn resolve_submission(text: &str, pending: Option<&PendingCard>) -> (
     let Some((kind, id)) = pending else {
         return (text.to_string(), false);
     };
-    match bare {
-        "y" | "n" | "s" | "a" => {
-            let line = match (bare, kind.as_str()) {
-                ("y", "memory") => format!("/memory accept {id}"),
-                ("n", "memory") => format!("/memory reject {id}"),
-                ("y", "skill") => format!("/skills accept {id}"),
-                ("n", "skill") => format!("/skills reject {id}"),
-                ("s", _) => format!("/y {id} session"),
-                ("a", "approval") => format!("/y {id} always"),
-                (verb, _) => format!("/{verb} {id}"),
-            };
-            (line, true)
-        }
-        _ if answers_card(bare, kind, id) => (text.to_string(), true),
-        _ => (text.to_string(), false),
-    }
+    let line = match (bare, kind.as_str()) {
+        ("y", "memory") => format!("/memory accept {id}"),
+        ("n", "memory") => format!("/memory reject {id}"),
+        ("y", "skill") => format!("/skills accept {id}"),
+        ("n", "skill") => format!("/skills reject {id}"),
+        ("y" | "n", "approval") => format!("/{bare} {id}"),
+        ("s", "approval") => format!("/y {id} session"),
+        ("a", "approval") => format!("/y {id} always"),
+        // `s` and `a` are an approval card's shortcuts alone: on a
+        // proposal card they are the model's business, not a command.
+        _ if answers_card(bare, kind, id) => return (text.to_string(), true),
+        _ => return (text.to_string(), false),
+    };
+    (line, true)
 }
 
 /// True when a full-form command addresses the armed card: `/y <id>` /
@@ -909,6 +907,15 @@ mod tests {
         assert_eq!(
             resolve_submission("s", Some(&approval)),
             ("/y a1 session".to_string(), true)
+        );
+        assert_eq!(
+            resolve_submission("a", Some(&approval)),
+            ("/y a1 always".to_string(), true)
+        );
+        // On a proposal card `s` and `a` are not commands.
+        assert_eq!(
+            resolve_submission("s", Some(&memory)),
+            ("s".to_string(), false)
         );
         // Once answered the card is discharged: the same bare `y` reaches the
         // model unchanged instead of becoming a command against a stale id.

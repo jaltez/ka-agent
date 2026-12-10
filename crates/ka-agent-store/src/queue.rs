@@ -8,15 +8,16 @@ impl Store {
     pub fn enqueue(&self, item: &QueueItem) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned, tools)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 item.id.as_str(),
                 item.session.as_str(),
                 item.text,
                 item.source,
                 item.enqueued_ms,
-                item.turned.as_ref().map(|t| t.as_str())
+                item.turned.as_ref().map(|t| t.as_str()),
+                tools_json(&item.tools)
             ],
         )?;
         Ok(())
@@ -26,7 +27,7 @@ impl Store {
     pub fn next_queued(&self, session: &SessionId) -> Result<Option<QueueItem>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT id, session, text, source, enqueued_ms, turned
+            "SELECT id, session, text, source, enqueued_ms, turned, tools
              FROM queue WHERE session = ?1 AND turned IS NULL
              ORDER BY enqueued_ms, id LIMIT 1",
             params![session.as_str()],
@@ -38,6 +39,7 @@ impl Store {
                     source: r.get(3)?,
                     enqueued_ms: r.get(4)?,
                     turned: r.get::<_, Option<String>>(5)?.map(TurnId),
+                    tools: queue_tools(r.get(6)?),
                 })
             },
         )
@@ -50,7 +52,7 @@ impl Store {
     pub fn queued_items(&self, session: &SessionId) -> Result<Vec<QueueItem>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, session, text, source, enqueued_ms, turned
+            "SELECT id, session, text, source, enqueued_ms, turned, tools
              FROM queue WHERE session = ?1 AND turned IS NULL
              ORDER BY enqueued_ms, id",
         )?;
@@ -62,6 +64,7 @@ impl Store {
                 source: r.get(3)?,
                 enqueued_ms: r.get(4)?,
                 turned: r.get::<_, Option<String>>(5)?.map(TurnId),
+                tools: queue_tools(r.get(6)?),
             })
         })?;
         collect_rows(rows)
@@ -91,15 +94,16 @@ impl Store {
         let mut stamped = item.clone();
         stamped.enqueued_ms = head.unwrap_or_else(ka_agent_core::now_ms) - 1;
         conn.execute(
-            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned, tools)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 stamped.id.as_str(),
                 stamped.session.as_str(),
                 stamped.text,
                 stamped.source,
                 stamped.enqueued_ms,
-                stamped.turned.as_ref().map(|t| t.as_str())
+                stamped.turned.as_ref().map(|t| t.as_str()),
+                tools_json(&stamped.tools)
             ],
         )?;
         Ok(())
@@ -178,6 +182,23 @@ impl Store {
     }
 }
 
+/// The stored form of a queued message's tool narrowing. An empty list is
+/// stored as such: it is a real narrowing (no tools at all).
+fn tools_json(tools: &Option<Vec<String>>) -> Option<String> {
+    tools
+        .as_ref()
+        .and_then(|tools| serde_json::to_string(tools).ok())
+}
+
+/// A queued message's tool narrowing, as stored. NULL — how every row
+/// written before the column existed reads — means the message never
+/// asked to narrow; an unreadable list allows nothing: a narrowing that
+/// cannot be understood never widens.
+fn queue_tools(raw: Option<String>) -> Option<Vec<String>> {
+    let raw = raw?;
+    Some(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -203,5 +224,27 @@ mod tests {
         let next = store.next_queued(&s.id).unwrap().unwrap();
         assert_eq!(next.text, "second");
         assert_eq!(next.turned, None);
+    }
+
+    #[test]
+    fn a_queued_narrowing_survives_the_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        // A queued message belongs to a session that exists.
+        let session = ka_agent_core::Session::new_for_user(
+            std::env::temp_dir(),
+            "kagent",
+            ka_agent_core::ADMIN_ROLE,
+        );
+        store.insert_session(&session).unwrap();
+        let sid = session.id.clone();
+        let item =
+            QueueItem::new(sid.clone(), "x".into(), "cron").narrowed(Some(vec!["read".into()]));
+        store.enqueue(&item).unwrap();
+        let next = store.next_queued(&sid).unwrap().unwrap();
+        assert_eq!(next.tools, Some(vec!["read".to_string()]));
+        // An unreadable narrowing allows nothing; no narrowing stays none.
+        assert_eq!(queue_tools(Some("not json".into())), Some(Vec::new()));
+        assert_eq!(queue_tools(Some("[]".into())), Some(Vec::new()));
+        assert_eq!(queue_tools(None), None);
     }
 }

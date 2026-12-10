@@ -112,6 +112,11 @@ struct Live {
     /// Who started the running turn (`console`, `telegram`, `cron`, …):
     /// `TurnStarted` carries it and later steps gate on it.
     current_turn_source: Option<String>,
+    /// Where the running turn's events are delivered when a schedule (not
+    /// a channel) started it and its user is a member: their own identity,
+    /// so it answers on their surfaces and never the operator's. `None`
+    /// lets the logical source route them.
+    current_turn_delivery: Option<String>,
     /// When the running turn started (its `TurnFinished` reports the
     /// elapsed time).
     turn_started_at: Option<Instant>,
@@ -334,6 +339,16 @@ impl Shared {
     pub(super) fn emit_from(&self, ev: AgentEvent, source: Option<&str>) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         self.surface.emit(&Envelope::from(seq, ev, source));
+    }
+
+    /// Sequence and fan out one event stamped with the source it belongs
+    /// to and with whether that conversation is private: a private
+    /// envelope still reaches the operator's own live surfaces, and no
+    /// sink that forwards text out of the process (hooks).
+    pub(super) fn emit_tagged(&self, ev: AgentEvent, source: Option<&str>, private: bool) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        self.surface
+            .emit(&Envelope::from(seq, ev, source).private(private));
     }
 }
 
@@ -1069,7 +1084,10 @@ impl Runtime {
         }
         if g.budget.verdict() == ka_agent_core::BudgetVerdict::Exceeded {
             return Err(Error::Refused(
-                "budget still exceeded for this window; raise it in ka-agent.toml or /new".into(),
+                "budget still exceeded for today — /resume works once the window rolls (tomorrow), \
+                 or now after you raise it (ka-agent config set budgets.daily_usd …); /new starts \
+                 a fresh session"
+                    .into(),
             ));
         }
         let from = g.session.status;

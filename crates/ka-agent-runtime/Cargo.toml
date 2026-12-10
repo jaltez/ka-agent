@@ -21,6 +21,9 @@ thiserror = { workspace = true }
 jiff = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
+# A webhook trigger's body filter is checked when the trigger is created
+# (ADR-0005 §6), so a typo is refused there and not on every delivery.
+regex = "1"
 fastembed = { version = "7", optional = true, default-features = false, features = ["onnx", "fancy-regex", "hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"] }
 # Qwen3 embeddings run on fastembed's candle backend: its GGUF loader
 # takes a `candle_core::Device`, and the weights download through

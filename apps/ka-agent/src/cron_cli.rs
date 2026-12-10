@@ -15,7 +15,7 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn open() -> Result<(Paths, Store, jiff::Zoned), String> {
+pub(crate) fn open() -> Result<(Paths, Store, jiff::Zoned), String> {
     let paths = Paths::new(Paths::default_root());
     paths
         .ensure_dirs()
@@ -28,7 +28,7 @@ fn open() -> Result<(Paths, Store, jiff::Zoned), String> {
     Ok((paths, store, jiff::Timestamp::now().to_zoned(tz)))
 }
 
-pub fn cron_action(action: Option<CronAction>, json: bool) -> ExitCode {
+pub fn cron_action(action: Option<CronAction>) -> ExitCode {
     let (paths, store, now) = match open() {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -38,8 +38,8 @@ pub fn cron_action(action: Option<CronAction>, json: bool) -> ExitCode {
     } else {
         " (fires while Ka is running)"
     };
-    match action.unwrap_or(CronAction::List) {
-        CronAction::List => {
+    match action.unwrap_or(CronAction::List { json: false }) {
+        CronAction::List { json } => {
             let crons = match store.cron_tasks() {
                 Ok(c) => c,
                 Err(e) => return fail(e),
@@ -70,14 +70,15 @@ pub fn cron_action(action: Option<CronAction>, json: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         CronAction::Add { words } => {
-            // `--if '<shell command>'` anywhere in the words (CLI form of
-            // the /cron gate).
-            let joined = words.join(" ");
-            let (args, gate) = match split_gate(&joined) {
-                Ok(v) => v,
-                Err(e) => return fail(e),
-            };
-            let words: Vec<&str> = args.split_whitespace().collect();
+            // `--if <shell command>` anywhere in the words (the CLI form
+            // of the /cron gate). argv keeps the shell's token boundaries,
+            // so a gate of several words arrives as one element.
+            let (args, gate) = split_gate_argv(&words);
+            let asked_for_gate = words.iter().any(|w| w == "--if" || w.starts_with("--if="));
+            if asked_for_gate && gate.is_none() {
+                return fail("--if needs a shell command (e.g. --if \"test -f lock\")");
+            }
+            let words: Vec<&str> = args;
             let (mut spec, first_at) =
                 match ka_agent_core::CronSpec::from_words(&words, "operator", &now) {
                     Ok(v) => v,
@@ -114,9 +115,10 @@ pub fn cron_action(action: Option<CronAction>, json: bool) -> ExitCode {
         CronAction::Run { id } => op(&store, &id, |t| {
             cron_ops::trigger(&store, t).map(|()| format!("armed — fires on the next tick{tick}"))
         }),
-        CronAction::Runs { id } => {
-            let Ok(task) = cron_ops::resolve(&store, &id) else {
-                return fail(format!("no live cron matches {id:?}"));
+        CronAction::Runs { id, json } => {
+            let task = match cron_ops::resolve(&store, &id) {
+                Ok(task) => task,
+                Err(why) => return fail(why),
             };
             let runs = match store.runs_for(task.id.as_str(), 20) {
                 Ok(r) => r,
@@ -193,30 +195,31 @@ pub fn approvals_action(action: Option<ApprovalsAction>) -> ExitCode {
     }
 }
 
-/// Split a `--if '<command>'` flag out of the words.
-fn split_gate(args: &str) -> Result<(String, Option<String>), String> {
-    let Some(pos) = args.find(" --if ") else {
-        return Ok((args.to_string(), None));
-    };
-    let (head, tail) = args.split_at(pos);
-    let tail = tail.trim_start();
-    let tail = tail.strip_prefix("--if").unwrap_or(tail).trim_start();
-    let (command, rest) = if let Some(q) = tail.chars().next().filter(|c| *c == '\'' || *c == '"') {
-        match tail[1..].find(q) {
-            Some(end) => (tail[1..1 + end].to_string(), &tail[2 + end..]),
-            None => return Err("unterminated --if quote".into()),
+/// Pull the gate out of `cron add`'s argv: `--if <command>` (or
+/// `--if=<command>`), wherever it stands. Unlike the chat parser this one
+/// sees the shell's own token boundaries: `--if "test -f lock"` is one
+/// element here, not a bare `test` followed by a prompt that starts with
+/// its flags.
+fn split_gate_argv(words: &[String]) -> (Vec<&str>, Option<String>) {
+    let mut gate: Option<String> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut idx = 0;
+    while idx < words.len() {
+        if words[idx] == "--if" {
+            gate = words
+                .get(idx + 1)
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty());
+            idx += 2;
+            continue;
         }
-    } else {
-        match tail.split_once(' ') {
-            Some((cmd, rest)) => (cmd.to_string(), rest),
-            None => (tail.to_string(), ""),
+        if let Some(g) = words[idx].strip_prefix("--if=") {
+            gate = Some(g.trim().to_string()).filter(|g| !g.is_empty());
+            idx += 1;
+            continue;
         }
-    };
-    if command.trim().is_empty() {
-        return Err("--if needs a shell command".into());
+        rest.push(words[idx].as_str());
+        idx += 1;
     }
-    Ok((
-        format!("{head} {}", rest.trim()).trim().to_string(),
-        Some(command),
-    ))
+    (rest, gate)
 }

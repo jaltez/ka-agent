@@ -151,6 +151,9 @@ pub async fn parse_request(socket: &mut tokio::net::TcpStream) -> Option<Request
     const MAX_BODY: usize = 12 * 1024 * 1024;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
+    // Only what arrived since the last look is searched for the head's
+    // end: an 8 MiB upload must not rescan the whole buffer per read.
+    let mut scanned = 0usize;
     loop {
         if buf.len() > MAX_HEAD + MAX_BODY {
             return None;
@@ -160,7 +163,18 @@ pub async fn parse_request(socket: &mut tokio::net::TcpStream) -> Option<Request
             return None;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let from = scanned.saturating_sub(3);
+        scanned = buf.len();
+        if let Some(head_end) = buf[from..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|at| at + from)
+        {
+            // The head is capped on its own: a header block past MAX_HEAD
+            // is refused whatever the body cap allows.
+            if head_end > MAX_HEAD {
+                return None;
+            }
             let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
             let mut lines = head.lines();
             let req_line = lines.next()?;
@@ -338,6 +352,9 @@ impl Principal {
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW_MS: i64 = 15 * 60 * 1000;
 
+/// Distinct keys the failure map keeps before it drops every stale one.
+const MAX_TRACKED_KEYS: usize = 10_000;
+
 /// Account failures: 5 wrong passwords (or invite redemptions) per username
 /// per 15 minutes, then a lockout that is itself audited.
 #[derive(Default)]
@@ -361,6 +378,11 @@ impl Failures {
         let hits = map.entry(key.to_string()).or_default();
         hits.retain(|t| now - *t < FAILURE_WINDOW_MS);
         hits.push(now);
+        // A flood of distinct usernames must not grow this map until
+        // restart: past the cap every stale key goes at once.
+        if map.len() > MAX_TRACKED_KEYS {
+            map.retain(|_, hits| hits.iter().any(|t| now - *t < FAILURE_WINDOW_MS));
+        }
     }
 
     fn clear(&self, key: &str) {
@@ -384,14 +406,18 @@ enum LoginError {
     /// No such user, no password set, or a wrong password — one message, so
     /// the form never enumerates accounts.
     Credentials,
+    /// The password was right; the account is switched off.
+    Disabled,
     Locked,
     Invite(String),
 }
-
 impl LoginError {
     fn message(&self) -> String {
         match self {
             LoginError::Credentials => "wrong username or password".to_string(),
+            LoginError::Disabled => {
+                "this account is disabled — ask an admin to enable it".to_string()
+            }
             LoginError::Locked => {
                 "too many attempts — wait 15 minutes or ask an admin to reset the password"
                     .to_string()
@@ -534,12 +560,7 @@ impl Auth {
         if self.failures.locked(&key) {
             return Err(LoginError::Locked);
         }
-        let user = store
-            .get_user(&username)
-            .ok()
-            .flatten()
-            .filter(|u| !u.disabled);
-        let Some(user) = user else {
+        let Some(user) = store.get_user(&username).ok().flatten() else {
             self.failures.record(&key);
             return Err(LoginError::Credentials);
         };
@@ -561,6 +582,11 @@ impl Auth {
             .with_user(&username);
             let _ = store.append_audit(&mut rec);
             return Err(LoginError::Credentials);
+        }
+        // The password is right. A disabled account is told so — nothing
+        // a password reset can fix — and is not pushed toward a lockout.
+        if user.disabled {
+            return Err(LoginError::Disabled);
         }
         self.failures.clear(&key);
         Ok(self.new_session(store, &user.username, &user.role))
@@ -634,16 +660,18 @@ impl Auth {
                 return Err(LoginError::Invite(format!("{target} no longer exists")));
             };
             let phc = hash_password(password).map_err(LoginError::Invite)?;
-            store
-                .set_user_password(target, Some(&phc))
-                .map_err(|e| LoginError::Invite(e.to_string()))?;
-            let _ = store.delete_web_sessions_for(target);
+            // The code is spent before anything is written: two
+            // near-simultaneous redemptions cannot both reset the password.
             if !store
                 .consume_invite(&code_hash, ka_agent_core::now_ms())
                 .unwrap_or(false)
             {
                 return Err(LoginError::Invite("invite code already used".into()));
             }
+            store
+                .set_user_password(target, Some(&phc))
+                .map_err(|e| LoginError::Invite(e.to_string()))?;
+            let _ = store.delete_web_sessions_for(target);
             let mut rec = ka_agent_core::AuditRecord::new(
                 "web",
                 "user.password_reset",
@@ -662,6 +690,14 @@ impl Auth {
             )));
         }
         let phc = hash_password(password).map_err(LoginError::Invite)?;
+        // The code is spent before the account exists: one code makes one
+        // account, however many times it is posted at once.
+        if !store
+            .consume_invite(&code_hash, ka_agent_core::now_ms())
+            .unwrap_or(false)
+        {
+            return Err(LoginError::Invite("invite code already used".into()));
+        }
         let user = ka_agent_store::UserRow {
             username: username.clone(),
             display_name: username.clone(),
@@ -678,13 +714,6 @@ impl Auth {
         for group in &invite.groups {
             let _ = store.ensure_group(group);
             let _ = store.add_user_group(&username, group);
-        }
-        if !store
-            .consume_invite(&code_hash, ka_agent_core::now_ms())
-            .unwrap_or(false)
-        {
-            // Someone else consumed it between the verdict and here.
-            return Err(LoginError::Invite("invite code already used".into()));
         }
         // The account is reachable from the panel's own identity source.
         let _ = store.link_identity_to_user("web", &username, "invite", &invite.role, &username);
@@ -820,7 +849,7 @@ impl WebServer {
                                 serve_events(&req, &auth, &runtime, &store, bus, socket).await;
                                 return;
                             }
-                            let resp = route(&req, &auth, &runtime, &store).await;
+                            let resp = route(&req, &auth, &runtime, &store, &bus).await;
                             write_response(&mut socket, resp).await;
                         }
                     });
@@ -830,7 +859,13 @@ impl WebServer {
     }
 }
 
-async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>) -> Response {
+async fn route(
+    req: &Request,
+    auth: &Auth,
+    runtime: &Runtime,
+    store: &Arc<Store>,
+    bus: &Arc<EventBus>,
+) -> Response {
     if req.path == "/healthz" {
         return Response::html("ok".into());
     }
@@ -859,6 +894,12 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
     if req.path == "/login" {
         return match req.method.as_str() {
             "GET" => pages_accounts::login_page(None),
+            // The panel's own script posts with this header; a cross-site
+            // page cannot (it would sign the visitor into someone else's
+            // account).
+            "POST" if req.headers_get("x-ka-agent") != Some("1") => {
+                Response::forbidden("missing X-Ka-Agent header — reload the page and submit again")
+            }
             "POST" => {
                 let form = crate::pages_accounts::Form::parse(&req.body);
                 match auth.login(store, form.get("username"), form.get("password")) {
@@ -877,6 +918,9 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
     if req.path == "/invite" {
         return match req.method.as_str() {
             "GET" => pages_accounts::invite_page(None),
+            "POST" if req.headers_get("x-ka-agent") != Some("1") => {
+                Response::forbidden("missing X-Ka-Agent header — reload the page and submit again")
+            }
             "POST" => {
                 let form = crate::pages_accounts::Form::parse(&req.body);
                 match auth.redeem_invite(
@@ -918,7 +962,7 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
         return hook_route(prefix, req, runtime, store).await;
     }
     if req.path.starts_with("/api/") {
-        return api_route(req, runtime, store).await;
+        return api_route(req, runtime, store, bus).await;
     }
     let Some(principal) = auth.principal(store, &req.cookies) else {
         return Response::unauthorized();
@@ -931,6 +975,19 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
     }
     let role = principal.role.clone();
     let source = principal.source.clone();
+    if req.path == "/logout" {
+        if req.method != "POST" {
+            return Response::not_found();
+        }
+        // The session row goes first; the cookie expires with the answer.
+        if let Some(token) = req.cookies.get("ka_session") {
+            let _ = store.delete_web_session(&sha256_hex(token));
+        }
+        let mut resp = Response::see_other("/login");
+        resp.set_cookies
+            .push("ka_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string());
+        return resp;
+    }
     if req.path == "/upload" {
         if req.method != "POST" {
             return Response::base(405, "text/plain", "method not allowed\n".into());
@@ -944,32 +1001,23 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
         }
         return pages::serve_file(runtime, &role, &principal.username, &url_decode(raw));
     }
-    // A non-admin session is chat-only: `/`, `/chat/send`, `/events` (SSE),
-    // `/upload`, `/file/*` and the static scripts. "Admin" is a property of
-    // the user, so the realms collapse to one login.
+    // The chat client's operations, for every session; the route decides
+    // per role what a session may ask.
+    if req.path == "/op" && req.method == "POST" {
+        return op_route(req, runtime, store, bus, &principal).await;
+    }
+    // A non-admin session is chat-only: `/`, `/op`, `/events` (SSE),
+    // `/upload`, `/file/*` and the static scripts. "Admin" is a property
+    // of the user, so the realms collapse to one login.
     if !principal.is_admin() {
         return match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/") => {
-                if runtime.activate_user(&principal.as_core()) {
-                    pages::chat_page_user(runtime, store, &principal.as_core())
-                } else {
-                    pages::chat_page_busy(&principal.username)
-                }
-            }
-            ("POST", "/chat/send") => {
-                let body = String::from_utf8_lossy(&req.body);
-                pages::chat_send_for(runtime, store, &body, &source, &principal.as_core()).await
-            }
+            ("GET", "/") => pages::chat_page_user(runtime, &principal.as_core()),
             _ => Response::forbidden("this web session is chat-only"),
         };
     }
     let who = principal.as_core();
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => pages::chat_page_user(runtime, store, &who),
-        ("POST", "/chat/send") => {
-            let body = String::from_utf8_lossy(&req.body);
-            pages::chat_send_for(runtime, store, &body, &source, &who).await
-        }
+        ("GET", "/") => pages::chat_page_user(runtime, &who),
         ("GET", "/status") => pages::status(runtime, &who),
         ("GET", "/users") => {
             pages_accounts::users(runtime, store, req.query.get("msg").map(String::as_str))
@@ -1110,9 +1158,9 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
             let body = String::from_utf8_lossy(&req.body).into_owned();
             pages::mcp_rm(runtime, &body).await
         }
-        ("GET", "/doctor") => pages::doctor(runtime),
-        ("POST", "/backup") => pages::backup_now(runtime),
-        ("POST", "/doctor/fix") => pages::doctor_fix(runtime),
+        ("GET", "/doctor") => pages::doctor(runtime).await,
+        ("POST", "/backup") => pages::backup_now(runtime).await,
+        ("POST", "/doctor/fix") => pages::doctor_fix(runtime).await,
         ("POST", "/keys/secret/rm") => {
             let body = String::from_utf8_lossy(&req.body);
             pages::keys_secret_rm(runtime, &body)
@@ -1128,7 +1176,7 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
         }
         ("POST", "/identities/role") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::identity_role(store, &body)
+            pages::identity_role(runtime, store, &body)
         }
         ("POST", "/profiles/create") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
@@ -1169,6 +1217,14 @@ async fn route(req: &Request, auth: &Auth, runtime: &Runtime, store: &Arc<Store>
         ("POST", "/tasks/snooze") => {
             let body = String::from_utf8_lossy(&req.body);
             pages::tasks_snooze(runtime, &body)
+        }
+        ("POST", "/tasks/webhook") => {
+            let body = String::from_utf8_lossy(&req.body);
+            pages::tasks_webhook(runtime, &who, &body)
+        }
+        ("POST", "/tasks/trigger") => {
+            let body = String::from_utf8_lossy(&req.body);
+            pages::tasks_trigger(runtime, &body)
         }
         ("GET", "/skills") => pages::skills(runtime),
         ("POST", "/skills/toggle") => {
@@ -1361,17 +1417,29 @@ pub fn escape_html(text: &str) -> String {
 
 /// `POST /api/notify {"text"}` / `POST /api/ask {"text","background"}`.
 /// Bearer-only; 404 when no token is configured; 16 KiB bodies; a small
-/// per-process token bucket (30/min).
-async fn api_route(req: &Request, runtime: &Runtime, _store: &Arc<Store>) -> Response {
+/// per-process token bucket (30/min). Both are the local endpoint's own
+/// operations, run by `ka_agent_channels::ops` and submitted as `api`.
+async fn api_route(
+    req: &Request,
+    runtime: &Runtime,
+    store: &Arc<Store>,
+    bus: &Arc<EventBus>,
+) -> Response {
     if req.method != "POST" {
-        return Response::base(405, "application/json", "{}".into());
+        return api_json(405, "method not allowed — POST only");
     }
     let secret = match ka_agent_core::secret::resolve(
         "web.api_token",
         &ka_agent_core::layout::default_root().join("secrets"),
     ) {
         Ok(t) => t,
-        Err(_) => return Response::base(404, "application/json", "{}".into()),
+        Err(_) => {
+            return api_json(
+                404,
+                "the local API is off: no bearer token is set — on the daemon's machine run \
+                 `ka-agent secret set web.api_token`",
+            );
+        }
     };
     let token = req
         .headers_get("authorization")
@@ -1388,7 +1456,7 @@ async fn api_route(req: &Request, runtime: &Runtime, _store: &Arc<Store>) -> Res
         return Response::base(429, "application/json", "{\"error\":\"slow down\"}".into());
     }
     if req.body.len() > 16 * 1024 {
-        return Response::base(413, "application/json", "{}".into());
+        return api_json(413, "body over 16 KiB");
     }
     let body: serde_json::Value =
         serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
@@ -1404,34 +1472,72 @@ async fn api_route(req: &Request, runtime: &Runtime, _store: &Arc<Store>) -> Res
             "{\"error\":\"text required\"}".into(),
         );
     }
-    match req.path.as_str() {
-        "/api/notify" => {
-            runtime.emit(ka_agent_runtime::AgentEvent::Notice {
-                text: text.to_string(),
-            });
-            Response::base(200, "application/json", "{\"ok\":true}".into())
-        }
+    let ctx =
+        ka_agent_channels::ops::OpCtx::new(runtime.clone(), Arc::clone(store), Arc::clone(bus))
+            .with_source("api");
+    let reply = match req.path.as_str() {
+        "/api/notify" => ka_agent_channels::ops::notify(&ctx, text),
         "/api/ask" => {
             let background = body
                 .get("background")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false);
-            let source = if background { "api-bg" } else { "api" };
-            match runtime.handle_message(text, source).await {
-                Ok(()) => Response::base(
-                    200,
-                    "application/json",
-                    "{\"ok\":true,\"queued\":true}".into(),
-                ),
-                Err(e) => Response::base(
-                    500,
-                    "application/json",
-                    format!("{{\"error\":{}}}", serde_json::Value::String(e.to_string())),
-                ),
-            }
+            let wait = body.get("wait").and_then(|w| w.as_bool()).unwrap_or(false);
+            ka_agent_channels::ops::ask(&ctx, text, background, wait).await
         }
-        _ => Response::base(404, "application/json", "{}".into()),
+        _ => return api_json(404, "no such API route — /api/notify or /api/ask"),
+    };
+    Response::base(200, "application/json", reply.to_string())
+}
+
+/// `POST /op`: one operator operation (`docs/contract/admin-socket.md`),
+/// with the request and reply JSON the local endpoint speaks. The route sits
+/// behind the session and `X-Ka-Agent`. Every session asks for its own
+/// `status`, `say` and `history`: the chat page is made of them. An admin
+/// session adds `command`. Any other name is unknown here, whether or not
+/// the local endpoint has it.
+async fn op_route(
+    req: &Request,
+    runtime: &Runtime,
+    store: &Arc<Store>,
+    bus: &Arc<EventBus>,
+    principal: &Principal,
+) -> Response {
+    /// What a chat-only session may ask.
+    const CHAT: &[&str] = &["status", "say", "history"];
+    /// What an admin session asks on top.
+    const ADMIN: &[&str] = &["command"];
+    if req.body.len() > 64 * 1024 {
+        return api_json(413, "body over 64 KiB");
     }
+    let Ok(op) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+        return api_json(400, "the body must be one JSON object");
+    };
+    let served = op.get("op").and_then(|o| o.as_str()).is_some_and(|name| {
+        CHAT.contains(&name) || (principal.is_admin() && ADMIN.contains(&name))
+    });
+    if !served {
+        return api_json(404, "unknown op");
+    }
+    let ctx =
+        ka_agent_channels::ops::OpCtx::new(runtime.clone(), Arc::clone(store), Arc::clone(bus))
+            .with_source(principal.source.clone())
+            .with_actor(principal.as_core());
+    let reply = ka_agent_channels::ops::run(&ctx, &op).await;
+    Response::base(200, "application/json", reply.to_string())
+}
+
+/// A JSON refusal a script can read: every status the local API and the
+/// hook lane answer with says why.
+fn api_json(status: u16, message: &str) -> Response {
+    Response::base(
+        status,
+        "application/json",
+        format!(
+            "{{\"error\":{}}}",
+            serde_json::Value::String(message.to_string())
+        ),
+    )
 }
 
 /// 30 requests/min token bucket, process-wide, shared by the bearer lane
@@ -1488,7 +1594,7 @@ async fn hook_route(
 ) -> Response {
     let prefix = prefix.trim_end_matches('/');
     if req.method != "POST" || prefix.is_empty() {
-        return Response::base(405, "application/json", "{}".into());
+        return api_json(405, "method not allowed — POST only");
     }
     let resolved = match runtime.trigger_for_hook(prefix) {
         Ok(resolved) => resolved,
@@ -1501,7 +1607,11 @@ async fn hook_route(
         }
     };
     let Some((task, spec)) = resolved else {
-        return Response::base(404, "application/json", "{}".into());
+        return api_json(
+            404,
+            "not found — no trigger answers this path (check its hook_path, and that its \
+             secret is set)",
+        );
     };
     // The per-trigger secret: one `secret:` ref per trigger (ADR-0005
     // §4), defaulting to `trigger.<hook-path>` — path separators become
@@ -1511,13 +1621,19 @@ async fn hook_route(
     let secret_name = spec
         .secret
         .clone()
-        .unwrap_or_else(|| default_secret_name(prefix));
+        .unwrap_or_else(|| ka_agent_runtime::trigger_ops::default_secret_name(prefix));
     let secret = match ka_agent_core::secret::resolve(
         &secret_name,
         &ka_agent_core::layout::default_root().join("secrets"),
     ) {
         Ok(s) => s,
-        Err(_) => return Response::base(404, "application/json", "{}".into()),
+        Err(_) => {
+            return api_json(
+                404,
+                "not found — no trigger answers this path (check its hook_path, and that its \
+                 secret is set)",
+            );
+        }
     };
     let token = req
         .headers_get("authorization")
@@ -1534,7 +1650,10 @@ async fn hook_route(
         return Response::base(429, "application/json", "{\"error\":\"slow down\"}".into());
     }
     if req.body.len() > spec.body_cap() {
-        return Response::base(413, "application/json", "{}".into());
+        return api_json(
+            413,
+            "body over this trigger's size cap (16 KiB by default, 64 KiB at most)",
+        );
     }
     let body_text = String::from_utf8_lossy(&req.body).trim().to_string();
     let body: serde_json::Value =
@@ -1597,14 +1716,6 @@ async fn hook_route(
             format!("{{\"error\":{}}}", serde_json::Value::String(e.to_string())),
         ),
     }
-}
-
-/// The default `secret:` ref for a webhook trigger (ADR-0005 §4):
-/// `trigger.<hook-path>`, with path/URL separators flattened to dashes —
-/// secret refs are flat `secrets/` filenames, and a hook path may carry
-/// slashes (`ci/ping`, `github/label`).
-fn default_secret_name(prefix: &str) -> String {
-    format!("trigger.{}", prefix.replace(['/', ':'], "-"))
 }
 
 /// Length-independent comparison for the bearer token.

@@ -22,10 +22,12 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
 - Commands route through the shared router (`commands::route`) and never
   reach the engine. The bot-command menu registers `/help /status /new
   /stop /resume /model /mode /remember /forget /memory /history /remind
-  /reminders /cron /calendar /skills /skill /approvals /y /n /steer
+  /reminders /cron /watch /calendar /skills /skill /approvals /y /n /steer
   /cleanup /update` (the shared table's `telegram` flag); `/persona
   /effort /undo /queue /tools` also work from the phone but stay out of
-  the menu, and `/quit` refuses from any remote channel.
+  the menu, and `/quit` refuses from any remote channel. `/watch` creates
+  webhook and schedule triggers from the phone; a shell watcher (`/watch
+  <when> <name> -- <command>`) is refused there and named as the terminal's.
 - `/new private` starts an incognito conversation from the phone: the
   reply confirms it (`🕶 private session …`), inbound media lands under
   `attachments/.private-<short-id>/` instead of the shared inbox, and the
@@ -157,10 +159,12 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   a toast and re-submits the newest `error`/`interrupted` turn's stored
   text through `Runtime::retry_last` — never automatically. A press
   with nothing to retry answers `nothing to retry` and changes nothing.
-  The sent card is tracked for cleanup: bare `/cleanup` deletes every
-  tracked error card and notice (sequential, best-effort — Telegram
-  refuses deletions past 48 h, which is skipped) and replies
-  `removed N message(s)`; any **successful** turn
+  The sent card is tracked for cleanup: bare `/cleanup` deletes the
+  tracked error cards and notices of **that chat** (what the surface
+  tracks for other senders is not theirs to clean; sequential,
+  best-effort — Telegram refuses deletions past 48 h, which is skipped)
+  and replies `removed N message(s)`, or `nothing to clean up`; any
+  **successful** turn
   (`turn_finished{stop:"done"|"length"}`) first deletes every card
   tracked before its start, so a failed attempt is cleaned up by its
   own successful retry. Tracking is in-memory (a restart forgets the
@@ -213,13 +217,19 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   messages.
   While a turn runs: typing action every 4 s plus one editable progress
   message (edits throttled to 1 per 3 s, last 3 notes buffered).
-- Per-identity delivery (ADR-0002): the surface keeps one chat per linked
-  sender (`telegram:<uid>`) and every turn-scoped event carries its
-  source, so a subject's reply goes back to the chat that asked even when
-  several linked identities share the bot. `None`/local sources and
-  admin-only events (approval cards, memory proposals, skill proposals,
-  reminders) go to the admin's chat; unknown sources fall back to the last
-  adopted chat (the pre-RBAC behavior).
+- Per-identity delivery (ADR-0002): every live turn is kept per chat —
+  its draft, typing indicator, progress message and start time — so
+  several linked senders' turns running at once never cross (one person's
+  answer can never stream into another's chat). Every turn-scoped event
+  carries its source and goes to its chat when that is known. A sender the
+  surface has not adopted yet, a sender from another channel, or an
+  unlinked address gets **nowhere** — never another person's chat. Local
+  sources (`None`, `console`, `cli`, `cron`, the briefing) and an
+  administrator's own channel sources go to the admin's chat, and
+  admin-only events (approval cards, memory proposals, skill proposals)
+  follow the same rule; when no administrator's chat is known yet they
+  wait for one rather than fall back to the last adopted chat (the
+  pre-RBAC behavior, which could be a subject's).
 - Final answer: the `final_chunk` envelope (carrying its `turn` id)
   sends one message per chunk (runtime chunks ≤3800 chars at paragraph
   boundaries); the surface closes unbalanced ``` fences per chunk and

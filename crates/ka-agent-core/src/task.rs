@@ -130,6 +130,19 @@ pub enum CronMode {
     NoAgent(String),
 }
 
+/// The `no_agent` kind of a shell watcher (`/watch <when> <name> --
+/// <command>`): the text is a shell command, run on its schedule with no
+/// model, that speaks only when it prints. Built into the runtime, not a
+/// registered handler.
+pub const SHELL_WATCH: &str = "shell";
+
+impl CronMode {
+    /// Whether this is the built-in shell watcher.
+    pub fn is_shell_watch(&self) -> bool {
+        matches!(self, Self::NoAgent(kind) if kind == SHELL_WATCH)
+    }
+}
+
 impl Serialize for CronMode {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
@@ -202,6 +215,22 @@ fn day_rule_of(month_day: Option<u8>, weekdays: &[u8]) -> crate::when::DayRule {
     }
 }
 
+/// Shortest interval a recurring job may have: every fire is a full agent
+/// turn, so a runaway `every 1s` would burn the budget in minutes.
+pub const MIN_CRON_EVERY_MS: u64 = 60_000;
+
+/// A duration a schedule can use: real, and no longer than the 366-day
+/// cap. `Err` is the operator-facing reason.
+fn schedule_duration(dur: &str) -> Result<u64, String> {
+    let ms = crate::parse_duration(dur)
+        .ok_or_else(|| format!("bad duration {dur:?}; use Ns, Nm, Nh or Nd (366 days at most)"))?;
+    if ms == 0 {
+        return Err(format!(
+            "{dur:?} is no time at all — give a real duration, e.g. 1m"
+        ));
+    }
+    Ok(ms)
+}
 /// One generalized cron entry (M11), persisted as the `payload` of a
 /// `kind = "cron"` task row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +271,11 @@ pub struct CronSpec {
     /// effective toolset at every fire (config changes only narrow).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
+    /// A wake-watch's rule: the [`Self::gate`] must also print something
+    /// for the occurrence to run. A checker that exits 0 silently is
+    /// silence, not a wake (a plain gate runs on exit 0 whatever it says).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gate_must_print: bool,
 }
 
 impl CronSpec {
@@ -297,12 +331,12 @@ impl CronSpec {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         let now_ms = now.timestamp().as_millisecond();
         let (first_at, used) = match words {
             ["in", dur, ..] => {
-                let ms = crate::parse_duration(dur)
-                    .ok_or_else(|| format!("bad duration {dur:?}; use Ns, Nm, Nh or Nd"))?;
+                let ms = schedule_duration(dur)?;
                 (now_ms + ms as i64, 2)
             }
             ["every", rest @ ..] => {
@@ -313,8 +347,19 @@ impl CronSpec {
                     (crate::when::next_local(hh, mm, &rule, now), 1 + used)
                 } else {
                     let dur = rest.first().ok_or(usage)?;
-                    let ms = crate::parse_duration(dur)
-                        .ok_or_else(|| format!("bad duration {dur:?}; use Ns, Nm, Nh or Nd"))?;
+                    // `every day …` with no clock time is the anchored
+                    // grammar half-written: show the grammar, not a
+                    // duration error.
+                    if !dur.bytes().any(|b| b.is_ascii_digit()) {
+                        return Err(format!("{usage} — `every {dur}` needs `at <time>`"));
+                    }
+                    let ms = schedule_duration(dur)?;
+                    if ms < MIN_CRON_EVERY_MS {
+                        return Err(format!(
+                            "every {dur} is too often — a recurring job fires at most once a \
+                             minute (each fire is a full agent turn)"
+                        ));
+                    }
                     spec.recurrence_ms = Some(ms as i64);
                     (now_ms + ms as i64, 2)
                 }
@@ -586,6 +631,7 @@ mod cron_tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         assert_eq!(
             CronSpec::from_payload(&one_shot.to_payload()),
@@ -604,6 +650,7 @@ mod cron_tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         let payload = recurring.to_payload();
         assert!(payload.contains(r#""mode":"no_agent""#), "{payload}");
@@ -625,8 +672,19 @@ mod cron_tests {
             role: Some("guest".into()),
             username: Some("guest".into()),
             tools: vec!["read".into(), "grep".into()],
+            gate_must_print: false,
         };
         let back = CronSpec::from_payload(&spec.to_payload()).unwrap();
+        // A wake-watch's rule round-trips; absent, it is no rule at all
+        // (payloads written before the rule existed stay byte-identical).
+        assert!(!back.gate_must_print);
+        assert!(!spec.to_payload().contains("gate_must_print"));
+        spec.gate_must_print = true;
+        assert!(
+            CronSpec::from_payload(&spec.to_payload())
+                .unwrap()
+                .gate_must_print
+        );
         assert_eq!(back.role.as_deref(), Some("guest"));
         assert_eq!(back.username.as_deref(), Some("guest"));
         assert_eq!(back.tools, vec!["read", "grep"]);
@@ -778,6 +836,7 @@ mod trigger_tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         assert_eq!(cron_days, cron.day_rule());
         cron.month_day = Some(7);
@@ -822,6 +881,7 @@ mod trigger_tests {
             role: None,
             username: None,
             tools: Vec::new(),
+            gate_must_print: false,
         };
         assert_eq!(TriggerSpec::from_payload(&cron.to_payload()), None);
     }

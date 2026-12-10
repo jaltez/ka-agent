@@ -173,16 +173,7 @@ pub fn user_action(action: UserAction) -> ExitCode {
                 return fail(e);
             }
             let _ = store.delete_web_sessions_for(&username);
-            let paused = store
-                .cron_tasks_for_user(&username)
-                .map(|tasks| {
-                    let n = tasks.len();
-                    for t in tasks {
-                        let _ = store.set_task_status(&t.id, "interrupted");
-                    }
-                    n
-                })
-                .unwrap_or(0);
+            let paused = store.pause_user_crons(&username).unwrap_or(0);
             audit(
                 "user.disable",
                 &username,
@@ -327,8 +318,20 @@ pub fn user_action(action: UserAction) -> ExitCode {
                     if let Err(e) = store.delete_memory_derived_for_user(&username) {
                         return fail(e);
                     }
+                    // Their scheduled jobs are their data too: left alive
+                    // they would fire and rebuild the tree just deleted.
+                    let cancelled = store.cancel_user_tasks(&username).unwrap_or(0);
                     audit("user.purge", &username, Some(removed.join(",")));
-                    println!("purged {}: {}", username, removed.join(", "));
+                    println!(
+                        "purged {}: {}{}",
+                        username,
+                        removed.join(", "),
+                        if cancelled > 0 {
+                            format!(" · {cancelled} scheduled job(s) cancelled")
+                        } else {
+                            String::new()
+                        }
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(e),

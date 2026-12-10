@@ -68,7 +68,7 @@ operator accepts stable-memory writes.
   memory tool for that user fail closed while the fire runs. The marker is
   cleared at the fire tail and ignored after one hour, so a crash cannot
   block memory forever. Operators set the webhook scope with
-  `ka-agent trigger scope <id> automation|creator`; schedule triggers
+  `ka-agent watch scope <id> automation|creator`; schedule triggers
   refuse the command because they always run automation.
 - **Commands** (shared router: console, Telegram, Matrix):
   - `/remember <fact>` — explicit operator acceptance, appends to facts.md,

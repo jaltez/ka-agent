@@ -43,6 +43,9 @@ daemon).
 | `kagent__notes_append` | local write | Append a line to the turn role's `<name>.md` note. Name: `[a-z0-9-]{1,64}`. |
 | `kagent__notes_read` | read | Read a note file of the turn role (truncated at 8 KB). |
 | `kagent__scout` | spawn | Run one read-only research child on a single question (`scout{question}`). The child opens a fresh strand in the caller user's partition, runs in `readonly` mode with the role's toolset ∩ `read, glob, grep, web_search, web_fetch` (empty stays an empty allowlist, never "everything"), sees the question plus a context line and no parent transcript, and dies with the call. Its answer returns under `--- scout summary (read-only child, non-authoritative — verify before acting) ---`, capped at `scout.max_summary_chars`. Disabled unless `[scout] enabled = true`. |
+| `kagent__remind` | local write | Set, list or cancel a reminder (`when`: `in 2h30m`, `at 18:30`, `tomorrow 9am`, `fri 17:00`, `2026-11-03 10:00` or RFC 3339). A reminder is a notification: it fires without a model turn. |
+| `kagent__cron_list` | read | The caller's scheduled jobs (crons, with shell watchers marked) and triggers (webhook and schedule), with cadence and next fire; the operator's list covers every subject's. |
+| `kagent__cron_manage` | schedule | `schedule` (an agent job: exactly one of `in`, `every` ≥ 60 s, `repeat`, `at`), `watch` (the same prompt as a schedule trigger: its own session, machine memory only), `webhook` (`path`, `text`, optional `filter`, `max_body_kib` 16–64, `preflight`: each POST to the lane starts a turn, and the reply names the secret the operator must set), and `pause\|resume\|remove\|trigger` by cron or trigger id. The model may hold 50 live jobs it created; a private conversation and a scheduled job's turn create nothing. No action creates a shell watcher — a shell command is the operator's alone. |
 
 ## Effects and auto-allow
 
@@ -65,13 +68,22 @@ never widen the permissions its parent gave it.
   isError.
 - Wire format: one JSON-RPC object per line, stdin/stdout.
 
-## Scheduler
+## Scheduler and triggers
 
 `/remind <Ns|Nm|Nh|Nd> <text>` creates a task in the store. When it fires,
 the surface gets `⏰ <text>` and nothing else: a reminder is a
 notification, not a prompt — firing it never spends a model turn. Work
 that needs the engine is a cron job with `mode = agent`
 (`docs/contract/cron-and-refs.md`), chosen explicitly.
+
+`kagent__cron_manage` adds the two trigger kinds on the same rules as
+`/watch` (`trigger_ops`): `watch` is a schedule trigger, `webhook` a lane
+under `/api/hook/<path>` that answers 404 until the operator sets its
+secret. Its id operations resolve a cron or a trigger and refuse an id
+that names both. A trigger created here carries `source = "kagent"`, runs
+as the creating user's role with tools re-clamped at every fire, and
+counts toward the same 50-job limit as model-scheduled crons. A shell
+watcher (`/watch … -- <command>`) has no action here by design.
 
 ## External writes and idempotency
 

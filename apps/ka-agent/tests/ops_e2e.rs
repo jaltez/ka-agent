@@ -575,6 +575,210 @@ fn cron_manage_tool_schedules_and_lists() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The `cron_manage` extension (ADR-0005): the model may create a schedule
+/// trigger (`watch`) and a webhook trigger (`webhook`), `cron_list` shows
+/// them beside the crons, and the id operations manage either. Nothing
+/// here can create a shell watcher: no field carries a command.
+#[test]
+fn cron_manage_creates_and_manages_triggers() {
+    let root = temp_root("cron-bridge-triggers");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let cfg = write_config(&root);
+    let _host = start_host(&data, &cfg);
+
+    // One bridge session: the handshake, then the given calls, then every
+    // answer it wrote.
+    let bridge = |calls: &[String]| -> String {
+        use std::io::Write as _;
+        let mut child = ka(&data)
+            .arg("__mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.as_mut().unwrap();
+        let call = |id: u32, args: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"cron_manage","arguments":{args}}}}}"#
+            )
+        };
+        let mut lines = vec![
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t"}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        ];
+        lines.extend(calls.iter().cloned());
+        let _ = call;
+        for msg in &lines {
+            stdin.write_all(msg.as_bytes()).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+        stdin.flush().unwrap();
+        drop(child.stdin.take());
+        String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+    };
+    let answer = |out: &str, id: u32| -> (String, bool) {
+        let line = out
+            .lines()
+            .find(|l| l.contains(&format!("\"id\":{id},")))
+            .unwrap_or_else(|| panic!("{id} answered: {out}"));
+        let v: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        (
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            v["result"]["isError"].as_bool().unwrap_or(false),
+        )
+    };
+    let call = |id: u32, args: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"cron_manage","arguments":{args}}}}}"#
+        )
+    };
+    let list_with = |id: u32, args: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"cron_list","arguments":{args}}}}}"#
+        )
+    };
+    let list = |id: u32| list_with(id, "{}");
+
+    let out = bridge(&[
+        list(2),
+        call(
+            3,
+            r#"{"action":"watch","every":"1h","text":"check the build"}"#,
+        ),
+        call(
+            4,
+            r#"{"action":"webhook","path":"ci/ping","text":"triage it","filter":"\"failed\"","max_body_kib":32}"#,
+        ),
+        call(5, r#"{"action":"webhook","path":"bad path!","text":"x"}"#),
+        call(6, r#"{"action":"watch","every":"5s","text":"too often"}"#),
+        // No field carries a command: a watcher is not the model's to make.
+        call(
+            7,
+            r#"{"action":"watch","every":"1h","command":"make test"}"#,
+        ),
+        list(8),
+        call(
+            9,
+            r#"{"action":"webhook","path":"ci/ship","text":"t","max_body_kib":8}"#,
+        ),
+    ]);
+    assert_eq!(answer(&out, 2).0, "no crons");
+    let (said, err) = answer(&out, 3);
+    assert!(
+        !err && said.contains("created — schedule") && said.contains("every 1h"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 4);
+    assert!(
+        !err && said.contains("/api/hook/ci/ping")
+            && said.contains("secret trigger.ci-ping: NOT SET"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 5);
+    assert!(err && said.contains("1–3 segments"), "{said}");
+    let (said, err) = answer(&out, 6);
+    assert!(err && said.contains("at least 60s"), "{said}");
+    let (said, err) = answer(&out, 7);
+    assert!(err && said.contains("missing 'text'"), "{said}");
+    let (said, _) = answer(&out, 8);
+    assert!(said.contains("triggers:"), "{said}");
+    assert!(
+        said.contains("webhook ci/ping") && said.contains("schedule every 1h"),
+        "{said}"
+    );
+    assert!(!said.contains("watcher"), "no shell watcher exists: {said}");
+    let short_in = |needle: &str| -> String {
+        said.lines()
+            .find(|l| l.contains(needle))
+            .and_then(|l| l.split('[').nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_else(|| panic!("no id for {needle:?} in:\n{said}"))
+            .to_string()
+    };
+    let (hook, schedule) = (short_in("ci/ping"), short_in("check the build"));
+    // A size cap out of bounds is refused with the rule.
+    let (said, err) = answer(&out, 9);
+    assert!(
+        err && said.contains("max_body_kib: the size cap is 16–64 KiB, not 8"),
+        "{said}"
+    );
+
+    // The id operations manage either kind.
+    let out = bridge(&[
+        call(2, r#"{"action":"trigger","id":""}"#),
+        call(3, &format!(r#"{{"action":"trigger","id":"{hook}"}}"#)),
+        call(4, &format!(r#"{{"action":"pause","id":"{hook}"}}"#)),
+        call(5, &format!(r#"{{"action":"resume","id":"{hook}"}}"#)),
+        call(6, &format!(r#"{{"action":"trigger","id":"{schedule}"}}"#)),
+        // Every task id starts `task_`: ambiguous across the two triggers.
+        call(7, r#"{"action":"pause","id":"task_"}"#),
+        call(8, r#"{"action":"explode","id":"x"}"#),
+        call(9, &format!(r#"{{"action":"remove","id":"{hook}"}}"#)),
+        list_with(10, &format!(r#"{{"id":"{schedule}"}}"#)),
+        list_with(11, r#"{"id":"zzzzzzzz"}"#),
+    ]);
+    let (said, err) = answer(&out, 10);
+    assert!(
+        !err && said == format!("trigger {schedule}: no runs yet"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 11);
+    assert!(err && said.contains("no cron or trigger matches"), "{said}");
+    let (said, err) = answer(&out, 2);
+    assert!(err, "an empty id is refused: {said}");
+    let (said, err) = answer(&out, 3);
+    assert!(
+        err && said.contains("it fires when something POSTs to it"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 4);
+    assert!(
+        !err && said.contains(&format!("trigger {hook} paused")),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 5);
+    assert!(
+        !err && said.contains("resumed — waiting for the next delivery"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 6);
+    assert!(
+        !err && said.contains("armed; fires on the next scheduler tick"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 7);
+    assert!(err && said.contains("several"), "{said}");
+    let (said, err) = answer(&out, 8);
+    assert!(
+        err && said.contains("schedule|watch|webhook|pause"),
+        "{said}"
+    );
+    let (said, err) = answer(&out, 9);
+    assert!(
+        !err && said.contains(&format!("trigger {hook} removed")),
+        "{said}"
+    );
+
+    // What is left is the schedule trigger, the operator's own by name,
+    // and no cron at all.
+    let store = ka_agent_store::Store::open(&data.join("state.db")).unwrap();
+    let triggers = store.trigger_tasks().unwrap();
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    let spec =
+        ka_agent_core::TriggerSpec::from_payload(triggers[0].payload.as_deref().unwrap()).unwrap();
+    assert_eq!(spec.source, "kagent");
+    assert_eq!(spec.username.as_deref(), Some(ka_agent_core::OPERATOR_USER));
+    assert!(store.cron_tasks().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// F9 (review): `restore` must work after a *clean stop*. The daemon only
 /// removed its admin socket at startup, so SIGTERM/restart left it behind
 /// and restore refused with "daemon appears to be running" — the disaster

@@ -172,7 +172,8 @@ fn seqs_of(envelopes: &[Value]) -> Vec<u64> {
 
 /// What any local client starts from: a hello with the operator report, a
 /// `say` answered through the turn pipeline, a replay by seq that is exactly
-/// the gap, and the router reachable through `command`.
+/// the gap, the router reachable through `command`, and `say` and `history`
+/// answering by name like any operation.
 #[test]
 fn a_client_that_is_not_ka_agent_attaches_speaks_and_resumes() {
     let root = temp_root("attach");
@@ -217,6 +218,27 @@ fn a_client_that_is_not_ka_agent_attaches_speaks_and_resumes() {
     let help = request(&daemon, &json!({"op": "command", "text": "/help"}));
     assert_eq!(help["ok"], true, "{help}");
     assert!(help["reply"].as_str().is_some_and(|r| !r.is_empty()));
+    // A chat that neither attaches nor is ka-agent's own code asks for
+    // these by name: the turn as it was said and answered, then a command.
+    let history = request(&daemon, &json!({"op": "history", "limit": 5}));
+    assert_eq!(history["ok"], true, "{history}");
+    assert_eq!(
+        history["turns"],
+        json!([{
+            "id": history["turns"][0]["id"],
+            "inbound": "hello from a client ka-agent did not write",
+            "answer": "client-hello",
+            "created_ms": history["turns"][0]["created_ms"],
+            "stop": history["turns"][0]["stop"],
+        }]),
+        "one turn, as it was said and answered"
+    );
+    let said = request(&daemon, &json!({"op": "say", "text": "/status"}));
+    assert_eq!(said["ok"], true, "{said}");
+    assert!(
+        said["reply"].as_str().is_some_and(|r| r.contains("queue")),
+        "a router command answers here too: {said}"
+    );
     assert_eq!(
         request(&daemon, &json!({"op": "no such op"})),
         json!({"error": "unknown op"})

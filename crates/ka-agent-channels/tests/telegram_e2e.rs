@@ -257,6 +257,67 @@ async fn start_deep_link_lists_commands() {
     stop(&mut stack).await;
 }
 
+/// `/watch` on the phone: a webhook trigger is created from chat — the
+/// reply is the lane's address and the secret still to set, and the list
+/// shows it. A shell watcher is refused there: it runs a command on the
+/// computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_creates_a_webhook_from_the_phone_but_never_a_shell_watcher() {
+    let mut stack = spawn_channel(vec![42], "tok-watch").await;
+    stack
+        .server
+        .push_text_message(1, 7, 42, "/watch webhook ci/deploy triage it");
+    let made = stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("created — webhook ci/deploy"))
+            },
+            Duration::from_secs(30),
+        )
+        .expect("the webhook trigger's report");
+    let text = made.body["text"].as_str().unwrap();
+    assert!(
+        text.contains("/api/hook/ci/deploy")
+            && text.contains("ka-agent secret set trigger.ci-deploy"),
+        "{text}"
+    );
+
+    stack
+        .server
+        .push_text_message(2, 7, 42, "/watch every 1h build -- make test");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("add it from the terminal"))
+            },
+            Duration::from_secs(30),
+        )
+        .expect("a shell watcher is refused from the phone");
+
+    stack.server.push_text_message(3, 7, 42, "/watch");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("webhook ci/deploy"))
+            },
+            Duration::from_secs(30),
+        )
+        .expect("the list shows the webhook");
+    stop(&mut stack).await;
+}
+
 /// File inbox (SEED.md §5.4): a photo is downloaded into the workspace's
 /// attachments dir and answered with a usable `@attachments/…` reference;
 /// the bytes on disk are exactly what the fake served.

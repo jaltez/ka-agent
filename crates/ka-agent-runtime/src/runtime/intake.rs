@@ -336,10 +336,14 @@ pub(super) async fn drain_queue(sh: &Arc<Shared>, who: &Principal, st: &UserHand
     };
     // Queued messages cross channels too: the transcript sees them the same
     // as directly-submitted ones (drain bypasses handle_message).
-    sh.emit(AgentEvent::Inbound {
-        source: item.source.clone(),
-        text: item.text.clone(),
-    });
+    sh.emit_tagged(
+        AgentEvent::Inbound {
+            source: item.source.clone(),
+            text: item.text.clone(),
+        },
+        None,
+        private,
+    );
     publish_turn_context(
         &sh.store,
         &item.source,
@@ -406,6 +410,8 @@ pub(super) async fn drain_queue(sh: &Arc<Shared>, who: &Principal, st: &UserHand
         if let Some(live) = g.live.as_mut() {
             live.current_turn = Some(turn.id.clone());
             live.current_turn_source = Some(item.source.clone());
+            live.current_turn_delivery =
+                Runtime { sh: Arc::clone(sh) }.delivery_stamp(who, &item.source);
             live.turn_started_at = Some(Instant::now());
             live.last_activity_ms = ka_agent_core::now_ms();
             live.watchdog_notified = false;
@@ -437,7 +443,10 @@ pub(super) async fn drain_queue(sh: &Arc<Shared>, who: &Principal, st: &UserHand
         recall,
         item.text
     );
-    let allowed_tools = Runtime { sh: Arc::clone(sh) }.role_toolset(&who.role);
+    let allowed_tools = narrow_tools(
+        Runtime { sh: Arc::clone(sh) }.role_toolset(&who.role),
+        item.tools.clone(),
+    );
     // B15b: a scheduled turn runs against the automation compile (machine
     // facts only); every exit of this bracket restores the full one — the
     // Ok path at TurnFinished/Idle, the Err path right here (the turn is
@@ -1154,10 +1163,15 @@ impl Runtime {
         st: &UserHandle,
         tool_override: Option<Vec<String>>,
     ) -> Result<(), Error> {
-        self.sh.emit(AgentEvent::Inbound {
-            source: source.to_string(),
-            text: text.to_string(),
-        });
+        let private = st.lock().session.private;
+        self.sh.emit_tagged(
+            AgentEvent::Inbound {
+                source: source.to_string(),
+                text: text.to_string(),
+            },
+            None,
+            private,
+        );
         let mut submit_head = false;
         let submit_now = {
             let mut g = st.lock();
@@ -1188,7 +1202,9 @@ impl Runtime {
                     if g.budget.verdict() == ka_agent_core::BudgetVerdict::Exceeded {
                         self.sh.emit_from(
                             AgentEvent::Notice {
-                                text: "paused: budget reached for this window; use /resume to override or wait for the window to roll"
+                                text: "paused: today's budget is reached — /resume works again once the \
+                                       window rolls (tomorrow), or now after you raise it \
+                                       (ka-agent config set budgets.daily_usd 10)"
                                     .into(),
                             },
                             Some(source),
@@ -1233,12 +1249,18 @@ impl Runtime {
             match self.session_status_for(who) {
                 SessionStatus::Running => {
                     let live = self.live_port_for(who);
+                    // A scheduled fire is nobody's message to the running
+                    // turn: it never interrupts and never steers. It waits
+                    // in the queue, keeping its tool narrowing, and runs
+                    // when the turn is done.
+                    let scheduled = is_scheduled(Some(source));
                     // A3: a bare interrupt word ("stop", "wait", …) aborts
                     // the live cycle and the word itself becomes the next
                     // turn (the `/stop` abort shape; the drain submits it
                     // at the turn boundary). `interrupts = "off"` keeps the
                     // steer/queue split below untouched.
-                    if self.cfg().interrupts == "on"
+                    if !scheduled
+                        && self.cfg().interrupts == "on"
                         && live.is_some()
                         && is_bare_interrupt(text)
                         && self.abort_live_cycle(st).await
@@ -1253,18 +1275,18 @@ impl Runtime {
                         let item = QueueItem::new(sid, text.to_string(), source);
                         self.sh.store.enqueue_front(&item)?;
                         let n = self.sh.store.queue_len(&st.lock().session.id)?;
-                        self.sh.emit(AgentEvent::Queue { depth: n as u32 });
+                        self.sh
+                            .emit_from(AgentEvent::Queue { depth: n as u32 }, Some(source));
                         return Ok(());
                     }
                     // `busy_messages = "steer"`: an operator message lands in
                     // the running reply at the next tool-batch boundary.
                     // Scheduled turns stay uninterrupted.
                     let running = self.current_turn_source_for(who);
-                    let steerable = self.cfg().busy_messages == "steer"
+                    let steerable = !scheduled
+                        && self.cfg().busy_messages == "steer"
                         && live.is_some()
-                        && !running.as_deref().is_some_and(|s| {
-                            s == "cron" || s.starts_with("cron:") || s == "briefing"
-                        });
+                        && !running.as_deref().is_some_and(|s| is_scheduled(Some(s)));
                     if steerable
                         && let Some(port) = live
                         && port.steer(text.to_string()).await.is_ok()
@@ -1295,10 +1317,12 @@ impl Runtime {
                         return Ok(());
                     }
                     let item =
-                        QueueItem::new(st.lock().session.id.clone(), text.to_string(), source);
+                        QueueItem::new(st.lock().session.id.clone(), text.to_string(), source)
+                            .narrowed(tool_override.clone());
                     self.sh.store.enqueue(&item)?;
                     let n = self.sh.store.queue_len(&st.lock().session.id)?;
-                    self.sh.emit(AgentEvent::Queue { depth: n as u32 });
+                    self.sh
+                        .emit_from(AgentEvent::Queue { depth: n as u32 }, Some(source));
                     self.sh.emit_from(
                         AgentEvent::Notice {
                             text: format!("queued (#{n})"),
@@ -1313,10 +1337,12 @@ impl Runtime {
                     // boundary closes. Steering here used to hand the
                     // text to an idle engine that dropped it.
                     let item =
-                        QueueItem::new(st.lock().session.id.clone(), text.to_string(), source);
+                        QueueItem::new(st.lock().session.id.clone(), text.to_string(), source)
+                            .narrowed(tool_override.clone());
                     self.sh.store.enqueue(&item)?;
                     let n = self.sh.store.queue_len(&st.lock().session.id)?;
-                    self.sh.emit(AgentEvent::Queue { depth: n as u32 });
+                    self.sh
+                        .emit_from(AgentEvent::Queue { depth: n as u32 }, Some(source));
                     self.sh.emit_from(
                         AgentEvent::Notice {
                             text: format!("queued (#{n})"),
@@ -1652,6 +1678,7 @@ impl Runtime {
             if let Some(live) = g.live.as_mut() {
                 live.current_turn = Some(turn.id.clone());
                 live.current_turn_source = source.map(str::to_string);
+                live.current_turn_delivery = self.delivery_stamp(who, source.unwrap_or("console"));
                 live.turn_started_at = Some(Instant::now());
                 live.last_activity_ms = ka_agent_core::now_ms();
                 live.watchdog_notified = false;

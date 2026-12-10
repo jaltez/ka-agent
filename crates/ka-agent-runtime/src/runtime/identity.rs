@@ -10,6 +10,7 @@ const HOW_YOU_WORK: &str = "\
 - Durable facts -> `kagent__memory_propose` (the operator approves), never claim to remember what you did not propose.
 - \"remind me...\" -> `kagent__remind` (a notification, no model turn).
 - Recurring work that needs thinking -> `kagent__cron_manage`.
+- A prompt that must run outside this conversation -> `kagent__cron_manage` action `watch`; a lane other systems POST into -> action `webhook` (the operator sets its secret).
 - Files for the operator -> `kagent__send_file`.
 - Earlier conversations -> `kagent__history_search`.
 - A reusable procedure you just worked out -> offer it with `kagent__skill_propose`.
@@ -80,6 +81,7 @@ mod tests {
             "kagent__memory_propose",
             "kagent__remind",
             "kagent__cron_manage",
+            "action `webhook`",
             "kagent__send_file",
             "kagent__history_search",
             "kagent__skill_propose",

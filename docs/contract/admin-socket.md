@@ -21,16 +21,34 @@ only.)
 
 ## Operations
 
+One request, one reply, then the connection closes — `attach` excepted:
+it stays open as a stream.
+
 | op | request | reply |
 |---|---|---|
-| status | `{"op":"command","text":"/approvals"}` runs one router command in the
-daemon and returns its reply (`{"ok":true,"reply":"…"}`) — this is what
-`ka-agent approvals` drives; `{"op":"status"}` | `{"ok":true,"session":"sess_…","status":"Idle","strand":"s…"\|null,"budget_usd":0.0,"budget_tokens":0,"crashes":0,"queue":0}` |
+| status | `{"op":"status"}` — the operator's full status report (what `/status` renders from) | `{"ok":true,"report":{…}}` |
+| command | `{"op":"command","text":"/approvals"}` — one router command, run in the daemon as the operator; what `ka-agent approvals` drives | `{"ok":true,"reply":"…"}` (`""` when the command is silent); `{"error":"not a command"}` for free text |
+| say | `{"op":"say","text":"…"}` — one line as typed on a chat, submitted as the context's source (`web:<user>` at the panel's `POST /op`): a router command answers this client, anything else is the model's to answer | `{"ok":true,"reply":"…"}` for a command (`""` when it is silent); `{"ok":true}` once the model has the message; `{"error":"say needs a text"}` for an empty line, `{"error":"…"}` when the turn could not start |
+| history | `{"op":"history","limit":20}` — the actor's last turns, oldest first: what a chat shows on arrival (`limit` defaults to 20, 100 at most) | `{"ok":true,"turns":[{"id","inbound","answer","created_ms","stop"}]}` |
+| notify | `{"op":"notify","text":"…"}` — a notice on every surface, no model turn (`ka-agent notify`) | `{"ok":true}`; `{"error":"notify needs a text"}` |
+| ask | `{"op":"ask","text":"…","background":false,"wait":false}` — a message through the normal ingest path (`cli` / `cli-bg` source); with `wait` the reply is held until the turn settles (`ka-agent ask`) | `{"error":"…"}` when refused; `{"ok":true,"queued":<n>}` when only queued; with `wait`, `{"ok","queued","stop","reply"}` — `ok:false` and `stop` name a failed, stopped or interrupted turn, or a `timeout` |
+| reload | `{"op":"reload","restart_worker":false}` — re-read the config file and apply it live; what `ka-agent config set`, `ka-agent model` and `ka-agent secret set` drive | `{"ok":true,"report":{…}}`, or `{"error":"…"}` with the parse error |
+| shutdown | `{"op":"shutdown"}` — graceful stop; the process exits 0 and the service manager brings it back (`ka-agent restart`) | `{"ok":true,"shutting_down":true}` |
+| tool_list | `{"op":"tool_list","user":"<name>"}` — the daemon's tool list as that user (the `__mcp` relay) | `{"ok":true,"tools":[…]}` |
+| tool_call | `{"op":"tool_call","name","args","user"}` — run one tool as that user | `{"ok":true,"text":"…","is_error":false}` |
+| attach | `{"op":"attach","since":N}` — the live event stream for a terminal (`ka-agent chat` attached to the daemon), replaying from `since` | a stream of envelopes, then live |
 | — | anything else | `{"error":"unknown op"}` |
 | — | invalid JSON | `{"error":"bad json"}` |
 
 `ka-agent status` is the reference client (3 s timeout; friendly hint when the
 daemon is not running).
+
+The operations are written once, in `ka_agent_channels::ops`, and every
+transport calls them: this endpoint serves all of them; the local chat's own
+stream runs `say` and `status` on them; the web panel serves every session
+its own `status`, `say` and `history` at `POST /op` (an admin session adds
+`command`), and `notify` and `ask` at `/api/notify` and `/api/ask` with the
+bearer token.
 
 ## Resuming
 
@@ -53,6 +71,8 @@ web `/events` takes it as `Last-Event-ID`. Both follow one rule:
 
 ## Deliberately absent
 
-No write operations over the socket in M2: pairing, grants, budget overrides
-and policy changes stay on the local CLI/file plane by design; nothing here
-can approve, prompt or reconfigure the engine.
+Nothing here changes policy: pairing, grants, budget overrides and role
+changes stay on the local CLI/file plane by design. `command` runs a router
+command, so it can do exactly what the operator could type in the terminal
+— approve an ask, switch the model, start a private session — and no more;
+`tool_call` runs under the named user's role and grants, never above them.

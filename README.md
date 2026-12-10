@@ -176,6 +176,83 @@ pause|resume|run|runs <id>`). Every fire is recorded; a job that cannot run
 `ka-agent config set notify.quiet_hours '"22:00-07:00"'` keeps scheduled
 prompts quiet at night (reminders still ring).
 
+A fire that lands while you are mid-conversation never cuts into your
+reply: it waits its turn, and a recurring job whose previous run is still
+going skips that occurrence instead of piling up.
+
+### From scripts, editors and hooks
+
+```sh
+ka-agent ask "what changed today?"     # waits and prints the answer (a pipe always waits; --wait forces it on a terminal)
+ka-agent notify "build finished"       # a notice on every surface, no model turn
+ka-agent hooks list                    # the [[hooks]] in the config
+ka-agent hooks test turn_finished      # run those hooks now, on a real-shaped event
+```
+
+`ka-agent ask` exits non-zero and says why when the message was refused
+(no model, a missing key, a paused session), when the turn failed, was
+stopped or interrupted, or is still running after five minutes — the turn
+itself keeps going either way.
+
+A `[[hooks]]` entry runs a shell command when the agent does something.
+`on` is one of `message_received`, `turn_finished`, `approval_requested`,
+`approval_settled`, `reminder_fired`, `cron_finished`, `session_paused`,
+`memory_proposed` — or an engine event such as `pre_tool_use`, which the
+engine itself runs. The event is JSON on stdin, with `KA_HOOK_EVENT` and
+`KA_HOOK_SUMMARY` in the environment; the command may take `timeout_secs`
+(1–60, default 10) and is killed, with everything it started, past that.
+Nothing said in a private conversation reaches a hook.
+
+```toml
+[[hooks]]
+on = "turn_finished"
+command = "~/bin/notify.sh"
+timeout_secs = 5
+```
+
+### Watchers, webhooks and quiet schedules
+
+`/watch` is work that starts outside the conversation, in three kinds:
+
+```text
+/watch every 5m build -- make test          # a command on a schedule, no model: you hear from it only when it prints
+/watch every 1h ci -- git fetch -q && git log --oneline HEAD..@{u} --wake
+                                           # the same, but the output wakes the model instead of you
+/watch schedule every weekday at 9 "check the build"   # a prompt that runs in its own session, machine memory only
+/watch webhook ci/ping "a CI run finished: summarize it"
+/watch                                      # your watchers and triggers · rm · pause · resume · run · runs <id>
+```
+
+A shell watcher runs `sh -c <command>` in your workspace under a 30 s
+ceiling, spends nothing, and speaks only on output (`⏰ watch build: …`);
+with `--wake` it asks the model only when the command prints. Shell
+watchers are the operator's alone, from the terminal, CLI or web panel —
+they are shell commands, like `/cron add --if`.
+
+A trigger is something outside the chat that starts a turn: a POST from
+CI, a form or another service — each delivery becomes a turn in the
+trigger's own session, with machine memory only (`/watch scope <id>
+creator` lets one webhook read yours) — or a schedule that keeps its
+answers out of your conversation. The delivery's body is appended to the
+prompt; `--filter '<regex>'` ignores non-matching deliveries, and
+`--max-body <KiB>` and `--tools` bound the turn. The web panel's Tasks page
+has a form for each kind, and the model can set a trigger itself through
+`cron_manage` (`watch`, `webhook`). The shell has the same commands
+(`ka-agent watch …`), for scripts:
+
+```sh
+ka-agent watch add webhook ci/ping "a CI run finished: summarize it"
+# trigger 1a2b3c4d created — webhook ci/ping
+#   POST http://127.0.0.1:8480/api/hook/ci/ping
+#   Authorization: Bearer <trigger.ci-ping> · X-Event-ID: <unique per delivery; a repeat is ignored>
+#   secret trigger.ci-ping: NOT SET — the hook answers 404 until: ka-agent secret set trigger.ci-ping
+ka-agent secret set trigger.ci-ping "pick-a-long-random-value"
+
+ka-agent watch add schedule every weekday at 9 "check the build"   # like /cron, outside your chat
+ka-agent watch add watcher every 5m build -- make test             # no model; you hear from it only if it prints
+ka-agent watch list
+```
+
 ## Configuration
 
 Ka Agent keeps everything under `~/.ka-agent` (override with

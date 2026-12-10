@@ -78,6 +78,9 @@ jiff = "0.2"
 toml_edit = "0.25"
 terminal_size = "0.4"
 rpassword = "7"
+# Runs the web chat script inside the tests, on a browser-less document.
+# Test-only.
+boa_engine = "0.22"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

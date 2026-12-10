@@ -25,9 +25,13 @@ A cron job is a `kind = 'cron'` task whose `payload` is a `CronSpec`:
   and only time-derived `briefing_context` is added at fire time; legacy
   placeholder payloads were snapshotted once at boot (B13, logged one
   line).
-- `no_agent` jobs dispatch to a runtime-registered handler by `kind`
-  (today: `calendar`). No engine, no LLM. A missing handler or a failing
-  handler marks the job `failed` — visible on the surface, never re-armed.
+- `no_agent` jobs dispatch by `kind`: to a handler the app registered
+  (today: `calendar`), or to the built-in shell watcher (`shell`, below).
+  No engine, no LLM. A **missing** handler drops the job: `failed`, said
+  on the surface, never re-armed (nothing can ever run it). A **failing**
+  handler — the calendar host was down — is a blip: the occurrence is
+  recorded `failed` and reported, a recurring job keeps its cadence and a
+  one-shot is spent.
 
 **Surfaces** (same grammar everywhere):
 
@@ -35,10 +39,15 @@ A cron job is a `kind = 'cron'` task whose `payload` is a `CronSpec`:
   (one-shot) · `/cron add every <Ns|Nm|Nh|Nd> <text>` (recurring) ·
   `/cron rm <id-prefix>`.
 - Engine (MCP bridge): the `cron_manage` tool —
-  `{"action": "schedule", "text", "in"|"every"}` and
-  `list|pause|resume|remove|trigger` by `id` prefix. The bridge writes the
-  store directly (SQLite WAL); it only ever touches `kind='cron'` rows,
-  never reminders.
+  `{"action": "schedule", "text", "in"|"every"|"repeat"|"at"}` and
+  `pause|resume|remove|trigger` by cron or trigger `id` prefix; `cron_list`
+  lists the caller's crons and triggers. `watch` and `webhook` create
+  triggers (below). The bridge writes the store directly (SQLite WAL) and
+  never touches a live reminder.
+- Shell: `ka-agent cron list|add|rm|pause|resume|run|runs` on the same
+  grammar, straight on the store; `--json` is a flag of `list` and `runs`
+  alone. `ka-agent watch …` is the shell's surface for triggers and shell
+  watchers (below).
 
 **Recurrence semantics**: `every N…` interval (model jobs: ≥ 60 s), or
 operator `every day at HH:MM` / `every <weekday> at HH:MM` in the
@@ -66,6 +75,39 @@ job). A crash mid-fire leaves the row `running`; the next boot reconciles
 it to `interrupted`, shown as `[paused]` and resumable. `pause` maps to
 the existing `interrupted` status (operator-driven reconciliation),
 `resume` re-queues.
+
+**Never steered, never stacked**: a fire that lands while its creator's
+session is busy never interrupts or steers the running turn — a scheduled
+prompt is nobody's message to it. A one-shot waits in the durable queue
+and keeps its tool narrowing there (`queue` rows carry `tools`, schema
+v23; the drain re-clamps them against the role); a recurring job whose
+previous scheduled turn is still running, or still waiting, skips the
+occurrence (`runs` row `skipped: a scheduled turn is still in flight`) and
+keeps its cadence. A gate that cannot run at all (spawn error, timeout)
+judges nothing: the occurrence is recorded `failed` (`gate did not run`)
+and reported, a recurring job tries again at its next fire and a one-shot
+is spent. `cron run` refuses a paused job (a run
+would silently lift the pause); `run` and `resume` never overwrite a fire
+in flight.
+
+**Shell watchers** (`/watch <when> <name> -- <command>`, v3 #1): a cron
+row whose title is the name and whose `mode` is `no_agent` with the
+built-in kind `shell` — the text is the command. Each occurrence runs it
+`sh -c` (Windows `cmd /C`) in the creator's workspace under the gate's
+30 s ceiling, with no model and no tokens. Exit 0 with no output is
+silence: the job simply re-arms — no event, no run row. Output is a
+`⏰ watch <name>: <first lines>` notice (12 lines, 800 characters at most)
+and a `fired` run row. A non-zero exit, a spawn error or a timeout is said
+once (`exited with exit status N — <first lines>`, `could not run — <why>`),
+recorded `failed`, and a recurring watcher keeps its cadence. `--wake`
+makes it a wake-watch instead: an ordinary agent cron whose `gate` is the
+command and whose payload carries `gate_must_print: true` (absent in every
+payload written before the rule existed). A wake-watch's occurrence runs
+only when the gate printed something, is announced as `⏰ watch <name>`,
+and submits a prompt with the output in `<gate-output>`; quiet hours and
+the model preflight apply to it as to any agent cron. A watcher of either
+kind is the operator's alone, from a local surface — it is a shell command,
+exactly like a gate, and `/cron add --if` follows the same rule.
 
 ## @references
 
@@ -101,9 +143,13 @@ approval/budget precepts. A read-only workspace logs a warning and boots.
 
 ## Calendar digest
 
-`/calendar add <url-or-path>` registers a `no_agent` cron (kind `calendar`)
-that fires daily at 08:00 UTC and renders the ICS source's next 24 h as
-text. `/calendar today` renders it on demand. No engine involved.
+`/calendar add <url-or-path>` registers a `no_agent` cron (kind
+`calendar`) that fires daily at `calendar.digest_time` (default 08:00), a
+local wall-clock time in the configured zone, and renders the ICS source's
+next 24 h as text. `/calendar today` renders it on demand; each user's
+digest is their own. The source is checked before anything is written (a
+URL needs its grant, a path must exist), and the caller's earlier digest
+gives way only once the new one exists. No engine involved.
 
 ICS support:
 
@@ -141,6 +187,31 @@ kinds:
   `id`/`event.id`) in the `trigger_events` table — replays answer
   `{"ok":true,"dup":true}`.
 
+**Surfaces**: `ka-agent watch list` (a webhook's address, and whether
+its secret is set), `watch add webhook <hook-path> <prompt…>`
+(`--secret`, `--filter`, `--max-body-kib`, `--tools`, `--preflight`),
+`watch add schedule <every …> <prompt…>` (`--gate`, `--tools`), `watch add
+watcher <every …> <name> [--wake] -- <command…>` (the operator's alone: no
+model runs, you hear from it only when it prints), `watch
+pause|resume|run|runs|rm <id>`, and `watch scope <id>
+automation|creator` (webhook only); `--json` is a flag of `list` and `runs`
+alone. From chat, `/watch webhook <path> <prompt…>` and `/watch schedule
+<every …> <prompt…>` create the same two kinds (`--filter '<regex>'`,
+`--secret`, `--max-body <KiB>`, `--tools a,b`, `--preflight`; a schedule's
+`--if '<command>'` is the operator's alone), and `/watch` (the list),
+`/watch rm|pause|resume|run|runs <id>` and `/watch scope <id>` cover
+watchers and triggers alike. Every surface shares one rule set
+(`trigger_ops`): the path is 1–3 segments of `[a-z0-9_-]`, a lane a live
+trigger already owns is refused, a filter that does not compile is refused,
+and the report names the secret still to be set — while it is unset the
+lane answers 404. A paused webhook keeps collecting its deliveries; `run`
+is schedule-only (a webhook fires when something POSTs to it). Two more
+surfaces ride on it: the web panel's Tasks page (a form for a schedule
+trigger and one for a webhook, the list with the lane's address and secret
+state, and pause/resume/run/remove per row — `web-ui.md`) and the model's
+`cron_manage` (`watch`, `webhook`, and the id operations — `mcp-bridge.md`;
+a shell watcher has no action there by design).
+
 Both kinds run as their creator, under the cron identity rule verbatim:
 the role is re-resolved from the user row at fire time and `tools` are
 re-clamped against it — a demoted user's trigger narrows at the next fire,
@@ -158,7 +229,7 @@ memory compile and restores the full one when the fire settles (success
 or failure), gets no recall block, and is refused by `memory_search` and
 `memory_propose`. A schedule trigger always runs `automation`, whatever
 its payload says (`memory.md`, "Webhook memory scope"). Operators set a
-webhook's scope with `ka-agent trigger scope <id> automation|creator`;
+webhook's scope with `ka-agent watch scope <id> automation|creator`;
 schedule triggers refuse the command. An `automation` fire also writes a
 per-trigger active marker so a concurrent live turn's memory tools fail
 closed, and clears it at the tail (stale markers expire after one hour).

@@ -13,6 +13,7 @@ pub mod runtime;
 pub mod skills;
 pub mod status;
 pub mod surface;
+pub mod trigger_ops;
 pub mod user_ops;
 
 pub use bus::EventBus;

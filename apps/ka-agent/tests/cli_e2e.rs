@@ -1143,3 +1143,135 @@ fn doctor_fix_tightens_loose_permissions() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// `--json` belongs to the subcommands that answer in JSON (`list`,
+/// `runs`): it is offered there, and nowhere it would do nothing.
+#[test]
+fn json_is_offered_only_where_it_works() {
+    let root = temp_root("json-flag");
+    std::fs::write(root.join("config.toml"), "mode = \"guarded\"\n").unwrap();
+    for owns in [
+        &["cron", "list", "--help"][..],
+        &["cron", "runs", "--help"][..],
+        &["watch", "list", "--help"][..],
+        &["watch", "runs", "--help"][..],
+    ] {
+        let t = text(&ka(&root, owns));
+        assert!(t.contains("--json"), "{owns:?} should offer --json:\n{t}");
+    }
+    for bare in [
+        &["cron", "--help"][..],
+        &["cron", "add", "--help"][..],
+        &["cron", "pause", "--help"][..],
+        &["watch", "--help"][..],
+        &["watch", "add", "webhook", "--help"][..],
+        &["watch", "add", "watcher", "--help"][..],
+        &["watch", "rm", "--help"][..],
+    ] {
+        let t = text(&ka(&root, bare));
+        assert!(
+            !t.contains("--json"),
+            "{bare:?} must not offer --json:\n{t}"
+        );
+    }
+    // The flag before the subcommand is gone too: it said nothing there.
+    let o = ka(&root, &["cron", "--json", "list"]);
+    assert!(!o.status.success());
+    // And where it belongs, it answers one JSON document.
+    let t = text(&ka(&root, &["watch", "list", "--json"]));
+    assert!(
+        t.contains("\"triggers\"") && t.contains("\"watchers\""),
+        "{t}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The shell has the whole of `/watch`: a shell watcher can be created
+/// from it (it is the operator's own surface), listed, asked for its runs
+/// and removed — and what the chat refuses, the shell refuses too.
+#[test]
+fn watch_cli_creates_watchers_and_refuses_what_the_chat_refuses() {
+    let root = temp_root("watch-cli");
+    std::fs::write(root.join("config.toml"), "mode = \"guarded\"\n").unwrap();
+    let run = |args: &[&str]| {
+        let o = ka(&root, args);
+        (o.status.success(), text(&o))
+    };
+    let empty = run(&["watch", "list"]).1;
+    assert!(
+        empty.starts_with("no live watches — `ka-agent watch add webhook"),
+        "{empty}"
+    );
+
+    // A watcher: the command is everything after `--`, flags of its own
+    // included.
+    let (ok, out) = run(&[
+        "watch",
+        "add",
+        "watcher",
+        "every",
+        "1h",
+        "build",
+        "--",
+        "make",
+        "test",
+        "--verbose",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.starts_with("watching build ("), "{out}");
+    assert!(out.contains("no model"), "{out}");
+    let id = out
+        .split('(')
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("no id in: {out}"))
+        .to_string();
+    let (ok, out) = run(&[
+        "watch", "add", "watcher", "--wake", "every", "1h", "ci", "--", "git", "fetch",
+    ]);
+    assert!(
+        ok && out.contains("asks the model only when the command prints"),
+        "{out}"
+    );
+
+    // Both are listed, as what they are.
+    let (ok, out) = run(&["watch", "list"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("build (no model)"), "{out}");
+    assert!(out.contains("ci (wakes the model)"), "{out}");
+
+    // The operations answer for a watcher as for a trigger.
+    let (ok, out) = run(&["watch", "runs", &id]);
+    assert!(ok && out.contains("no runs yet"), "{out}");
+    let (ok, out) = run(&["watch", "pause", &id]);
+    assert!(ok && out.contains(&format!("watch {id} paused")), "{out}");
+    let (ok, out) = run(&["watch", "run", &id]);
+    assert!(!ok && out.contains("is paused — resume it"), "{out}");
+    let (ok, out) = run(&["watch", "resume", &id]);
+    assert!(ok && out.contains("resumed — next"), "{out}");
+    let (ok, out) = run(&["watch", "rm", &id]);
+    assert!(ok && out.contains(&format!("watch {id} removed")), "{out}");
+    let (ok, out) = run(&["watch", "rm", &id]);
+    assert!(!ok && out.contains("nothing watched matches"), "{out}");
+
+    // What the chat refuses, the shell refuses: a size cap out of bounds,
+    // a lane that is not an address, a watcher without a command.
+    let (ok, out) = run(&[
+        "watch",
+        "add",
+        "webhook",
+        "ci/ping",
+        "triage",
+        "--max-body-kib",
+        "8",
+    ]);
+    assert!(
+        !ok && out.contains("the size cap is 16–64 KiB, not 8"),
+        "{out}"
+    );
+    let (ok, out) = run(&["watch", "add", "webhook", "bad path!", "x"]);
+    assert!(!ok && out.contains("1–3 segments"), "{out}");
+    let (ok, out) = run(&["watch", "add", "watcher", "every", "1h", "x", "--"]);
+    assert!(!ok && out.contains("<COMMAND>..."), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

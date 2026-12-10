@@ -36,6 +36,12 @@ impl Form {
             .unwrap_or("")
     }
 
+    /// Whether the form carried `key` at all. An empty box is a value
+    /// ("none"); `get` alone cannot tell absent from empty.
+    pub fn has(&self, key: &str) -> bool {
+        self.pairs.iter().any(|(k, _)| k == key)
+    }
+
     /// Every value for `key` (checkbox groups).
     pub fn all(&self, key: &str) -> Vec<String> {
         self.pairs
@@ -122,7 +128,7 @@ fn admin_page(title: &str, subtitle: &str, active: &str, body: String) -> Respon
 }
 
 /// `GET /users`.
-pub fn users(_runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
+pub fn users(runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
     let users = store.list_users().unwrap_or_default();
     let groups = store.list_groups().unwrap_or_default();
     let group_names: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
@@ -206,7 +212,9 @@ pub fn users(_runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
     let mut invite_rows = String::new();
     for i in &invites {
         let used = if i.used_ms.is_some() { "used" } else { "open" };
+        // Shown in the operator's zone, like every other time on the panel.
         let when = jiff::Timestamp::from_millisecond(i.expires_ms)
+            .map(|t| t.to_zoned(runtime.now_zoned().time_zone().clone()))
             .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
         invite_rows.push_str(&format!(
@@ -295,20 +303,47 @@ pub fn users_invite(store: &Store, body: &[u8]) -> Response {
 pub fn users_save(runtime: &Runtime, store: &Store, body: &[u8]) -> Response {
     let form = Form::parse(body);
     let username = form.get("username").trim();
-    if store.get_user(username).ok().flatten().is_none() {
+    let Some(user) = store.get_user(username).ok().flatten() else {
         return admin_page("Users", "", "/users", flash("bad", "no such user"));
-    }
+    };
+    let refused = |why: &str| admin_page("Users", "", "/users", flash("bad", why));
     let role = form.get("role").trim();
-    if !role.is_empty() {
-        let _ = store.set_user_role(username, role);
+    if !role.is_empty() && role != user.role {
+        // The panel and `ka-agent user set` hold one rule: a role exists
+        // or it is refused, and the operator never demotes itself (the
+        // panel would lock itself out).
+        if username == ka_agent_core::OPERATOR_USER {
+            return refused(
+                "refusing to change the operator's own role — the panel would lock itself out",
+            );
+        }
+        if role != ka_agent_core::ADMIN_ROLE
+            && !runtime.config().roles.iter().any(|r| r.name == role)
+        {
+            return refused(&format!(
+                "role {role:?} is not defined — add a [[role]] with that name to the config first"
+            ));
+        }
+        if let Err(e) = store.set_user_role(username, role) {
+            return refused(&format!("could not save the role: {e}"));
+        }
     }
     let quota = form.get("quota").trim();
     let quota = if quota.is_empty() {
         None
     } else {
-        quota.parse::<f64>().ok().filter(|q| *q > 0.0)
+        match quota.parse::<f64>() {
+            Ok(q) if q > 0.0 => Some(q),
+            _ => {
+                return refused(&format!(
+                    "quota {quota:?} is not a number — a daily dollar cap such as 2.50, or empty for no cap"
+                ));
+            }
+        }
     };
-    let _ = store.set_user_quota(username, quota);
+    if let Err(e) = store.set_user_quota(username, quota) {
+        return refused(&format!("could not save the quota: {e}"));
+    }
     let groups = form.all("groups");
     for g in &groups {
         let _ = store.ensure_group(g);
@@ -335,18 +370,17 @@ pub fn users_state(store: &Store, body: &[u8], disable: bool) -> Response {
     let Ok(Some(user)) = store.get_user(username) else {
         return admin_page("Users", "", "/users", flash("bad", "no such user"));
     };
-    if disable {
+    let resumed = if disable {
         let _ = store.set_user_disabled(username, true);
         let _ = store.delete_web_sessions_for(username);
-        // Their crons pause (the admin decides what to reassign).
-        if let Ok(tasks) = store.cron_tasks_for_user(username) {
-            for task in tasks {
-                let _ = store.set_task_status(&task.id, "interrupted");
-            }
-        }
+        // Their crons pause; the same ones, and only those, resume when
+        // the account is enabled again.
+        let _ = store.pause_user_crons(username);
+        0
     } else {
         let _ = store.set_user_disabled(username, false);
-    }
+        store.resume_user_crons(username).unwrap_or(0)
+    };
     let action = if disable {
         "user.disable"
     } else {
@@ -365,9 +399,11 @@ pub fn users_state(store: &Store, body: &[u8], disable: bool) -> Response {
             &format!(
                 "{username} {}",
                 if disable {
-                    "disabled: sessions cleared, identities silent, crons paused"
+                    "disabled: sessions cleared, identities silent, crons paused".to_string()
+                } else if resumed > 0 {
+                    format!("enabled: {resumed} paused cron(s) resumed")
                 } else {
-                    "enabled"
+                    "enabled".to_string()
                 }
             ),
         ),
@@ -396,7 +432,14 @@ pub fn users_reset(store: &Store, body: &[u8]) -> Response {
         used_ms: None,
         created_by: ka_agent_core::OPERATOR_USER.to_string(),
     };
-    let _ = store.insert_invite(&invite);
+    if let Err(e) = store.insert_invite(&invite) {
+        return admin_page(
+            "Users",
+            "",
+            "/users",
+            flash("bad", &format!("the reset code could not be stored: {e}")),
+        );
+    }
     let mut rec = ka_agent_core::AuditRecord::new("web", "user.reset", username, None)
         .with_role(&user.role)
         .with_user(ka_agent_core::OPERATOR_USER);
@@ -460,13 +503,26 @@ pub fn users_purge(runtime: &Runtime, body: &[u8]) -> Response {
                     ),
                 );
             }
+            // Their scheduled jobs are their data too: left alive they
+            // would fire and rebuild the tree just deleted.
+            let cancelled = runtime.store().cancel_user_tasks(username).unwrap_or(0);
             admin_page(
                 "Purge",
                 "",
                 "/users",
                 flash(
                     "ok",
-                    &format!("purged {}: {}{}", username, removed.join(", "), warning),
+                    &format!(
+                        "purged {}: {}{}{}",
+                        username,
+                        removed.join(", "),
+                        if cancelled > 0 {
+                            format!(" · {cancelled} scheduled job(s) cancelled")
+                        } else {
+                            String::new()
+                        },
+                        warning
+                    ),
                 ),
             )
         }
@@ -547,27 +603,72 @@ pub fn groups_save(store: &Store, body: &[u8]) -> Response {
     }
     let allow = form.list("models_allow");
     let default = form.get("models_default").trim();
-    let _ = store.upsert_group(&name, &allow, (!default.is_empty()).then_some(default));
-    if !form.get("members").trim().is_empty() || form.get("members").is_empty() {
-        // Add listed members (never remove implicitly).
-        for member in form.list("members") {
-            if store.get_user(&member).ok().flatten().is_some() {
-                let _ = store.add_user_group(&member, &name);
+    // The members box is the group's whole membership: a name dropped from
+    // it leaves the group, and an unknown name is reported, never skipped
+    // in silence. A form without the box leaves membership alone.
+    let mut members = Vec::new();
+    let mut unknown = Vec::new();
+    for member in form.list("members") {
+        if store.get_user(&member).ok().flatten().is_some() {
+            members.push(member);
+        } else {
+            unknown.push(member);
+        }
+    }
+    if let Err(e) = store.upsert_group(&name, &allow, (!default.is_empty()).then_some(default)) {
+        return admin_page(
+            "Groups",
+            "",
+            "/groups",
+            flash("bad", &format!("could not save the group: {e}")),
+        );
+    }
+    if form.has("members") {
+        for member in &members {
+            let _ = store.add_user_group(member, &name);
+        }
+        if let Ok(current) = store.group_members(&name) {
+            for gone in current.iter().filter(|m| !members.contains(m)) {
+                let _ = store.remove_user_group(gone, &name);
             }
         }
     }
     let mut rec = ka_agent_core::AuditRecord::new("web", "group.edit", &name, None)
         .with_user(ka_agent_core::OPERATOR_USER);
     let _ = store.append_audit(&mut rec);
-    admin_page("Groups", "", "/groups", flash("ok", "group saved"))
+    let note = if unknown.is_empty() {
+        flash("ok", "group saved")
+    } else {
+        flash(
+            "bad",
+            &format!(
+                "group saved, but no account is named {} — nobody was added for it",
+                unknown.join(", ")
+            ),
+        )
+    };
+    admin_page("Groups", "", "/groups", note)
 }
 
 /// `POST /groups/delete`.
 pub fn groups_delete(store: &Store, body: &[u8]) -> Response {
     let form = Form::parse(body);
     let name = form.get("name").trim();
-    let _ = store.delete_group(name);
-    admin_page("Groups", "", "/groups", flash("ok", "group deleted"))
+    match store.delete_group(name) {
+        Ok(true) => admin_page("Groups", "", "/groups", flash("ok", "group deleted")),
+        Ok(false) => admin_page(
+            "Groups",
+            "",
+            "/groups",
+            flash("bad", &format!("no group named {name}")),
+        ),
+        Err(e) => admin_page(
+            "Groups",
+            "",
+            "/groups",
+            flash("bad", &format!("could not delete the group: {e}")),
+        ),
+    }
 }
 
 /// `GET /kb`: knowledge bases with access, documents and the upload form.
@@ -681,16 +782,42 @@ pub fn kb_rm(store: &Store, body: &[u8]) -> Response {
     let kb = form.get("kb").trim();
     let path = form.get("path").trim();
     if path.is_empty() {
-        let _ = store.delete_kb(kb);
-        admin_page(
-            "Knowledge",
-            "",
-            "/kb",
-            flash("ok", "knowledge base deleted"),
-        )
+        match store.delete_kb(kb) {
+            Ok(true) => admin_page(
+                "Knowledge",
+                "",
+                "/kb",
+                flash("ok", "knowledge base deleted"),
+            ),
+            Ok(false) => admin_page(
+                "Knowledge",
+                "",
+                "/kb",
+                flash("bad", &format!("no knowledge base named {kb}")),
+            ),
+            Err(e) => admin_page(
+                "Knowledge",
+                "",
+                "/kb",
+                flash("bad", &format!("could not delete it: {e}")),
+            ),
+        }
     } else {
-        let _ = store.kb_remove_doc(kb, path);
-        admin_page("Knowledge", "", "/kb", flash("ok", "document removed"))
+        match store.kb_remove_doc(kb, path) {
+            Ok(true) => admin_page("Knowledge", "", "/kb", flash("ok", "document removed")),
+            Ok(false) => admin_page(
+                "Knowledge",
+                "",
+                "/kb",
+                flash("bad", &format!("no document {path} in {kb}")),
+            ),
+            Err(e) => admin_page(
+                "Knowledge",
+                "",
+                "/kb",
+                flash("bad", &format!("could not remove the document: {e}")),
+            ),
+        }
     }
 }
 
@@ -956,8 +1083,21 @@ pub fn agents_rm(store: &Store, body: &[u8], who: &ka_agent_core::Principal) -> 
             flash("bad", "only an owner can delete an agent"),
         );
     }
-    let _ = store.delete_agent(name);
-    admin_page("Shared agents", "", "/agents", flash("ok", "agent deleted"))
+    match store.delete_agent(name) {
+        Ok(true) => admin_page("Shared agents", "", "/agents", flash("ok", "agent deleted")),
+        Ok(false) => admin_page(
+            "Shared agents",
+            "",
+            "/agents",
+            flash("bad", &format!("no shared agent named {name}")),
+        ),
+        Err(e) => admin_page(
+            "Shared agents",
+            "",
+            "/agents",
+            flash("bad", &format!("could not delete the agent: {e}")),
+        ),
+    }
 }
 
 /// Random lowercase hex (invite codes).

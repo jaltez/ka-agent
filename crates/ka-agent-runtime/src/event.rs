@@ -148,6 +148,12 @@ pub struct Envelope {
     /// memory proposals).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The event belongs to a private (incognito) conversation: what it
+    /// carries may reach the operator's own live surfaces and nothing
+    /// else — no hook runs on it. Off (and off the wire) on every other
+    /// envelope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     #[serde(flatten)]
     pub ev: AgentEvent,
 }
@@ -159,6 +165,7 @@ impl Envelope {
             seq,
             at_ms: ka_agent_core::now_ms(),
             source: None,
+            private: false,
             ev,
         }
     }
@@ -169,8 +176,16 @@ impl Envelope {
             seq,
             at_ms: ka_agent_core::now_ms(),
             source: source.map(str::to_string),
+            private: false,
             ev,
         }
+    }
+
+    /// The same envelope, marked as belonging (or not) to a private
+    /// conversation.
+    pub fn private(mut self, private: bool) -> Self {
+        self.private = private;
+        self
     }
 }
 

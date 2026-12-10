@@ -153,13 +153,68 @@ impl Store {
         Ok(ids)
     }
 
-    /// Resume the crons `user disable` interrupted (account re-enabled).
-    /// Returns how many tasks resumed.
+    /// Pause every live cron of a user (`user disable`) and remember which
+    /// ones, so `enable` resumes exactly those — never a job that was
+    /// paused on purpose before. Returns how many.
+    pub fn pause_user_crons(&self, username: &str) -> Result<usize> {
+        let ids: Vec<String> = self
+            .cron_tasks_for_user(username)?
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    ka_agent_core::TaskStatus::Queued | ka_agent_core::TaskStatus::Running
+                )
+            })
+            .map(|t| t.id.as_str().to_string())
+            .collect();
+        for id in &ids {
+            self.set_task_status(&ka_agent_core::TaskId(id.clone()), "interrupted")?;
+        }
+        self.meta_set(
+            &disabled_crons_key(username),
+            &serde_json::json!(ids).to_string(),
+        )?;
+        Ok(ids.len())
+    }
+
+    /// Resume the crons `user disable` paused (account re-enabled): exactly
+    /// those. Returns how many.
     pub fn resume_user_crons(&self, username: &str) -> Result<usize> {
+        let key = disabled_crons_key(username);
+        let ids: Vec<String> = self
+            .meta_get(&key)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut resumed = 0;
+        for id in ids {
+            resumed += self.requeue_interrupted(&ka_agent_core::TaskId(id))? as usize;
+        }
+        self.meta_set(&key, "")?;
+        Ok(resumed)
+    }
+
+    /// Put one paused (`interrupted`) job back in the queue; `false` when
+    /// the row is gone or was already resumed or cancelled by hand.
+    fn requeue_interrupted(&self, id: &ka_agent_core::TaskId) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE tasks SET status = 'queued', updated_ms = ?2
+             WHERE id = ?1 AND status = 'interrupted'",
+            params![id.as_str(), ka_agent_core::now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Cancel every live scheduled job of a user (`user purge`: their jobs
+    /// are their data, and alive they would rebuild the tree just
+    /// deleted). Returns how many.
+    pub fn cancel_user_tasks(&self, username: &str) -> Result<usize> {
         let conn = self.lock();
         let n = conn.execute(
-            "UPDATE tasks SET status = 'queued', updated_ms = ?2
-             WHERE kind = 'cron' AND status = 'interrupted' AND username = ?1",
+            "UPDATE tasks SET status = 'cancelled', updated_ms = ?2
+             WHERE kind IN ('cron','reminder','trigger')
+               AND status IN ('queued','running','interrupted') AND username = ?1",
             params![username, ka_agent_core::now_ms()],
         )?;
         Ok(n)
@@ -178,6 +233,57 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![username], row_to_task)?;
         collect_rows(rows)
+    }
+
+    /// Live reminders and crons of one user, next fire first (what their
+    /// `/reminders` lists).
+    pub fn scheduled_tasks_for_user(&self, username: &str) -> Result<Vec<ka_agent_core::Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+        "SELECT id, session, title, kind, status, read_only, scheduled_at_ms, payload, created_ms, updated_ms
+         FROM tasks
+         WHERE kind IN ('reminder','cron') AND status IN ('queued','running','interrupted')
+           AND username = ?1
+         ORDER BY scheduled_at_ms",
+    )?;
+        let rows = stmt.query_map(params![username], row_to_task)?;
+        collect_rows(rows)
+    }
+
+    /// Put a task back in the queue for `scheduled_at_ms` — unless it is
+    /// firing right now: a fire in flight is never overwritten (it would
+    /// fire twice, or its settle would land on the wrong run).
+    /// `Ok(false)` when it is.
+    pub fn requeue_task(&self, id: &ka_agent_core::TaskId, scheduled_at_ms: i64) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE tasks SET scheduled_at_ms = ?2, status = 'queued', updated_ms = ?3
+         WHERE id = ?1 AND status != 'running'",
+            params![id.as_str(), scheduled_at_ms, ka_agent_core::now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Reminders a crash left mid-fire (`interrupted`), every one's or one
+    /// user's: `ka-agent cron resume` re-rings them.
+    pub fn stalled_reminders_for(
+        &self,
+        username: Option<&str>,
+    ) -> Result<Vec<ka_agent_core::Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session, title, kind, status, read_only, scheduled_at_ms, payload, created_ms, updated_ms
+             FROM tasks WHERE kind = 'reminder' AND status = 'interrupted'",
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let all = collect_rows(rows)?;
+        Ok(match username {
+            None => all,
+            Some(username) => all
+                .into_iter()
+                .filter(|t| task_username(t) == username)
+                .collect(),
+        })
     }
 
     /// Live cron tasks (queued, running or operator-paused), next fire
@@ -321,6 +427,22 @@ impl Store {
         collect_rows(rows)
     }
 
+    /// Live triggers of one user, by the creator column (`/watch list` for
+    /// a subject; the operator sees everyone's through
+    /// [`Self::trigger_tasks`]).
+    pub fn trigger_tasks_for_user(&self, username: &str) -> Result<Vec<ka_agent_core::Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session, title, kind, status, read_only, scheduled_at_ms, payload, created_ms, updated_ms
+             FROM tasks
+             WHERE kind = 'trigger' AND status IN ('queued','running','interrupted')
+               AND username = ?1
+             ORDER BY scheduled_at_ms",
+        )?;
+        let rows = stmt.query_map(params![username], row_to_task)?;
+        collect_rows(rows)
+    }
+
     /// Reserve a webhook event id (ADR-0005 §5): `Ok(true)` = first
     /// sighting, the delivery proceeds; `Ok(false)` = replay, the lane
     /// answers `dup` and arms nothing.
@@ -348,8 +470,9 @@ impl Store {
 }
 
 /// The user a task belongs to: a cron's or trigger's creator (payload
-/// `username`, else its role mapped through the user rule), reminders
-/// always the operator.
+/// `username`, else its role mapped through the user rule); a reminder's,
+/// the person who asked for it (payload `username` — rows from before
+/// users existed are the operator's).
 pub fn task_username(t: &ka_agent_core::Task) -> String {
     match t.kind.as_str() {
         "cron" => t
@@ -374,10 +497,20 @@ pub fn task_username(t: &ka_agent_core::Task) -> String {
                 }
             })
             .unwrap_or_else(|| ka_agent_core::OPERATOR_USER.to_string()),
+        "reminder" => t
+            .payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .and_then(|v| v["username"].as_str().map(str::to_string))
+            .unwrap_or_else(|| ka_agent_core::OPERATOR_USER.to_string()),
         _ => ka_agent_core::OPERATOR_USER.to_string(),
     }
 }
 
+/// Where `user disable` records the crons it paused, per user.
+fn disabled_crons_key(username: &str) -> String {
+    format!("user.disabled_crons.{username}")
+}
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -472,5 +605,49 @@ mod tests {
         // A cancelled trigger is never resurrected by a park.
         store.set_task_status(&task.id, "cancelled").unwrap();
         assert!(!store.park_trigger(&task.id).unwrap());
+    }
+
+    #[test]
+    fn enable_resumes_only_what_disable_paused() {
+        let store = Store::open_in_memory().unwrap();
+        let spec = ka_agent_core::CronSpec {
+            text: "x".into(),
+            source: "t".into(),
+            recurrence_ms: Some(60_000),
+            mode: ka_agent_core::CronMode::Agent,
+            at_local: None,
+            weekdays: vec![],
+            month_day: None,
+            gate: None,
+            role: None,
+            username: Some("ana".into()),
+            tools: vec![],
+            gate_must_print: false,
+        };
+        let mut a = ka_agent_core::Task::new("a".into(), "cron", false);
+        a.scheduled_at_ms = Some(1);
+        a.payload = Some(spec.to_payload());
+        let mut b = ka_agent_core::Task::new("b".into(), "cron", false);
+        b.scheduled_at_ms = Some(2);
+        b.payload = Some(spec.to_payload());
+        store.insert_task(&a).unwrap();
+        store.insert_task(&b).unwrap();
+        // `b` was paused on purpose before the account was disabled.
+        store.set_task_status(&b.id, "interrupted").unwrap();
+        let paused = |store: &Store| {
+            store
+                .cron_tasks_for_user("ana")
+                .unwrap()
+                .into_iter()
+                .filter(|t| t.status == ka_agent_core::TaskStatus::Interrupted)
+                .count()
+        };
+        assert_eq!(store.pause_user_crons("ana").unwrap(), 1);
+        assert_eq!(paused(&store), 2);
+        assert_eq!(store.resume_user_crons("ana").unwrap(), 1);
+        assert_eq!(paused(&store), 1, "the job paused by hand stays paused");
+        // A purge cancels what is left.
+        assert_eq!(store.cancel_user_tasks("ana").unwrap(), 2);
+        assert!(store.cron_tasks_for_user("ana").unwrap().is_empty());
     }
 }

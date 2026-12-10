@@ -1083,17 +1083,20 @@ impl Runtime {
             return Ok(0);
         };
         for c in fresh.iter().take(MAX_CARDS) {
-            // The card goes to the proposing user's own surfaces; the
-            // operator also sees it (the admin reviews every subject's).
-            let source = format!("web:{}", c.username);
+            // A subject's card goes to their own surfaces, and to the
+            // operator too (the admin reviews every subject's). The
+            // operator's own card is the operator's on every surface of
+            // theirs (terminal, Telegram, the panel), so it carries no
+            // device's source: one device must not hold it from the rest.
             let ev = AgentEvent::MemoryProposal {
                 id: c.id.as_str().to_string(),
                 text: c.text.clone(),
             };
-            self.sh.emit_from(ev.clone(), Some(&source));
             if !c.username.is_empty() && c.username != ka_agent_core::OPERATOR_USER {
-                self.sh.emit_from(ev, None);
+                self.sh
+                    .emit_from(ev.clone(), Some(&format!("web:{}", c.username)));
             }
+            self.sh.emit_from(ev, None);
         }
         if fresh.len() > MAX_CARDS {
             self.sh.emit(AgentEvent::Notice {

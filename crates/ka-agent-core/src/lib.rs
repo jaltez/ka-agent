@@ -42,7 +42,7 @@ pub use principal::Principal;
 pub use queue::QueueItem;
 pub use session::{Session, SessionStatus};
 pub use task::{
-    CronMode, CronSpec, Task, TaskStatus, TriggerKind, TriggerMemoryScope, TriggerSpec,
+    CronMode, CronSpec, SHELL_WATCH, Task, TaskStatus, TriggerKind, TriggerMemoryScope, TriggerSpec,
 };
 pub use time::{fmt_interval, parse_duration};
 pub use turn::{Turn, TurnStatus};
