@@ -14,6 +14,7 @@ pub mod grants;
 pub mod kbsync;
 pub mod matrix;
 pub mod multi;
+pub mod ops;
 pub mod pairing;
 pub mod ratelimit;
 pub mod refs;

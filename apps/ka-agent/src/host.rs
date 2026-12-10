@@ -45,6 +45,17 @@ pub struct Host {
 }
 
 impl Host {
+    /// The operator protocol's view of this host (`ka_agent_channels::ops`):
+    /// what the admin endpoint and the local chat's own stream run their
+    /// operations on.
+    pub fn op_ctx(&self) -> ka_agent_channels::ops::OpCtx {
+        ka_agent_channels::ops::OpCtx::new(
+            self.runtime.clone(),
+            Arc::clone(&self.store),
+            Arc::clone(&self.bus),
+        )
+    }
+
     /// A receiver for the host's shutdown signal (the admin `shutdown` op
     /// fires it; the daemon waits on it next to SIGINT/SIGTERM).
     pub fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -625,14 +636,13 @@ impl Host {
             }
         }
 
-        let ctx = ipc::AdminCtx {
-            runtime: runtime.clone(),
-            store: Arc::clone(&store),
-            bus: Arc::clone(&bus),
-            shutdown: shutdown_tx.clone(),
-            config: config.to_path_buf(),
-            paths_root: paths.root().to_path_buf(),
-        };
+        let ctx = ka_agent_channels::ops::OpCtx::new(
+            runtime.clone(),
+            Arc::clone(&store),
+            Arc::clone(&bus),
+        )
+        .with_config(config.to_path_buf())
+        .with_shutdown(shutdown_tx.clone());
         tasks.push(tokio::spawn(async move {
             loop {
                 let Ok(stream) = listener.accept().await else {

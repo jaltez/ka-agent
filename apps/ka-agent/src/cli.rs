@@ -112,6 +112,15 @@ pub(crate) enum Command {
         #[arg(long, hide = true)]
         scenario: Option<PathBuf>,
     },
+    /// Full-screen chat: the transcript, a live status line and the draft.
+    Tui {
+        /// Config path (default: the active profile's, `ka-agent config path`).
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Hidden: run the engine with a scripted speaker (e2e tests).
+        #[arg(long, hide = true)]
+        scenario: Option<PathBuf>,
+    },
     /// Run the resident daemon: runtime + channels + admin socket.
 
     #[command(alias = "daemon", hide = true)]

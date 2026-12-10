@@ -37,6 +37,7 @@ mod skills_cli;
 mod term;
 mod trigger_cli;
 mod triggers_cli;
+mod tui;
 mod update_cli;
 mod usage_cli;
 mod user_cli;
@@ -296,6 +297,17 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             };
             rt.block_on(chat::chat(config_path(&config), scenario))
+        }
+        Command::Tui { config, scenario } => {
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                eprintln!("ka-agent: cannot build async runtime");
+                return std::process::ExitCode::FAILURE;
+            };
+            rt.block_on(tui::tui(config_path(&config), scenario))
         }
         Command::Run {
             config,

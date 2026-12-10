@@ -3,12 +3,24 @@
 //! completes vendor and model selectors from a table built once at
 //! startup (≤ 10 candidates shown, a single match is inserted).
 
+use super::editor::Editor;
 use ka_agent_port::registry::ModelsListing;
 
 /// One completion: the replacement text and a human hint.
 pub struct Completion {
     pub insert: String,
     pub hint: String,
+}
+
+/// A Tab cycle: the candidates for the word under the cursor, and where
+/// that word starts in the draft. Both terminal clients use it: it changes
+/// the draft and reports the candidates, and draws nothing.
+#[derive(Default)]
+pub struct Cycle {
+    candidates: Vec<Completion>,
+    index: usize,
+    /// Where the cycled word starts in the draft, in chars.
+    start: Option<usize>,
 }
 
 /// One vendor's slice of the `/model` completion table.
@@ -172,6 +184,80 @@ pub fn complete(input: &str, workspace: &std::path::Path, models: &Models) -> Ve
     Vec::new()
 }
 
+impl Cycle {
+    /// Tab: complete the word under the cursor. Nothing to complete gives
+    /// `None`; a single match is inserted and gives `None` too; several arm
+    /// the cycle — the first inserts, every later Tab steps to the next —
+    /// and give the candidates as the row to show.
+    pub fn tab(
+        &mut self,
+        editor: &mut Editor,
+        workspace: &std::path::Path,
+        models: &Models,
+        width: usize,
+    ) -> Option<String> {
+        let text = editor.text();
+        if self.candidates.is_empty() {
+            let candidates = complete(&text, workspace, models);
+            match candidates.as_slice() {
+                [] => return None,
+                [one] => {
+                    editor.set(&with_candidate(&text, last_word_start(&text), &one.insert));
+                    return None;
+                }
+                _ => {
+                    self.start = Some(last_word_start(&text));
+                    self.index = 0;
+                    self.candidates = candidates;
+                }
+            }
+        } else {
+            self.index = (self.index + 1) % self.candidates.len();
+        }
+        let insert = self.candidates[self.index].insert.clone();
+        editor.set(&with_candidate(&text, self.start.unwrap_or(0), &insert));
+        Some(row(&self.candidates, width))
+    }
+
+    /// Any key but Tab ends the cycle.
+    pub fn end(&mut self) {
+        self.candidates.clear();
+        self.start = None;
+    }
+}
+
+/// Where the last word of the draft starts, in chars.
+fn last_word_start(text: &str) -> usize {
+    text.rfind(char::is_whitespace)
+        .map_or(0, |i| text[..=i].chars().count())
+}
+
+/// The draft from `start` on replaced by a candidate. One ending in `/` (a
+/// directory, a model vendor) keeps the cursor attached, so the next Tab
+/// completes inside it; anything else readies the next word.
+fn with_candidate(text: &str, start: usize, insert: &str) -> String {
+    let head: String = text.chars().take(start).collect();
+    let pad = if insert.ends_with('/') { "" } else { " " };
+    format!("{head}{insert}{pad}")
+}
+
+/// The candidates as one row, each with its hint (paths without one), cut
+/// to `width` columns.
+pub fn row(candidates: &[Completion], width: usize) -> String {
+    let joined = candidates
+        .iter()
+        .map(|c| {
+            if c.hint.is_empty() || c.insert.starts_with('@') {
+                c.insert.clone()
+            } else {
+                format!("{} ({})", c.insert, c.hint)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    super::view::truncate_display(&joined, width)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -249,6 +335,49 @@ mod tests {
         assert!(complete("/memory an", &ws, &models).is_empty());
         let cmd = complete("/model", &ws, &models);
         assert!(cmd.iter().any(|c| c.insert == "/model"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn tab_inserts_a_single_match_and_cycles_through_several() {
+        let ws = std::env::temp_dir().join(format!("ka-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let (models, mut editor, mut cycle) =
+            (Models::default(), Editor::default(), Cycle::default());
+
+        // Nothing completes a plain word.
+        editor.set("plain te");
+        assert_eq!(cycle.tab(&mut editor, &ws, &models, 80), None);
+        assert_eq!(editor.text(), "plain te");
+
+        // One command starts with `/hist`: it is inserted, ready for Enter.
+        editor.set("/hist");
+        assert_eq!(cycle.tab(&mut editor, &ws, &models, 80), None);
+        assert_eq!(editor.text(), "/history ");
+
+        // Several commands share a prefix: the first inserts and the
+        // candidates come back as one row; each later Tab steps through
+        // them.
+        editor.set("/sk");
+        let candidates = complete("/sk", &ws, &models);
+        assert!(candidates.len() > 1, "{} candidates", candidates.len());
+        assert_eq!(
+            cycle.tab(&mut editor, &ws, &models, 200),
+            Some(row(&candidates, 200))
+        );
+        assert_eq!(editor.text(), format!("{} ", candidates[0].insert));
+        cycle.tab(&mut editor, &ws, &models, 200);
+        assert_eq!(editor.text(), format!("{} ", candidates[1].insert));
+        // The row is cut to the width it is shown at.
+        let narrow = cycle.tab(&mut editor, &ws, &models, 12).unwrap();
+        assert!(narrow.chars().count() <= 12, "{narrow}");
+
+        // Any other key ends the cycle: Tab then starts over, and after a
+        // completed word there is nothing to complete.
+        let settled = editor.text();
+        cycle.end();
+        assert_eq!(cycle.tab(&mut editor, &ws, &models, 200), None);
+        assert_eq!(editor.text(), settled);
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

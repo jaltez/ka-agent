@@ -1,14 +1,15 @@
-//! Approval / proposal cards for the inline client: printed as permanent
-//! blocks above the live area (the card's one-letter shortcuts are handled
-//! by the chat loop: y allow · n deny · s allow for this session; memory
-//! and skill proposals: y keep · n discard).
+//! Approval / proposal cards for the terminal clients: printed as permanent
+//! blocks in the transcript (the card's one-letter shortcuts are handled by
+//! the chat loop: y allow · n deny · s allow for this session; memory and
+//! skill proposals: y keep · n discard).
 
 use super::paint;
 use ka_agent_core::approval::is_permission_ask;
 use ka_agent_runtime::{AgentEvent, Envelope};
 
-/// Print the card an envelope carries, when it carries one.
-pub fn print_card(env: &Envelope) {
+/// The card an envelope carries, as the rows both terminal clients print;
+/// nothing without one.
+pub fn lines(env: &Envelope) -> Vec<String> {
     match &env.ev {
         AgentEvent::Approval {
             id,
@@ -18,17 +19,19 @@ pub fn print_card(env: &Envelope) {
             expires_at_ms,
         } => {
             let left = (expires_at_ms - ka_agent_core::now_ms()).max(0) / 60_000;
-            println!(
-                "{} approval {} {}",
-                paint::dim("┌"),
-                ka_agent_core::ids::short_id(id),
-                paint::dim(&format!("(expires in {left}m)"))
-            );
-            println!("│ {question}");
+            let mut rows = vec![
+                format!(
+                    "{} approval {} {}",
+                    paint::dim("┌"),
+                    ka_agent_core::ids::short_id(id),
+                    paint::dim(&format!("(expires in {left}m)"))
+                ),
+                format!("│ {question}"),
+            ];
             if let Some(detail) = detail
                 && !detail.is_empty()
             {
-                println!("{}", paint::dim(&format!("│ {detail}")));
+                rows.push(paint::dim(&format!("│ {detail}")));
             }
             // A permission ask has the engine's fixed `allow · always ·
             // deny` triple; any other ask (MCP elicitation) has its own
@@ -38,28 +41,31 @@ pub fn print_card(env: &Envelope) {
             } else {
                 "└ y accept the first option · n decline"
             };
-            println!("{}", paint::dim(hint));
+            rows.push(paint::dim(hint));
+            rows
         }
-        AgentEvent::MemoryProposal { id, text } => {
-            println!(
-                "{} remember this? {}\n│ {text}\n{}",
+        AgentEvent::MemoryProposal { id, text } => vec![
+            format!(
+                "{} remember this? {}",
                 paint::dim("┌"),
-                paint::dim(ka_agent_core::ids::short_id(id)),
-                paint::dim("└ y keep · n discard")
-            );
-        }
+                paint::dim(ka_agent_core::ids::short_id(id))
+            ),
+            format!("│ {text}"),
+            paint::dim("└ y keep · n discard").to_string(),
+        ],
         AgentEvent::SkillProposal {
             id,
             name,
             description,
-        } => {
-            println!(
-                "{} skill proposal {} · {name}\n│ {description}\n{}",
+        } => vec![
+            format!(
+                "{} skill proposal {} · {name}",
                 paint::dim("┌"),
-                ka_agent_core::ids::short_id(id),
-                paint::dim("└ y install · n discard")
-            );
-        }
-        _ => {}
+                ka_agent_core::ids::short_id(id)
+            ),
+            format!("│ {description}"),
+            paint::dim("└ y install · n discard").to_string(),
+        ],
+        _ => Vec::new(),
     }
 }

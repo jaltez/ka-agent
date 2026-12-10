@@ -709,6 +709,30 @@ impl Runtime {
             .unwrap_or(SessionStatus::Idle)
     }
 
+    /// The turn `who`'s live worker is answering, when it has one.
+    pub fn live_turn_for(&self, who: &ka_agent_core::Principal) -> Option<ka_agent_core::TurnId> {
+        self.user_handle(&who.username)
+            .and_then(|st| st.lock().live.as_ref().and_then(|l| l.current_turn.clone()))
+    }
+
+    /// One turn's record.
+    pub fn turn_row(&self, turn: &ka_agent_core::TurnId) -> Option<ka_agent_core::Turn> {
+        self.sh.store.get_turn(turn).ok().flatten()
+    }
+
+    /// A finished turn's whole answer: the outbox rows its finish wrote.
+    /// The `TurnFinished` event carries only the first 4 KiB. `None` when
+    /// the turn kept no rows (a private or a silent turn).
+    pub fn full_turn_text(&self, turn: &ka_agent_core::TurnId) -> Option<String> {
+        let rows = self.sh.store.chunks_for_turn(turn).ok()?;
+        (!rows.is_empty()).then(|| {
+            rows.into_iter()
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+                .join("")
+        })
+    }
+
     /// Everything `/status` shows, for one principal, in one struct.
     pub fn status_report_for(
         &self,

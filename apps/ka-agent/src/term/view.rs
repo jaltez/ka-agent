@@ -57,6 +57,31 @@ pub struct LastTool {
     pub output: Option<String>,
 }
 
+/// Ctrl-E: the last finished tool as rows for the transcript — its
+/// invocation, duration and the output the runtime surfaced (a failed
+/// call's error lines, a successful call's bounded output excerpt).
+pub fn expand_tool(last: &LastTool, width: usize) -> Vec<String> {
+    let mut rows = vec![format!(
+        "· {} · {}ms · {}",
+        last.tool,
+        last.ms,
+        if last.ok { "ok" } else { "failed" }
+    )];
+    if !last.detail.is_empty() {
+        rows.push(format!(
+            "  ▸ {}",
+            truncate_display(&last.detail, width.saturating_sub(4))
+        ));
+    }
+    if let Some(error) = &last.error {
+        rows.extend(error.lines().map(|line| format!("  {line}")));
+    }
+    if let Some(excerpt) = &last.output {
+        rows.extend(excerpt.lines().take(20).map(|line| format!("  {line}")));
+    }
+    rows
+}
+
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 impl View {
@@ -894,6 +919,57 @@ mod tests {
         assert_eq!(
             v.last_tool.as_ref().and_then(|l| l.output.clone()),
             Some("file body".to_string())
+        );
+    }
+
+    /// Ctrl-E: the stored tool expands to its invocation, its duration and
+    /// what the runtime surfaced — a failure's error lines, a success's
+    /// output.
+    #[test]
+    fn expand_tool_lists_the_stored_tool_and_what_it_surfaced() {
+        let failed = LastTool {
+            tool: "bash".into(),
+            detail: "echo hi".into(),
+            ms: 7,
+            ok: false,
+            error: Some("boom\nstack".into()),
+            output: None,
+        };
+        assert_eq!(
+            expand_tool(&failed, 40),
+            ["· bash · 7ms · failed", "  ▸ echo hi", "  boom", "  stack"]
+        );
+
+        let quiet = LastTool {
+            ok: true,
+            error: None,
+            output: Some("file body".into()),
+            ..failed
+        };
+        assert_eq!(
+            expand_tool(&quiet, 40),
+            ["· bash · 7ms · ok", "  ▸ echo hi", "  file body"]
+        );
+
+        // The invocation is cut to the width less its indent, and an empty
+        // one prints no row.
+        let long = LastTool {
+            detail: "x".repeat(60),
+            ..quiet
+        };
+        let rows = expand_tool(&long, 24);
+        assert!(rows[1].starts_with("  ▸ "), "{rows:?}");
+        assert!(rows[1].chars().count() <= 24, "{rows:?}");
+        assert_eq!(
+            expand_tool(
+                &LastTool {
+                    detail: String::new(),
+                    ..long
+                },
+                24
+            )
+            .len(),
+            2
         );
     }
 }

@@ -21,7 +21,7 @@ use crate::admin;
 const EOF_WAIT: Duration = Duration::from_secs(120);
 
 /// One event source + sink: a local runtime or the attached daemon.
-enum Backend {
+pub(crate) enum Backend {
     Local {
         host: crate::host::Host,
         rx: broadcast::Receiver<std::sync::Arc<Envelope>>,
@@ -36,7 +36,7 @@ enum Backend {
 
 impl Backend {
     /// Stop a local host cleanly (tasks down, admin socket removed).
-    fn close(self) {
+    pub(crate) fn close(self) {
         match self {
             Self::Local { host, .. } => host.shutdown(),
             Self::Attached { .. } => {}
@@ -44,7 +44,7 @@ impl Backend {
     }
 }
 
-enum Incoming {
+pub(crate) enum Incoming {
     Event(std::sync::Arc<Envelope>),
     Lagged(u64),
     Closed,
@@ -79,16 +79,33 @@ impl Backend {
         })
     }
 
+    /// Attach to the running daemon, or host a local runtime when none
+    /// runs: where every terminal client starts.
+    pub(crate) async fn open(
+        paths: &Paths,
+        config: &Path,
+        scenario: Option<PathBuf>,
+    ) -> Result<Self, std::process::ExitCode> {
+        if admin::is_running(paths) {
+            Self::attach(paths).await.map_err(|e| {
+                eprintln!("ka-agent: {e}");
+                std::process::ExitCode::FAILURE
+            })
+        } else {
+            Self::local(paths, config, scenario)
+        }
+    }
+
     async fn attach(paths: &Paths) -> Result<Self, admin::AdminError> {
         let (lines, w) = admin::attach(paths).await?;
         Ok(Self::Attached { lines, w })
     }
 
-    fn is_attached(&self) -> bool {
+    pub(crate) fn is_attached(&self) -> bool {
         matches!(self, Self::Attached { .. })
     }
 
-    async fn next(&mut self) -> Incoming {
+    pub(crate) async fn next(&mut self) -> Incoming {
         match self {
             Self::Local { rx, pending, .. } => {
                 // Real events first: a synthesized reply must never jump
@@ -125,33 +142,11 @@ impl Backend {
     }
 
     /// Send one operator line through the shared router.
-    async fn say(&mut self, text: &str) -> Result<(), String> {
+    pub(crate) async fn say(&mut self, text: &str) -> Result<(), String> {
         match self {
             Self::Local { host, pending, .. } => {
-                let (runtime, store) = (&host.runtime, &host.store);
-                match ka_agent_channels::commands::route(runtime, "console", text).await {
-                    ka_agent_channels::commands::Outcome::Reply(r) => {
-                        pending.push_back(Envelope::new(0, AgentEvent::Reply { text: r }));
-                    }
-                    ka_agent_channels::commands::Outcome::Silent => {}
-                    ka_agent_channels::commands::Outcome::NotACommand => {
-                        let expanded = ka_agent_channels::refs::expand_operator(
-                            store,
-                            &runtime.workspace_for(&ka_agent_core::Principal::operator()),
-                            text,
-                        )
-                        .await;
-                        if let Err(e) = runtime.handle_message(&expanded, "console").await {
-                            pending.push_back(Envelope::new(
-                                0,
-                                AgentEvent::Error {
-                                    class: "internal".into(),
-                                    message: e.to_string(),
-                                    retryable: false,
-                                },
-                            ));
-                        }
-                    }
+                if let Some(reply) = ka_agent_channels::ops::say(&host.op_ctx(), text).await {
+                    pending.push_back(reply);
                 }
                 Ok(())
             }
@@ -167,17 +162,9 @@ impl Backend {
     async fn request_status(&mut self) -> Result<(), String> {
         match self {
             Self::Local { host, pending, .. } => {
-                match host
-                    .runtime
-                    .status_report_for(&ka_agent_core::Principal::operator())
-                {
-                    Ok(report) => pending.push_back(Envelope::new(
-                        0,
-                        AgentEvent::Hello {
-                            report: Box::new(report),
-                        },
-                    )),
-                    Err(e) => return Err(e.to_string()),
+                match ka_agent_channels::ops::hello(&host.op_ctx()) {
+                    Ok(env) => pending.push_back(env),
+                    Err(e) => return Err(e),
                 }
                 Ok(())
             }
@@ -505,13 +492,13 @@ fn spawn_input(prompt: bool) -> tokio::sync::mpsc::UnboundedReceiver<Option<Stri
 
 /// A card the draft's bare `y`/`n`/`s` may answer: `(kind, id)`, kind one of
 /// `approval`, `memory`, `skill`.
-type PendingCard = (String, String);
+pub(crate) type PendingCard = (String, String);
 
 /// Translate one submitted line against the armed card. Returns the line to
 /// send and whether the submission answered the card. An answered card is
 /// discharged: a later bare `y` is a message to the model, not a stale
 /// command against a card that is already settled.
-fn resolve_submission(text: &str, pending: Option<&PendingCard>) -> (String, bool) {
+pub(crate) fn resolve_submission(text: &str, pending: Option<&PendingCard>) -> (String, bool) {
     let bare = text.trim();
     let Some((kind, id)) = pending else {
         return (text.to_string(), false);
@@ -559,45 +546,60 @@ fn answers_card(text: &str, kind: &str, id: &str) -> bool {
     }
 }
 
+/// Track the newest card a bare `y`/`n`/`s` may answer: an arriving card
+/// arms it, and the approval settling discharges it.
+pub(crate) fn track_card(pending: &mut Option<PendingCard>, ev: &AgentEvent) {
+    match ev {
+        AgentEvent::Approval { id, .. } => *pending = Some(("approval".into(), id.clone())),
+        AgentEvent::ApprovalSettled { id, .. }
+            if pending.as_ref().is_some_and(|(_, c)| c == id) =>
+        {
+            *pending = None;
+        }
+        AgentEvent::MemoryProposal { id, .. } => *pending = Some(("memory".into(), id.clone())),
+        AgentEvent::SkillProposal { id, .. } => *pending = Some(("skill".into(), id.clone())),
+        _ => {}
+    }
+}
+
+/// What Tab completion needs: the workspace `@paths` resolve against, and
+/// the `/model` selector table, read once from the registry cache (no
+/// fetch; empty without one — Tab then offers commands only).
+pub(crate) fn completion_context(
+    backend: &Backend,
+    paths: &Paths,
+    config: &Path,
+) -> (PathBuf, crate::term::complete::Models) {
+    let workspace = match backend {
+        Backend::Local { host, .. } => host
+            .runtime
+            .workspace_for(&ka_agent_core::Principal::operator()),
+        Backend::Attached { .. } => ka_agent_core::DaemonConfig::load(config)
+            .map(|c| c.workspace_path())
+            .unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    (
+        workspace,
+        crate::term::complete::Models::from_registry_cache(paths.root()),
+    )
+}
+
 pub async fn chat(config: PathBuf, scenario: Option<PathBuf>) -> std::process::ExitCode {
     let paths = Paths::new(Paths::default_root());
-    let mut backend = if admin::is_running(&paths) {
-        match Backend::attach(&paths).await {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("ka-agent: {e}");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-    } else {
-        match Backend::local(&paths, &config, scenario) {
-            Ok(b) => {
-                if let Backend::Local { host, .. } = &b {
-                    banner(host.runtime.config().model.as_deref(), false, &[]);
-                }
-                b
-            }
-            Err(code) => return code,
-        }
+    let mut backend = match Backend::open(&paths, &config, scenario).await {
+        Ok(b) => b,
+        Err(code) => return code,
     };
+    if let Backend::Local { host, .. } = &backend {
+        banner(host.runtime.config().model.as_deref(), false, &[]);
+    }
     let attached = backend.is_attached();
     let mut term = Term::new();
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     // The inline client (plan 3.1) takes over the same loop when both ends
     // are TTYs; the piped path keeps the line reader untouched.
     let mut terminal = if interactive {
-        let ws = match &backend {
-            Backend::Local { host, .. } => host
-                .runtime
-                .workspace_for(&ka_agent_core::Principal::operator()),
-            Backend::Attached { .. } => ka_agent_core::DaemonConfig::load(&config)
-                .map(|c| c.workspace_path())
-                .unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        };
-        // The `/model` completion table, read once from the registry
-        // cache (no fetch; empty without one — Tab then offers
-        // commands only).
-        let models = crate::term::complete::Models::from_registry_cache(paths.root());
+        let (ws, models) = completion_context(&backend, &paths, &config);
         crate::term::Terminal::start(ws, persona_name(), String::new(), models)
     } else {
         None
@@ -682,23 +684,7 @@ pub async fn chat(config: PathBuf, scenario: Option<PathBuf>) -> std::process::E
                         }
                         _ => {}
                     }
-                    match &env.ev {
-                        AgentEvent::Approval { id, .. } => {
-                            pending_card = Some(("approval".into(), id.clone()))
-                        }
-                        AgentEvent::ApprovalSettled { id, .. }
-                            if pending_card.as_ref().is_some_and(|(_, c)| c == id) =>
-                        {
-                            pending_card = None;
-                        }
-                        AgentEvent::MemoryProposal { id, .. } => {
-                            pending_card = Some(("memory".into(), id.clone()))
-                        }
-                        AgentEvent::SkillProposal { id, .. } => {
-                            pending_card = Some(("skill".into(), id.clone()))
-                        }
-                        _ => {}
-                    }
+                    track_card(&mut pending_card, &env.ev);
                     if let Some(t) = terminal.as_mut() {
                         crate::term::show_event(t, &env);
                     } else {
@@ -724,7 +710,7 @@ pub async fn chat(config: PathBuf, scenario: Option<PathBuf>) -> std::process::E
                     if answered {
                         pending_card = None;
                     }
-                    if matches!(text.as_str(), "/quit" | "/q" | "/exit") {
+                    if matches!(text.trim(), "/quit" | "/q" | "/exit") {
                         break;
                     }
                     if !text.starts_with('/') {
@@ -872,7 +858,7 @@ async fn run_once_turn(
 }
 
 /// The assistant's display name (`Ka` by default), read from the store.
-fn persona_name() -> String {
+pub(crate) fn persona_name() -> String {
     let path = ka_agent_core::layout::base_dir()
         .join("memory")
         .join("persona.md");

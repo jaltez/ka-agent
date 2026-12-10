@@ -83,6 +83,10 @@ history, `Ctrl-G` opens your editor on the draft, and `y`/`n`/`s` answer a
 pending approval card. `Ctrl-C` stops a running reply, twice quits; `/quit`
 leaves. Details: `docs/contract/terminal.md`.
 
+`ka-agent tui` is the same chat on the whole screen, with the same keys: the
+transcript and the answer streaming in above a live status line and the
+draft.
+
 ## What it can do
 
 Out of the box Ka works in its workspace (read, write, edit, run commands —

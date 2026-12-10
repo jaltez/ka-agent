@@ -21,7 +21,7 @@ pub use windows::{
     BlockingStream, IpcListener, IpcStream, connect, connect_blocking, is_running, socket_path,
 };
 
-pub(crate) use server::{AdminCtx, serve_admin};
+pub(crate) use server::serve_admin;
 
 /// The Windows pipe name for a data root: deterministic per directory, so
 /// it is testable on every platform

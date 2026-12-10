@@ -191,8 +191,8 @@ fn help_lists_the_everyday_commands_and_hides_the_rest() {
         .lines()
         .filter(|l| l.starts_with("  ") && !l.trim().is_empty())
         .count();
-    // C1: the everyday set stays ≤ 16 rows; the rest moved to the footer.
-    assert!(n <= 16, "{n} commands listed:\n{t}");
+    // C1: the everyday set stays ≤ 17 rows; the rest moved to the footer.
+    assert!(n <= 17, "{n} commands listed:\n{t}");
     assert!(!t.contains("SEED.md"), "{t}");
     assert!(t.contains("More commands:"), "{t}");
     // C3: `import` is named in the footer, not left undocumented.

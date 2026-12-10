@@ -92,21 +92,69 @@ A turn that ends in a retryable error (`rate_limit`, `network`) prints
 `! [class] …` row; `/retry` re-submits the newest `error`/`interrupted`
 turn's stored text (never automatically).
 
+## Full-screen client (`ka-agent tui`)
+
+The same keys and the same rows on the whole screen. It is the first
+client built on the operator protocol alone: it reaches the agent only
+through `attach` and `say`, and takes the inline client's parts instead of
+copying them.
+
+- Fixed at the bottom: the draft (soft-wrapped, the `»` prompt) and, above
+  it, the status line. Above them one row, in this order of precedence: the
+  quit hint after a first Ctrl-C (it leaves by itself when the arming
+  expires), the Tab completion candidates while a cycle runs, or the
+  activity.
+- The answer streaming in (a plain preview, dim) takes the rows it has
+  come to; the transcript keeps the rest, its newest row right above, so a
+  finished answer settles where it streamed.
+- Transcript rows wrap at the terminal width and live inside the screen:
+  Ctrl-L empties them (the session is untouched), and the terminal's own
+  scrollback holds nothing.
+- Ctrl-R takes the draft's row: `(reverse-i-search)`query': hit`. Ctrl-E
+  and Ctrl-G answer as above; after the external editor the whole screen
+  is painted again.
+- Cards print as the same blocks, and a bare `y`/`n`/`s`/`a` answers the
+  newest card as in the inline client.
+- A resized terminal is followed without a key: an idle screen is laid out
+  again four times a second and painted only when the size changed.
+
+Nothing the model wrote reaches the terminal as an escape. Every row is
+cut into styled runs first: the renderer's weight and color codes are
+kept, any other escape sequence (a clipboard write, a screen clear, a mode
+change) and any control character is dropped, and the runs are then
+written into screen cells. The unfocused notice (bell and `ESC]9;…`) is
+built the same way.
+
+```
+┌ remember this? 1a2b                    ← a card, as the inline client prints it
+│ likes tea
+└ y keep · n discard
+· 0.1s · $0.0000 · 6 tok                  ← turn footer, right above the status line
+☥ Ka · scen/m · ctx 0% · $0.00            ← status line
+» draft                                  ← the draft
+```
+
 ## Wiring and files
 
 `apps/ka-agent/src/term/`: `raw.rs` (termios guard), `keys.rs` (byte decoder
 with split-read buffering, the ESC pause, the control-byte skip, and the
 cooperative pause the external editor needs), `editor.rs` (chars, cursor,
-wrapping, history, kill ring, the verbatim paste insert), `complete.rs`
-(commands, `@paths`, and the `/model` selector table — vendors and
-models in the picker's display order, built once at startup from the
-models.dev registry cache, catalog fallback, no fetch),
-`view.rs` (status line, activity, redraw, Markdown flush, the absorb arms
-for every event the transcript shows), `cards.rs`, `paint.rs` (drawing ops
-plus the `NO_COLOR` styling switch), `mod.rs` (the driver the chat loop
-polls beside `backend.next()`). Only one reader owns stdin: the terminal
-when it is active, the line reader otherwise — and while Ctrl-G's editor
-runs, neither does (the reader is paused and drained).
+wrapping, history, kill ring, the verbatim paste insert), `policy.rs` (the
+key table: what each key does to the draft, its history and the quit
+arming; it draws nothing, so both terminal clients take the same keys),
+`complete.rs` (commands, `@paths`, and the `/model` selector table —
+vendors and models in the picker's display order, built once at startup
+from the models.dev registry cache, catalog fallback, no fetch — and the
+Tab cycle over their candidates), `view.rs` (status line, activity,
+redraw, Markdown flush, the absorb arms for every event the transcript
+shows, the expanded tool), `cards.rs` (the card rows both clients print),
+`paint.rs` (drawing ops plus the `NO_COLOR` styling switch), `mod.rs` (the
+inline driver the chat loop polls beside `backend.next()`, and what both
+clients do around an envelope and an external editor).
+`apps/ka-agent/src/tui.rs` is the full-screen client built on those parts.
+Only one reader owns stdin: the terminal when it is active, the line reader
+otherwise — and while Ctrl-G's editor runs, neither does (the reader is
+paused and drained).
 
 ## Verification
 
@@ -122,3 +170,11 @@ first-argument-only), the reverse-search state machine, the paint
 while the card is armed). The real binary is smoked in a tmux pane: banner,
 draft, Enter, tool row, answer, footer — and the same session under
 `script` with a piped stdin for the split-read path.
+
+Both clients also run for real under a pseudo-terminal
+(`apps/ka-agent/tests/pty_e2e.rs`, Linux only: `script` gives the binary a
+24 by 80 screen, and what it wrote is rendered back into rows): the inline
+client's banner, draft, kill ring, submission and Ctrl-C; the full-screen
+client's first frame, the kill ring, where a settled turn ends, the quit
+hint and its expiry, Tab, Ctrl-R, Ctrl-G, and that an answer carrying a
+clipboard write and a screen clear reaches the terminal without its ESC.

@@ -12,8 +12,18 @@ path = "src/main.rs"
 
 [dependencies]
 # The inline terminal client's raw mode (termios), stdin polling for the
-# ESC pause, and the stdio descriptors. No TUI framework.
+# ESC pause, and the stdio descriptors. That client draws by itself; only
+# the full-screen client (`ka-agent tui`) uses a framework.
 rustix = { version = "1", features = ["termios", "stdio", "event"] }
+# The full-screen client (`ka-agent tui`): styled text, the screen buffer
+# and the terminal, from ratatui's core crates rather than its facade,
+# whose backend pulls in a second crossterm major.
+ratatui-core = { version = "0.1", default-features = false, features = ["std"] }
+ratatui-crossterm = { version = "0.1", default-features = false, features = ["crossterm_0_28"] }
+# Console events and raw mode for the inline client on Windows (plan 4.4:
+# the safe API, so `unsafe_code = "forbid"` holds; Unix keeps rustix
+# termios). The backend above is the same major, so one version links.
+crossterm = { version = "0.28", default-features = false, features = ["windows", "events", "bracketed-paste"] }
 ka-agent-core = { workspace = true }
 ka-agent-port = { workspace = true }
 ka-agent-store = { workspace = true }
@@ -47,9 +57,3 @@ workspace = true
 # Forward the optional local embedding backend to the runtime.
 local-embeddings = ["ka-agent-runtime/local-embeddings"]
 local-qwen3 = ["local-embeddings", "ka-agent-runtime/local-qwen3"]
-
-# Windows console support for the inline terminal client (plan 4.4): the
-# safe API for raw mode, key events and console drawing, so the workspace's
-# `unsafe_code = "forbid"` holds. Unix keeps rustix termios.
-[target.'cfg(windows)'.dependencies]
-crossterm = { version = "0.28", default-features = false, features = ["windows", "events", "bracketed-paste"] }
