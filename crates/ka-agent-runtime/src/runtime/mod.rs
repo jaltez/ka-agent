@@ -244,8 +244,10 @@ struct Shared {
     vector_cache: Mutex<HashMap<String, Arc<memory_embed::CachedVectors>>>,
     port: WorkerPort,
     surface: Arc<dyn Surface>,
-    /// The envelope sequence (starts at 1): every emitted envelope takes
-    /// one, so any stream can name the last event it saw.
+    /// The envelope sequence: every emitted envelope takes one, so any
+    /// stream can name the last event it saw. It starts at 1 on a fresh
+    /// data root and at the next block on every later start, so a seq
+    /// never names two envelopes across a restart.
     seq: AtomicU64,
     /// Every user's conversational state, keyed by username (ADR-0003).
     users: Mutex<HashMap<String, UserHandle>>,
@@ -355,6 +357,29 @@ pub enum ModelKeyState {
     Keyless,
 }
 
+/// Seqs one daemon start may hand out before the next start moves on to the
+/// next block: a start would have to emit four billion envelopes to reach
+/// it, and a data root needs two million starts to leave JavaScript's exact
+/// integer range.
+const SEQ_BLOCK: u64 = 1 << 32;
+
+/// The `meta` key holding the first seq of the latest start.
+const SEQ_BASE_KEY: &str = "seq_base";
+
+/// The first seq of this start. A fresh data root counts from 1; every later
+/// start of the same root leases the next block, so a client that reconnects
+/// after a restart with the seq it saved is answered with `(missed events)`
+/// instead of dropping the new start's first envelopes as ones it has seen.
+/// The block is persisted before any envelope takes a seq from it.
+fn lease_seq_base(store: &Store) -> Result<u64, Error> {
+    let base = match store.meta_get(SEQ_BASE_KEY)? {
+        Some(prev) => prev.parse::<u64>().unwrap_or(0) + SEQ_BLOCK,
+        None => 1,
+    };
+    store.meta_set(SEQ_BASE_KEY, &base.to_string())?;
+    Ok(base)
+}
+
 /// The runtime handle. Cheap to clone; the event loop and the expiry timer
 /// share the same state.
 #[derive(Clone)]
@@ -381,7 +406,7 @@ impl Runtime {
         paths.ensure_role_dirs_for(&cfg.roles)?;
         // The sequence exists before `Shared` does: the recovery notices
         // below are envelopes too (a subscribed early receiver sees them).
-        let seq = AtomicU64::new(1);
+        let seq = AtomicU64::new(lease_seq_base(&store)?);
         let emit = |ev: AgentEvent| {
             surface.emit(&Envelope::new(seq.fetch_add(1, Ordering::Relaxed), ev));
         };

@@ -10,6 +10,13 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The policy every HTML response carries, pinned whole. A substring check
+/// on `script-src 'self'` stays green when `'wasm-unsafe-eval'` or
+/// `'unsafe-inline'` is appended, and an admin session is one POST away from
+/// a command the next worker starts (`POST /mcp/add`). A deliberate change
+/// to `ka_agent_web::CSP` edits this string too.
+const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
 fn temp_root(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ka-agent-web-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -948,8 +955,7 @@ fn auth_flow_gates_every_page_and_token_is_single_use() {
     let csp = chat
         .header("content-security-policy")
         .expect("CSP on HTML responses");
-    assert!(csp.contains("script-src 'self'"), "CSP: {csp}");
-    assert!(csp.contains("frame-ancestors 'none'"), "CSP: {csp}");
+    assert_eq!(csp, EXPECTED_CSP, "CSP on the chat page");
     let js = request(port, "GET", "/static/chat.js", Some(&cookie), "");
     assert_eq!(js.status, 200);
     assert!(js.body.contains("EventSource"), "chat.js served");
@@ -1168,13 +1174,20 @@ fn wait_until_idle(port: u16, cookie: &str) {
 /// subscribes before it flushes the head, so once the head is read no event
 /// can be missed by a later POST (read timeout 60 s).
 fn open_events(port: u16, cookie: &str) -> (std::net::TcpStream, String) {
+    open_events_with(port, cookie, "")
+}
+
+/// [`open_events`] with one more request header. A browser's `EventSource`
+/// reconnects on its own with `Last-Event-ID`, so `resume` is where a test
+/// puts it.
+fn open_events_with(port: u16, cookie: &str, resume: &str) -> (std::net::TcpStream, String) {
     use std::io::Read as _;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     let req = format!(
-        "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n{resume}Connection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).unwrap();
     let mut buf = Vec::new();
@@ -1665,11 +1678,10 @@ fn chat_page_renders_markdown_and_keeps_csp() {
         !page.body.contains("<script>alert"),
         "script text stays text"
     );
-    assert!(
-        page.header("Content-Security-Policy")
-            .unwrap_or("")
-            .contains("script-src 'self'"),
-        "CSP present"
+    assert_eq!(
+        page.header("Content-Security-Policy"),
+        Some(EXPECTED_CSP),
+        "CSP on the chat page"
     );
     daemon.child.kill().ok();
     daemon.child.wait().ok();
@@ -2266,6 +2278,71 @@ fn events_stream_carries_the_final_chunk() {
     assert!(
         stream.contains("\"ev\":\"turn_finished\""),
         "the turn settles: {stream}"
+    );
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A browser reconnects after a daemon restart with the seq it saved
+/// (`Last-Event-ID`). That seq belongs to the earlier start, so the stream
+/// opens with one `(missed events)` notice instead of silence or a replay of
+/// envelopes the new start emitted.
+#[test]
+fn events_stream_tells_a_last_event_id_from_before_a_restart_that_it_missed_events() {
+    let root = temp_root("stale-events");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+
+    let (events, ready) = open_events(port, &cookie);
+    let sent = request_h(
+        port,
+        "POST",
+        "/chat/send",
+        Some(&cookie),
+        "text=before+the+restart",
+        &[("X-Ka-Agent", "1")],
+    );
+    assert_eq!(sent.status, 200);
+    let stream = read_events_until(
+        events,
+        ready,
+        &["\"ev\":\"final_chunk\""],
+        Duration::from_secs(120),
+    );
+    let last_id = stream
+        .lines()
+        .filter_map(|l| l.strip_prefix("id: "))
+        .next_back()
+        .unwrap()
+        .to_string();
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+
+    // The restart. The saved session outlives it; the saved seq does not
+    // name anything the new start holds.
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let (events, ready) = open_events_with(port, &cookie, &format!("Last-Event-ID: {last_id}\r\n"));
+    let stream = read_events_until(
+        events,
+        ready,
+        &["\"text\":\"(missed events)\""],
+        Duration::from_secs(10),
+    );
+    let first_id = stream
+        .lines()
+        .find(|l| l.starts_with("id: "))
+        .unwrap_or("no id line");
+    assert_eq!(
+        first_id, "id: 0",
+        "the stream must open with the notice: {stream}"
+    );
+    assert!(
+        stream.contains("\"text\":\"(missed events)\""),
+        "the stream must say that events were missed: {stream}"
     );
     daemon.child.kill().ok();
     daemon.child.wait().ok();

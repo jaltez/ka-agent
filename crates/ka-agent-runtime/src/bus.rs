@@ -4,7 +4,10 @@
 //!
 //! A ring of the last [`RING`] envelopes backs [`EventBus::subscribe_since`]:
 //! a reconnecting client that names the last seq it saw gets exactly the
-//! gap replayed (older gaps collapse into one `(missed events)` notice).
+//! gap replayed. What the ring no longer holds collapses into one
+//! `(missed events)` notice, and so does a seq from an earlier daemon start:
+//! every start leases a new block of seqs, so one seq never names two
+//! envelopes and a stale one can be told apart.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -49,9 +52,12 @@ impl EventBus {
     }
 
     /// Subscribe plus a replay of everything after `seq`: the ring entries
-    /// with a newer seq, oldest first, and — when `seq` predates the ring —
-    /// one leading `(missed events)` envelope. Subscribe happens before the
-    /// snapshot so nothing between the two is lost.
+    /// with a newer seq, oldest first, and one leading `(missed events)`
+    /// envelope when the client missed more than the ring holds. That is a
+    /// `seq` from before the ring, one from an earlier daemon start (a start
+    /// that has emitted nothing yet holds none of them), or one ahead of
+    /// the newest envelope. Subscribe happens before the snapshot so nothing
+    /// between the two is lost.
     pub fn subscribe_since(
         &self,
         seq: u64,
@@ -60,9 +66,15 @@ impl EventBus {
         let mut replay = Vec::new();
         {
             let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(oldest) = ring.front()
-                && seq + 1 < oldest.seq
-            {
+            let missed = match ring.front() {
+                // Nothing emitted in this start: any seq a client holds is
+                // from an earlier one.
+                None => seq >= 1,
+                Some(oldest) => {
+                    seq + 1 < oldest.seq || ring.back().is_some_and(|newest| seq > newest.seq)
+                }
+            };
+            if missed {
                 replay.push(Arc::new(Envelope::new(
                     SYNTH_SEQ,
                     AgentEvent::Notice {
@@ -171,5 +183,31 @@ mod tests {
         assert_eq!(replay.len(), RING);
         assert_eq!(replay[0].seq, 45);
         assert!(replay.iter().all(|e| e.seq != SYNTH_SEQ));
+    }
+
+    #[test]
+    fn a_start_that_has_emitted_nothing_reports_every_held_seq_as_missed() {
+        let bus = EventBus::new();
+        let (_, replay) = bus.subscribe_since(9);
+        assert_eq!(replay.len(), 1, "the notice alone");
+        assert_eq!(replay[0].seq, SYNTH_SEQ);
+        assert_eq!(
+            replay[0].ev,
+            AgentEvent::Notice {
+                text: "(missed events)".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_seq_ahead_of_the_newest_envelope_gets_the_missed_notice() {
+        let bus = EventBus::new();
+        emit_n(&bus, 5);
+        let (_, replay) = bus.subscribe_since(6);
+        assert_eq!(replay.len(), 1, "the notice alone");
+        assert_eq!(replay[0].seq, SYNTH_SEQ);
+        // At the newest envelope nothing was missed and nothing replays.
+        let (_, replay) = bus.subscribe_since(5);
+        assert!(replay.is_empty());
     }
 }

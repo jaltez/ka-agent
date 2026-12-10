@@ -1259,7 +1259,9 @@ async fn serve_events(
     // stream; remember the last replayed seq and skip it live.
     let mut last_sent = replay.last().map_or(0, |env| env.seq);
     for env in replay {
-        if !visible(&env) {
+        // The `(missed events)` notice (seq 0) has no source: every stream
+        // gets it, as in the live loop below.
+        if env.seq != 0 && !visible(&env) {
             continue;
         }
         if write_sse(&mut socket, &env).await.is_err() {

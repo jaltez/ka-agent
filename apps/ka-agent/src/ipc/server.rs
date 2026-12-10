@@ -146,6 +146,12 @@ const MAX_REQUEST: u64 = 8 * 1024;
 /// Per-line ceiling on an attach stream (a pasted message fits).
 const MAX_ATTACH_LINE: u64 = 64 * 1024;
 
+/// Lines one attach client may have waiting for it. A client that stops
+/// reading fills this, then its forwarder waits instead of queueing, and the
+/// bus reports the overflow as `(missed N events)` once the client reads
+/// again. Nothing grows in the daemon while a client is silent.
+const MAX_ATTACH_QUEUE: usize = 256;
+
 /// Read one `\n`-terminated line of at most `max` bytes. `Ok(None)` on EOF
 /// or an over-long line (the caller closes the connection).
 async fn read_bounded_line<R>(r: &mut R, max: u64) -> std::io::Result<Option<String>>
@@ -297,7 +303,9 @@ pub(crate) async fn serve_admin(stream: IpcStream, ctx: AdminCtx) -> std::io::Re
 /// server sends `hello`, then (when `since` names the last seq the client
 /// saw) the replayed gap, then every live envelope — one JSON line each,
 /// `seq` included. The client sends `say` lines that go through the shared
-/// command router exactly like a channel message.
+/// command router exactly like a channel message. A client that stops
+/// reading is lagged, not buffered: it gets `(missed N events)` when it
+/// reads again (`MAX_ATTACH_QUEUE`).
 async fn serve_attach(
     mut reader: tokio::io::BufReader<IpcRead>,
     mut w: IpcWrite,
@@ -313,7 +321,7 @@ async fn serve_attach(
     } else {
         (ctx.bus.subscribe(), Vec::new())
     };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(MAX_ATTACH_QUEUE);
     let writer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
@@ -321,12 +329,13 @@ async fn serve_attach(
             }
         }
     });
-    let send = |tx: &tokio::sync::mpsc::UnboundedSender<String>, ev: &Envelope| -> bool {
+    /// Queue one envelope for the writer; `false` once the writer is gone.
+    async fn send(tx: &tokio::sync::mpsc::Sender<String>, ev: &Envelope) -> bool {
         match serde_json::to_string(ev) {
-            Ok(json) => tx.send(format!("{json}\n")).is_ok(),
+            Ok(json) => tx.send(format!("{json}\n")).await.is_ok(),
             Err(_) => true,
         }
-    };
+    }
     match ctx
         .runtime
         .status_report_for(&ka_agent_core::Principal::operator())
@@ -340,7 +349,8 @@ async fn serve_attach(
                         report: Box::new(report),
                     },
                 ),
-            );
+            )
+            .await;
         }
         Err(e) => {
             send(
@@ -353,14 +363,15 @@ async fn serve_attach(
                         retryable: false,
                     },
                 ),
-            );
+            )
+            .await;
         }
     }
     // Events that raced the snapshot ride both the replay and the live
     // stream; remember the last replayed seq and skip it live.
     let mut last_sent = replay.last().map_or(0, |env| env.seq);
     for env in replay {
-        if !send(&tx, &env) {
+        if !send(&tx, &env).await {
             break;
         }
     }
@@ -381,7 +392,7 @@ async fn serve_attach(
                 )),
                 Err(RecvError::Closed) => break,
             };
-            if !send(&fwd_tx, &ev) {
+            if !send(&fwd_tx, &ev).await {
                 break;
             }
         }
@@ -409,7 +420,8 @@ async fn serve_attach(
                             report: Box::new(report),
                         },
                     ),
-                );
+                )
+                .await;
             }
             continue;
         }
@@ -425,7 +437,7 @@ async fn serve_attach(
         }
         match ka_agent_channels::commands::route(&ctx.runtime, "console", text).await {
             ka_agent_channels::commands::Outcome::Reply(r) => {
-                send(&tx, &Envelope::new(0, AgentEvent::Reply { text: r }));
+                send(&tx, &Envelope::new(0, AgentEvent::Reply { text: r })).await;
             }
             ka_agent_channels::commands::Outcome::Silent => {}
             ka_agent_channels::commands::Outcome::NotACommand => {
@@ -447,7 +459,8 @@ async fn serve_attach(
                                 retryable: false,
                             },
                         ),
-                    );
+                    )
+                    .await;
                 }
             }
         }
