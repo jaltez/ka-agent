@@ -25,6 +25,21 @@ pub fn plain_command(cmd: &str) -> bool {
     !c.is_empty() && !c.chars().any(|ch| NOT_PLAIN.contains(&ch))
 }
 
+/// The bash command a permission question names, as the engine phrases it:
+/// `run `<command>`?` (guarded/accept-edits) or `plan mode: run
+/// `<command>`? (build with /build)` (plan). The question carries the full
+/// command; the call summary (`last_call`) is capped at 48 chars, so a long
+/// command must key on this or the rule truncates into an over-broad prefix.
+pub fn bash_command_in_question(question: &str) -> Option<&str> {
+    let q = question.trim_end();
+    let rest = q
+        .strip_prefix("run `")
+        .or_else(|| q.strip_prefix("plan mode: run `"))?;
+    let end = rest.rfind("`?")?;
+    let cmd = &rest[..end];
+    (!cmd.trim().is_empty()).then_some(cmd)
+}
+
 /// Whether `cmd` extends the plain prefix `prefix` with more arguments
 /// (Codex `prefix_rule` semantics: the command starts with these words).
 fn prefix_matches(prefix: &str, cmd: &str) -> bool {
@@ -80,6 +95,9 @@ impl RuleShape {
     ) -> RuleShape {
         if let Some((tool, cmd)) = last_call {
             if tool == "bash" {
+                // The question carries the full command; the summary is
+                // engine-capped and may be truncated.
+                let cmd = bash_command_in_question(question).unwrap_or(cmd);
                 let cmd = cmd.trim();
                 // Plain command → prefix rule; compound → the exact
                 // command key (a `Tool { "bash" }` shape does not exist,
@@ -115,6 +133,15 @@ impl RuleShape {
         detail: Option<&str>,
         last_call: Option<(&str, &str)>,
     ) -> bool {
+        // The engine caps the call summary; the question carries the full
+        // bash command, exactly as `for_ask` keys it.
+        let last_call = last_call.map(|(tool, cmd)| {
+            if tool == "bash" {
+                ("bash", bash_command_in_question(question).unwrap_or(cmd))
+            } else {
+                (tool, cmd)
+            }
+        });
         match self {
             RuleShape::AskKey {
                 question: q,
@@ -465,5 +492,44 @@ mod tests {
             .is_err()
         );
         assert!(RuleShape::Tool { name: " ".into() }.validate().is_err());
+    }
+
+    #[test]
+    fn a_truncated_call_summary_keys_the_full_question_command() {
+        let long = "touch /var/folders/h1/3fttc54x7z3g2knkcdc1ckch0000gn/T/ws/one";
+        let question = format!("run `{long}`?");
+        // The engine caps the call summary at 48 chars; the full command is
+        // in the question.
+        let summary: String = long.chars().take(48).collect();
+        let shape = RuleShape::for_ask(&question, None, Some(("bash", &summary)));
+        assert_eq!(
+            shape,
+            RuleShape::Command {
+                prefix: long.to_string()
+            }
+        );
+        assert!(
+            shape.matches(&question, None, Some(("bash", long))),
+            "the full command must match its own rule"
+        );
+        let other = "touch /var/folders/h1/3fttc54x7z3g2knkcdc1ckch";
+        assert!(
+            !shape.matches(&format!("run `{other}`?"), None, Some(("bash", other))),
+            "a different command sharing the truncated prefix must not match"
+        );
+        // At ask time the runtime passes the same capped summary; the
+        // question must still make the rule hit.
+        assert!(
+            shape.matches(&question, None, Some(("bash", &summary))),
+            "the ask's capped summary must match through the question"
+        );
+        // Plan mode decorates the same question.
+        let plan = format!("plan mode: run `{long}`? (build with /build)");
+        assert_eq!(
+            RuleShape::for_ask(&plan, None, Some(("bash", &summary))),
+            RuleShape::Command {
+                prefix: long.to_string()
+            }
+        );
     }
 }
