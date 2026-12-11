@@ -200,7 +200,21 @@ fn wait_until(f: impl Fn() -> bool, timeout: Duration, what: &str, transcript: &
 #[test]
 fn queue_edit_reorder_and_jump() {
     let root = temp_root("reorder");
-    let sc = long_turn(&root, "long.json");
+    // A trailing pause keeps the promoted turn live after "finished", so
+    // the drain cannot consume the new head before the final listing.
+    let sc = scenario_file(
+        &root,
+        "long.json",
+        r#"{
+            "steps": [
+                {"text": "working"},
+                {"sleep_ms": 30000},
+                {"text": "finished"},
+                {"sleep_ms": 30000}
+            ],
+            "stop": "done", "cost_usd": 0.0, "tokens": 1
+        }"#,
+    );
     let data = root.join("data");
     let mut chat = spawn_chat_cfg(&root, &sc, "busy_messages = \"queue\"\n");
     chat.expect("local session", Duration::from_secs(60));

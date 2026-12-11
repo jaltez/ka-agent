@@ -51,7 +51,9 @@ fn spawn_chat_mode(root: &std::path::Path, scenario: &std::path::Path, mode: &st
         .env_remove("KA_MODEL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(root.join("chat.stderr")).unwrap(),
+        ))
         .spawn()
         .unwrap();
     let rx = {
@@ -98,7 +100,9 @@ fn spawn_chat_cfg(root: &std::path::Path, scenario: &std::path::Path, extra: &st
         .env_remove("KA_MODEL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(root.join("chat.stderr")).unwrap(),
+        ))
         .spawn()
         .unwrap();
     let rx = {
@@ -301,15 +305,18 @@ fn turn_finished_hook_receives_the_envelope() {
     chat.send("run the hook");
     chat.expect("hooked", Duration::from_secs(60));
     chat.expect("turn done", Duration::from_secs(10));
-    // The hook runs out of band; give it a moment.
-    for _ in 0..50 {
+    // The hook runs out of band; a loaded runner may take a while.
+    for _ in 0..300 {
         if out.exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     let body = std::fs::read_to_string(&out).unwrap_or_default();
-    assert!(body.contains("\"ev\":\"turn_finished\""), "{body}");
+    if !body.contains("\"ev\":\"turn_finished\"") {
+        let log = std::fs::read_to_string(root.join("chat.stderr")).unwrap_or_default();
+        panic!("hook envelope missing (body {body:?}):\n{log}");
+    }
     chat.send("/quit");
     std::fs::remove_dir_all(&root).ok();
 }
@@ -554,7 +561,9 @@ fn engine_cannot_write_ka_agents_own_config() {
         .env("KA_AGENT_DATA_DIR", &data)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(root.join("chat.stderr")).unwrap(),
+        ))
         .spawn()
         .unwrap();
     let mut chat = Chat::from_child(child);
