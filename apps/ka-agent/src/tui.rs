@@ -586,7 +586,7 @@ fn compose(screen: &mut Screen, editor: &Editor, quit_armed: bool, area: Rect) -
 #[derive(Debug)]
 enum Overlay {
     Palette { at: usize },
-    Panel(Panel),
+    Panel(Box<Panel>),
 }
 
 /// One operator panel: its rows, its selectable items and the keys it takes.
@@ -600,8 +600,47 @@ struct Panel {
     at: usize,
     /// First read-only line shown; ↑/↓ scroll a panel with no items.
     offset: usize,
+    /// The models panel's cycle lists (mode and effort).
+    choices: Option<Choices>,
+    /// The snooze prompt's text while it is open.
+    prompt: Option<String>,
     footer: String,
     error: Option<String>,
+}
+
+/// The models panel's cycle lists and current values.
+#[derive(Debug, Clone)]
+struct Choices {
+    modes: Vec<String>,
+    mode: String,
+    efforts: Vec<String>,
+    effort: Option<String>,
+}
+
+/// The next mode in the panel's cycle (wrapping), or the first when the
+/// current one is not in the list.
+fn next_mode(choices: &Choices) -> String {
+    if choices.modes.is_empty() {
+        return choices.mode.clone();
+    }
+    match choices.modes.iter().position(|m| *m == choices.mode) {
+        Some(i) => choices.modes[(i + 1) % choices.modes.len()].clone(),
+        None => choices.modes[0].clone(),
+    }
+}
+
+/// The next effort in the panel's cycle; after the last level it clears
+/// back to the model's own default (`""`).
+fn next_effort(choices: &Choices) -> String {
+    let current = choices.effort.clone().unwrap_or_default();
+    if choices.efforts.is_empty() {
+        return current;
+    }
+    match choices.efforts.iter().position(|e| *e == current) {
+        Some(i) if i + 1 < choices.efforts.len() => choices.efforts[i + 1].clone(),
+        Some(_) => String::new(),
+        None => choices.efforts[0].clone(),
+    }
 }
 
 /// One selectable row: the operation id, the row as shown, and what the
@@ -677,14 +716,18 @@ fn open_panel(paths: &Paths, kind: PanelKind) -> Panel {
         PanelKind::Tasks => (
             "tasks",
             "tasks",
-            "↑↓ select · p pause/resume · t run now · x remove · r refresh · Esc palette · q close",
+            "↑↓ select · p pause/resume · t run now · s snooze · x remove · r refresh · Esc palette · q close",
         ),
         PanelKind::Memory => (
             "memory",
             "memory",
             "↑↓ select · y accept · n reject · x forget · u undo · r refresh · Esc palette · q close",
         ),
-        PanelKind::Models => ("models", "model", "r refresh · Esc palette · q close"),
+        PanelKind::Models => (
+            "models",
+            "model",
+            "m mode · e effort · r refresh · Esc palette · q close",
+        ),
         PanelKind::Logs => (
             "logs",
             "logs",
@@ -708,6 +751,8 @@ fn open_panel(paths: &Paths, kind: PanelKind) -> Panel {
         items: Vec::new(),
         at: 0,
         offset: 0,
+        choices: None,
+        prompt: None,
         footer: footer.into(),
         error: None,
     };
@@ -730,6 +775,7 @@ fn fill_panel(panel: &mut Panel, v: &serde_json::Value) {
         return;
     }
     panel.offset = 0;
+    panel.choices = None;
     match panel.kind {
         PanelKind::Status => {
             let r = &v["report"];
@@ -930,6 +976,24 @@ fn fill_panel(panel: &mut Panel, v: &serde_json::Value) {
                 ),
                 format!("persona    {first}"),
             ];
+            panel.choices = Some(Choices {
+                modes: m["modes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|x| x["name"].as_str().map(str::to_string))
+                    .collect(),
+                mode: m["mode"].as_str().unwrap_or("").to_string(),
+                efforts: m["efforts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                effort: m["effort"].as_str().map(str::to_string),
+            });
         }
         PanelKind::Logs => {
             let logs = &v["logs"];
@@ -1035,7 +1099,29 @@ fn panel_key(paths: &Paths, panel: &mut Panel, key: &Key) {
         }
         Key::Char('y') => decide(paths, item.as_ref(), "y"),
         Key::Char('n') => decide(paths, item.as_ref(), "n"),
-        Key::Char('s') => decide(paths, item.as_ref(), "session"),
+        Key::Char('s') => match item.as_ref().map(|i| i.action) {
+            Some(ItemAction::TaskReminder) => {
+                panel.prompt = Some(String::new());
+                false
+            }
+            _ => decide(paths, item.as_ref(), "session"),
+        },
+        Key::Char('m') => match &panel.choices {
+            Some(choices) => {
+                let next = next_mode(choices);
+                let _ = panel_request(paths, &json!({ "op": "model_mode", "mode": next }));
+                true
+            }
+            None => false,
+        },
+        Key::Char('e') => match &panel.choices {
+            Some(choices) => {
+                let next = next_effort(choices);
+                let _ = panel_request(paths, &json!({ "op": "model_effort", "level": next }));
+                true
+            }
+            None => false,
+        },
         Key::Char('x') => remove_item(paths, item.as_ref()),
         Key::Char('p') => pause_item(paths, item.as_ref()),
         Key::Char('t') => run_item(paths, item.as_ref()),
@@ -1045,6 +1131,32 @@ fn panel_key(paths: &Paths, panel: &mut Panel, key: &Key) {
         let kind = panel.kind;
         *panel = open_panel(paths, kind);
     }
+}
+
+/// Submit the open snooze prompt: `task_snooze` for the selected reminder,
+/// then the panel is the host's again (a refusal shows in its error row).
+fn submit_snooze(paths: &Paths, panel: &mut Panel) {
+    let Some(when) = panel.prompt.take() else {
+        return;
+    };
+    let Some(item) = panel.items.get(panel.at).cloned() else {
+        return;
+    };
+    let reply = panel_request(
+        paths,
+        &json!({ "op": "task_snooze", "id": item.id.as_str(), "when": when }),
+    );
+    let kind = panel.kind;
+    let mut fresh = open_panel(paths, kind);
+    if let Ok(v) = reply
+        && v["ok"] != json!(true)
+    {
+        fresh.error = Some(match v["error"].as_str() {
+            Some(e) => e.to_string(),
+            None => format!("snooze: {}", v["outcome"].as_str().unwrap_or("not applied")),
+        });
+    }
+    *panel = fresh;
 }
 
 /// The y/n/s keys: an approval decision, or a memory review decision.
@@ -1142,7 +1254,7 @@ fn run_item(paths: &Paths, item: Option<&PanelItem>) -> bool {
 
 /// Paint the overlay over the whole frame: the chat is modal while a panel
 /// is open, so every cell is rewritten. Returns the cursor's row.
-fn draw_overlay(buffer: &mut Buffer, area: Rect, overlay: &Overlay) -> u16 {
+fn draw_overlay(buffer: &mut Buffer, area: Rect, overlay: &Overlay) -> Position {
     buffer.reset();
     let right = area.right();
     let mut y = area.y;
@@ -1152,7 +1264,7 @@ fn draw_overlay(buffer: &mut Buffer, area: Rect, overlay: &Overlay) -> u16 {
             *y += 1;
         }
     };
-    let cursor = match overlay {
+    match overlay {
         Overlay::Palette { at } => {
             line(buffer, &mut y, &[(String::from("operator panels"), bold())]);
             line(buffer, &mut y, &[(String::new(), dim())]);
@@ -1170,7 +1282,7 @@ fn draw_overlay(buffer: &mut Buffer, area: Rect, overlay: &Overlay) -> u16 {
                 &mut y,
                 &[(String::from("↑↓ move · Enter open · q close"), dim())],
             );
-            area.y + 2 + *at as u16
+            Position::new(0, area.y + 2 + *at as u16)
         }
         Overlay::Panel(panel) => {
             line(buffer, &mut y, &[(panel.title.clone(), bold())]);
@@ -1192,19 +1304,48 @@ fn draw_overlay(buffer: &mut Buffer, area: Rect, overlay: &Overlay) -> u16 {
             for row in panel.lines.iter().skip(panel.offset) {
                 line(buffer, &mut y, &[(row.clone(), Style::new())]);
             }
-            if area.height > 0 {
-                draw_row(
-                    buffer,
-                    area.x,
-                    area.bottom() - 1,
-                    right,
-                    &[(panel.footer.clone(), dim())],
-                );
+            if area.height == 0 {
+                return Position::new(0, area.y);
             }
-            area.y + 1 + panel.at as u16
+            match &panel.prompt {
+                Some(text) => {
+                    let row = area.bottom().saturating_sub(2);
+                    if area.height >= 2 {
+                        draw_row(
+                            buffer,
+                            area.x,
+                            row,
+                            right,
+                            &[(format!("snooze when › {text}"), Style::new())],
+                        );
+                    }
+                    draw_row(
+                        buffer,
+                        area.x,
+                        area.bottom() - 1,
+                        right,
+                        &[(String::from("Enter snooze · Esc cancel"), dim())],
+                    );
+                    let prefix: usize = "snooze when › ".chars().map(columns).sum();
+                    let typed: usize = text.chars().map(columns).sum();
+                    Position::new(((prefix + typed) as u16).min(right.saturating_sub(1)), row)
+                }
+                None => {
+                    draw_row(
+                        buffer,
+                        area.x,
+                        area.bottom() - 1,
+                        right,
+                        &[(panel.footer.clone(), dim())],
+                    );
+                    Position::new(
+                        0,
+                        (area.y + 1 + panel.at as u16).min(area.bottom().saturating_sub(1)),
+                    )
+                }
+            }
         }
-    };
-    cursor.min(area.bottom().saturating_sub(1))
+    }
 }
 
 /// Paint one frame.
@@ -1260,8 +1401,8 @@ fn draw(
     }
     if let Some(overlay) = overlay {
         let area = frame.area();
-        let cursor_y = draw_overlay(frame.buffer_mut(), area, overlay);
-        frame.set_cursor_position(Position::new(0, cursor_y));
+        let position = draw_overlay(frame.buffer_mut(), area, overlay);
+        frame.set_cursor_position(position);
         return;
     }
     frame.set_cursor_position(place.cursor);
@@ -1430,7 +1571,7 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
                         && let Some(Overlay::Panel(panel)) = &mut overlay
                     {
                         let kind = panel.kind;
-                        *panel = open_panel(&paths, kind);
+                        **panel = open_panel(&paths, kind);
                     }
                     // A bell and a desktop notification go out between
                     // frames, on their own.
@@ -1469,16 +1610,41 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
                                     }
                                 }
                                 Key::Enter => {
-                                    next = Some(Overlay::Panel(open_panel(&paths, PANELS[*at].1)));
+                                    next = Some(Overlay::Panel(Box::new(open_panel(
+                                        &paths,
+                                        PANELS[*at].1,
+                                    ))));
                                 }
                                 Key::Esc | Key::Char('q') | Key::Interrupt => close = true,
                                 _ => {}
                             },
-                            Overlay::Panel(panel) => match &key {
-                                Key::Esc => next = Some(Overlay::Palette { at: 0 }),
-                                Key::Char('q') | Key::Interrupt => close = true,
-                                other => panel_key(&paths, panel, other),
-                            },
+                            Overlay::Panel(panel) => {
+                                if panel.prompt.is_some() {
+                                    // The prompt owns the text keys; only
+                                    // Enter, Esc and editing leave it.
+                                    match &key {
+                                        Key::Enter => submit_snooze(&paths, panel.as_mut()),
+                                        Key::Esc | Key::Interrupt => panel.prompt = None,
+                                        Key::Backspace => {
+                                            if let Some(text) = &mut panel.prompt {
+                                                text.pop();
+                                            }
+                                        }
+                                        Key::Char(c) => {
+                                            if let Some(text) = &mut panel.prompt {
+                                                text.push(*c);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    match &key {
+                                        Key::Esc => next = Some(Overlay::Palette { at: 0 }),
+                                        Key::Char('q') | Key::Interrupt => close = true,
+                                        other => panel_key(&paths, panel.as_mut(), other),
+                                    }
+                                }
+                            }
                         }
                     }
                     if close {
@@ -1694,7 +1860,7 @@ mod tests {
     #[test]
     fn a_panel_shows_its_items_lines_and_footer() {
         let (mut screen, editor) = fresh();
-        let overlay = Overlay::Panel(Panel {
+        let overlay = Overlay::Panel(Box::new(Panel {
             kind: PanelKind::Approvals,
             title: "approvals".into(),
             lines: vec!["nothing waiting".into()],
@@ -1706,9 +1872,11 @@ mod tests {
             }],
             at: 0,
             offset: 0,
+            choices: None,
+            prompt: None,
             footer: "y allow · n deny".into(),
             error: None,
-        });
+        }));
         let (rows, _, _) = frame_with(40, 6, &mut screen, &editor, false, Some(&overlay));
         assert_eq!(rows[0], "approvals", "{rows:?}");
         assert_eq!(rows[1], "deploy the site?", "{rows:?}");
@@ -1725,6 +1893,8 @@ mod tests {
             items: Vec::new(),
             at: 0,
             offset: 0,
+            choices: None,
+            prompt: None,
             footer: String::new(),
             error: None,
         };
@@ -1737,6 +1907,8 @@ mod tests {
             items: Vec::new(),
             at: 0,
             offset: 0,
+            choices: None,
+            prompt: None,
             footer: String::new(),
             error: None,
         };
@@ -1753,6 +1925,8 @@ mod tests {
             items: Vec::new(),
             at: 0,
             offset: 0,
+            choices: None,
+            prompt: None,
             footer: String::new(),
             error: None,
         }
@@ -1805,6 +1979,45 @@ mod tests {
         assert!(panel.lines[0].contains("zai/glm"), "{panel:?}");
         assert!(panel.lines[4].contains('1'), "{panel:?}");
         assert!(panel.lines[5].contains("# Ka"), "{panel:?}");
+    }
+
+    /// The models panel's lists, for a cycle test.
+    fn choices(mode: &str, effort: Option<&str>) -> Choices {
+        Choices {
+            modes: vec!["ask".into(), "allow".into(), "readonly".into()],
+            mode: mode.into(),
+            efforts: vec!["off".into(), "low".into()],
+            effort: effort.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_mode_and_effort_cycles_wrap() {
+        assert_eq!(next_mode(&choices("allow", None)), "readonly");
+        assert_eq!(next_mode(&choices("readonly", None)), "ask");
+        // A mode outside the list (a legacy spelling) starts the cycle.
+        assert_eq!(next_mode(&choices("guarded", None)), "ask");
+        assert_eq!(next_effort(&choices("ask", None)), "off");
+        assert_eq!(next_effort(&choices("ask", Some("off"))), "low");
+        // After the last level it clears to the model's own default.
+        assert_eq!(next_effort(&choices("ask", Some("low"))), "");
+    }
+
+    #[test]
+    fn the_snooze_prompt_takes_the_bottom_rows() {
+        let (mut screen, editor) = fresh();
+        let mut panel = empty(PanelKind::Tasks);
+        panel.items = vec![PanelItem {
+            id: "task_1".into(),
+            row: "reminder  in 30m  call the bank".into(),
+            action: ItemAction::TaskReminder,
+            paused: false,
+        }];
+        panel.prompt = Some("10m".into());
+        let overlay = Overlay::Panel(Box::new(panel));
+        let (rows, _, _) = frame_with(40, 6, &mut screen, &editor, false, Some(&overlay));
+        assert_eq!(rows[4], "snooze when › 10m", "{rows:?}");
+        assert_eq!(rows[5], "Enter snooze · Esc cancel", "{rows:?}");
     }
 
     #[test]

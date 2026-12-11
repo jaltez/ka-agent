@@ -709,6 +709,21 @@ fn full_screen_client_completes_searches_the_history_and_edits_outside() {
 /// Ctrl-P: the operator panels, from any point in the full-screen client.
 const CTRL_P: &str = "\u{10}";
 
+/// One admin request to the TUI's own local host.
+fn admin(root: &std::path::Path, req: serde_json::Value) -> serde_json::Value {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let sock = root.join("data/admin.sock");
+    let mut stream = UnixStream::connect(&sock).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(format!("{req}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
 /// The operator panels over the local host the TUI starts: the palette, the
 /// status report, and the queue panel - the same operations the daemon and
 /// the web panel serve.
@@ -719,6 +734,12 @@ fn the_operator_panels_read_the_host() {
     tui.wait_for("the prompt", Duration::from_secs(10), |read| {
         read.contains("»")
     });
+    // A reminder for the tasks panel (the local host serves the socket).
+    let added = admin(
+        &root,
+        serde_json::json!({"op": "task_add", "kind": "reminder", "args": "30m call the bank"}),
+    );
+    assert_eq!(added["ok"], true, "{added}");
     tui.keys(CTRL_P);
     tui.wait_for("the palette", Duration::from_secs(5), |read| {
         read.contains("operator panels")
@@ -752,6 +773,15 @@ fn the_operator_panels_read_the_host() {
     tui.wait_for("the tasks panel", Duration::from_secs(5), |read| {
         read.contains("p pause/resume")
     });
+    // The reminder's snooze prompt: type a time, submit, back to the panel.
+    tui.keys("s");
+    // The prompt's own footer is the contiguous marker (its text row is
+    // written as runs split by the cells that did not change).
+    tui.wait_for("the snooze prompt", Duration::from_secs(5), |read| {
+        read.contains("Enter snooze")
+    });
+    tui.keys("10m");
+    tui.keys(ENTER);
     tui.keys("\u{1b}");
     tui.keys("\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B"); // -> memory
     tui.keys(ENTER);
@@ -764,6 +794,16 @@ fn the_operator_panels_read_the_host() {
     tui.wait_for("the logs panel", Duration::from_secs(5), |read| {
         read.contains("daemon.log")
     });
+    // The models panel cycles the mode and the effort.
+    tui.keys("\u{1b}");
+    tui.keys("\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B"); // -> models
+    tui.keys(ENTER);
+    tui.wait_for("the models panel", Duration::from_secs(5), |read| {
+        read.contains("m mode · e effort")
+    });
+    tui.keys("m");
+    tui.keys("e");
+    tui.keys("\u{1b}");
     tui.keys("q");
     tui.keys("/quit\r");
     let (status, read) = tui.finish();

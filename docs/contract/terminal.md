@@ -131,7 +131,11 @@ inline client's parts instead of copying them.
   a memory candidate), `x` removes/cancels/forgets the selected row, `p`
   pauses or resumes a cron or trigger, `t` runs one now, `c` clears the
   queue and `u` undoes the last memory commit; Esc returns to the palette
-  and `q` closes. An open panel follows its own events (an approval, the
+  and `q` closes. On a reminder, `s` opens the snooze prompt: type a time in
+  the `/remind` grammar (`30m`, `18:30`, `tomorrow 9am`), Enter submits and
+  Esc cancels. The models panel cycles the mode with `m` and the effort
+  with `e` (after the last level the effort returns to the model's own
+  default). An open panel follows its own events (an approval, the
   queue depth, a reminder, a memory proposal) without a key. Each fetch is
   synchronous with the endpoint's 3 s cap; with no daemon running, the
   TUI's own local host serves the same socket.
