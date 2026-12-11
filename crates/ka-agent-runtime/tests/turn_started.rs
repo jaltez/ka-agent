@@ -172,6 +172,14 @@ async fn one_turn_started_per_live_turn() {
         rt.stop_idle_worker_for(&op()).await,
         "the first worker stops while idle"
     );
+    // The close settles asynchronously (live state cleared, notice
+    // emitted); a message sent before it lands is an interruption, not the
+    // documented restart of the next message.
+    wait_until("the stopped worker's close notice", &rec, |evs| {
+        evs.iter()
+            .any(|e| matches!(e, AgentEvent::Note { text } if text.contains("worker stopped")))
+    })
+    .await;
 
     // The router resolves every source to a user: link this one (an
     // unlinked sender is refused silently, as on the channels).
