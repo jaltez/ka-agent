@@ -147,6 +147,7 @@ fn launcher_candidates(url: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// WSL exposes the kernel string `microsoft` (or sets WSL_DISTRO_NAME).
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn is_wsl() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some()
         || std::fs::read_to_string("/proc/version")

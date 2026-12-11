@@ -11,10 +11,6 @@ name = "ka-agent"
 path = "src/main.rs"
 
 [dependencies]
-# The inline terminal client's raw mode (termios), stdin polling for the
-# ESC pause, and the stdio descriptors. That client draws by itself; only
-# the full-screen client (`ka-agent tui`) uses a framework.
-rustix = { version = "1", features = ["termios", "stdio", "event"] }
 # The full-screen client (`ka-agent tui`): styled text, the screen buffer
 # and the terminal, from ratatui's core crates rather than its facade,
 # whose backend pulls in a second crossterm major.
@@ -49,6 +45,12 @@ jiff = { workspace = true }
 rpassword = { workspace = true }
 toml_edit = { workspace = true }
 terminal_size = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# The inline terminal client's raw mode (termios), stdin polling for the
+# ESC pause, and the stdio descriptors. That client draws by itself; only
+# the full-screen client (`ka-agent tui`) uses a framework.
+rustix = { version = "1", features = ["termios", "stdio", "event"] }
 
 [lints]
 workspace = true

@@ -312,6 +312,7 @@ pub(crate) enum Command {
         no_open: bool,
     },
     /// Open the web panel in its own app window (no browser chrome).
+    #[command(hide = true)]
     Desktop {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -1067,5 +1068,5 @@ pub(crate) enum SkillsAction {
 const ADVANCED_HELP: &str = "\
 More commands: notify hooks persona usage memory watch mcp import logs briefing
                run restart pair models key secret identity grant plugin
-               skills backup restore transcript export purge completions
+               skills backup restore transcript export purge completions desktop
                — `ka-agent <command> --help`";
