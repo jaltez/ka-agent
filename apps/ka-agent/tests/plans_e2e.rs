@@ -35,7 +35,7 @@ fn spawn_chat(root: &std::path::Path, scenario: &std::path::Path) -> Chat {
     std::fs::write(
         &cfg,
         format!(
-            "workspace = {:?}\nmode = \"guarded\"\napproval_ttl_secs = 300\nturn_grace_secs = 5\n",
+            "workspace = {:?}\nmode = \"guarded\"\napproval_ttl_secs = 300\nturn_grace_secs = 5\nbusy_messages = \"queue\"\n",
             ws.display().to_string()
         ),
     )

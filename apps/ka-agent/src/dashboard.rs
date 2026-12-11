@@ -186,7 +186,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_binary_spawns() {
-        assert!(try_spawn("/bin/true", &[]));
+        assert!(try_spawn("/usr/bin/true", &[]));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
