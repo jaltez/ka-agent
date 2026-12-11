@@ -12,7 +12,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn temp_root(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ka-agent-ops-{tag}-{}", std::process::id()));
+    // Short: the admin socket under `data/` must fit macOS's sun_path.
+    let tag: String = tag.chars().take(12).collect();
+    let dir = std::env::temp_dir().join(format!("ka-ops-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

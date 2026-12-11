@@ -285,9 +285,10 @@ async fn an_ask_with_its_own_options_is_answered_by_them() {
         "only the ask with its own options was pending"
     );
     assert_eq!(expired[0].as_str(), second, "the wrong approval expired");
-    let line = s
-        .answer_for("ask_2")
-        .unwrap_or_else(|| panic!("the expiry never reached the worker: {}", s.answers()));
+    let line = wait_for("the expiry answer to reach the worker", || {
+        s.answer_for("ask_2")
+    })
+    .await;
     assert!(line.contains(r#""choice":3"#), "not the decline: {line}");
     wait_for("the second turn to settle", idle).await;
 

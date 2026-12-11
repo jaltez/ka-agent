@@ -629,6 +629,8 @@ fn always_command_rule_stops_second_ask() {
     chat.send("/rules");
     chat.expect("durable rules", Duration::from_secs(30));
     chat.send("/quit");
+    // The CLI opens the same store: wait for the chat process to release it.
+    drop(chat);
     let out = Command::new(env!("CARGO_BIN_EXE_ka-agent"))
         .arg("grant")
         .arg("rule")
@@ -638,7 +640,8 @@ fn always_command_rule_stops_second_ask() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("would answer it"), "{text}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("would answer it"), "{text}\nstderr: {err}");
     std::fs::remove_dir_all(&root).ok();
 }
 

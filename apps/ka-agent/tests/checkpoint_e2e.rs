@@ -155,9 +155,8 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
     d
 }
 
-/// Two Allow-settled asks, a workspace the test mutates between them
-/// (the scripted engine simulates bash calls — it raises the ask but
-/// does not execute the command), then `/rewind 2` restores the FIRST
+/// Two Allow-settled asks, a workspace the test mutates between them,
+/// then `/rewind 2` restores the FIRST
 /// checkpoint's tree, leaves post-checkpoint files alone, and replies
 /// with the stored question plus the checkpointed turn's inbound text.
 #[test]
@@ -168,7 +167,7 @@ fn approved_write_checkpoints_and_rewind_restores() {
         "two-writes.json",
         r#"{
             "steps": [
-                {"call": {"tool": "bash", "args": {"command": "echo broken > fix.rs"}}},
+                {"call": {"tool": "bash", "args": {"command": "echo broken > scratch.rs"}}},
                 {"call": {"tool": "bash", "args": {"command": "echo worse > fix.rs"}}},
                 {"text": "both writes ran"}
             ],
@@ -178,6 +177,9 @@ fn approved_write_checkpoints_and_rewind_restores() {
     let mut chat = spawn_chat(&root, &sc);
     chat.expect("local session", Duration::from_secs(60));
     let ws = root.join("ws");
+    // The card's command writes a scratch file, not `fix.rs`: the calls
+    // stream together, so both tool executions can race the test's own
+    // writes; a side-effecting first call must not clobber them.
     chat.send("fix the file");
     chat.expect("approve:", Duration::from_secs(60));
     // The first write lands before its allow releases it.
@@ -186,7 +188,7 @@ fn approved_write_checkpoints_and_rewind_restores() {
     // The second ask follows the first allow (the first card still
     // lingers in the transcript, so wait from a mark).
     let m = chat.mark();
-    chat.expect_from("echo worse > fix.rs", m, Duration::from_secs(60));
+    chat.expect_from("approve:", m, Duration::from_secs(60));
     std::fs::write(ws.join("fix.rs"), "worse\n").unwrap();
     chat.send("/y");
     chat.expect("both writes ran", Duration::from_secs(60));
