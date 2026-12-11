@@ -411,6 +411,18 @@ fn update_downloads_verifies_and_swaps() {
         "target swapped: {}",
         std::fs::read_to_string(&target).unwrap()
     );
+
+    // The positional version form is what the daemon's `/update` spawns;
+    // a regression to `--version` fails clap with a usage error.
+    let (ok, text) = run(&good_api, &["update", "run", "9.9.9"]);
+    assert!(ok, "a pinned version parses and installs: {text}");
+    assert!(
+        std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("i am the update"),
+        "target swapped by the pinned run: {}",
+        std::fs::read_to_string(&target).unwrap()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

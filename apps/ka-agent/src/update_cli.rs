@@ -72,6 +72,25 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// The argv the daemon hands its own binary to install `version`: the
+/// CLI's `update run [VERSION]` shape. The version is positional; a
+/// `--version` flag does not exist on that subcommand (it is the binary's
+/// own version flag), so passing one is a clap usage error the operator
+/// would see instead of an update.
+fn install_args(latest: &str) -> [String; 3] {
+    ["update".to_string(), "run".to_string(), latest.to_string()]
+}
+
+/// The reason from a child's output: its first non-empty line. clap puts
+/// the error there and the generic "For more information" hint last, so
+/// taking the last line reported the help hint instead of the cause.
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
 /// The release to move to: the pinned `--version`, else the latest tag.
 /// The release-metadata URL (`KA_AGENT_UPDATE_API` overrides the default —
 /// tests point it at a fixture server).
@@ -196,7 +215,7 @@ pub fn update_from_daemon(
     // The permission gate: refuse before any download.
     let exe = can_write_install_dir()?;
     let out = std::process::Command::new(&exe)
-        .args(["update", "run", "--version", latest.as_str()])
+        .args(install_args(&latest))
         // The child must not run its service-restart loop: a manual
         // daemon has no KA_AGENT_DATA_DIR for the inherited check below
         // to bite on, and the loop's shutdown request would kill THIS
@@ -217,7 +236,7 @@ pub fn update_from_daemon(
             } else {
                 &stderr
             };
-            pick.trim().lines().last().unwrap_or("").to_string()
+            first_line(pick).to_string()
         };
         return Err(if text.is_empty() {
             format!("update failed (exit {:?})", out.status.code())
@@ -550,6 +569,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_daemon_spawns_the_cli_it_parses() {
+        // The bug this pins: the daemon passed `--version <v>`, but
+        // `update run` takes the version positionally, so every `/update`
+        // install died in clap with "For more information, try '--help'".
+        use clap::Parser as _;
+        let mut argv = vec!["ka-agent".to_string()];
+        argv.extend(install_args("9.9.9"));
+        let parsed = crate::cli::Cli::try_parse_from(&argv).expect("the child argv parses");
+        match parsed.command {
+            Some(crate::cli::Command::Update {
+                action: Some(crate::cli::UpdateAction::Run { version: Some(v) }),
+            }) => assert_eq!(v, "9.9.9"),
+            _ => panic!("the child argv must parse as `update run <version>`"),
+        }
+    }
+
+    #[test]
+    fn a_child_failure_reports_its_first_line() {
+        let stderr = "error: unexpected argument '--version' found\n\n\
+                      Usage: ka-agent update run [OPTIONS] [VERSION]\n\n\
+                      For more information, try '--help'.\n";
+        assert_eq!(
+            first_line(stderr),
+            "error: unexpected argument '--version' found"
+        );
+        assert_eq!(first_line("  \n\n"), "");
+        assert_eq!(
+            first_line("ka-agent: http 403: rate limit exceeded\n"),
+            "ka-agent: http 403: rate limit exceeded"
+        );
     }
 
     #[test]
