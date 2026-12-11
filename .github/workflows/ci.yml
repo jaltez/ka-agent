@@ -33,7 +33,7 @@ jobs:
       - name: Build (the example plugin binary the tests install)
         run: cargo build --workspace --locked --quiet
       - name: Tests
-        run: cargo test --workspace --locked --quiet
+        run: cargo test --workspace --locked --quiet --no-fail-fast
 
   ci-macos:
     runs-on: macos-15
@@ -55,7 +55,7 @@ jobs:
 
       # bubblewrap is Linux-only: plugin e2e and /proc probes are gated out.
       - name: Tests
-        run: cargo test --workspace --locked --quiet
+        run: cargo test --workspace --locked --quiet --no-fail-fast
 
   # Windows (plan 4.x): the whole workspace builds — the admin transport is
   # a named pipe there, the worker tree dies with taskkill /T, the service
