@@ -146,14 +146,11 @@ fn scenario_file(root: &std::path::Path, name: &str, body: &str) -> std::path::P
 }
 
 fn temp_root(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "ka-checkpoint-e2e-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    // Short by design: the admin socket lives under `data/`, and macOS
+    // refuses a sun_path of 104 bytes or more (the runner's temp dir is
+    // already ~50).
+    let d = std::env::temp_dir().join(format!("ka-cp-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
