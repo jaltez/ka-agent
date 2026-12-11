@@ -67,6 +67,15 @@ pub struct Response {
 /// frames denied, no JS except our own static file.
 pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+/// The installable panel: a phone or a desktop adds the page to its home
+/// screen and opens it stand-alone. Same origin only — no external asset,
+/// like every other file the panel serves. An https `[web] public_url` (a
+/// reverse proxy or Tailscale) is what makes a phone accept the install.
+const MANIFEST: &str = r##"{"name":"Ka Agent","short_name":"Ka","start_url":"/","scope":"/","display":"standalone","background_color":"#fbf8f3","theme_color":"#6a43b0","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"##;
+
+/// The panel's icon: the K on the Essence accent, 64×64.
+const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#6a43b0"/><path d="M22 14v36M44 14L22 34l22 16" fill="none" stroke="#fbf8f3" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
 impl Response {
     fn base(status: u16, content_type: &'static str, body: String) -> Self {
         Self {
@@ -334,6 +343,17 @@ impl Principal {
     fn new(username: &str, role: &str) -> Self {
         Self {
             source: format!("web:{username}"),
+            username: username.to_string(),
+            role: role.to_string(),
+        }
+    }
+
+    /// A program's principal (an app token): the account's reach, speaking as
+    /// `app:<username>`. That source is never a local one, so local-only
+    /// commands (a shell watcher) refuse it exactly like a phone channel.
+    fn app(username: &str, role: &str) -> Self {
+        Self {
+            source: format!("app:{username}"),
             username: username.to_string(),
             role: role.to_string(),
         }
@@ -849,6 +869,10 @@ impl WebServer {
                                 serve_events(&req, &auth, &runtime, &store, bus, socket).await;
                                 return;
                             }
+                            if req.path == "/v1/events" {
+                                serve_token_events(&req, &store, bus, socket).await;
+                                return;
+                            }
                             let resp = route(&req, &auth, &runtime, &store, &bus).await;
                             write_response(&mut socket, resp).await;
                         }
@@ -889,6 +913,18 @@ async fn route(
         );
         r.extra_headers
             .push(("Cache-Control", "no-store".to_string()));
+        return r;
+    }
+    if req.path == "/manifest.webmanifest" {
+        let mut r = Response::base(200, "application/manifest+json", MANIFEST.to_string());
+        r.extra_headers
+            .push(("Cache-Control", "public, max-age=86400".to_string()));
+        return r;
+    }
+    if req.path == "/icon.svg" {
+        let mut r = Response::base(200, "image/svg+xml", ICON.to_string());
+        r.extra_headers
+            .push(("Cache-Control", "public, max-age=86400".to_string()));
         return r;
     }
     if req.path == "/login" {
@@ -949,6 +985,13 @@ async fn route(
             return resp;
         }
         return Response::unauthorized();
+    }
+    // The program lane (stage 3): a per-user token instead of the panel
+    // cookie, for a desktop shell, a phone app or a script. `/v1/events`
+    // streams, so the connection loop serves it; this lane answers the
+    // request/reply routes.
+    if req.path.starts_with("/v1/") {
+        return v1_route(req, runtime, store, bus).await;
     }
     // Local triggers (plan 2.7): POST /api/notify and POST /api/ask take
     // `Authorization: Bearer <web.api_token>` instead of the panel cookie.
@@ -1275,11 +1318,9 @@ async fn route(
     }
 }
 
-/// `GET /events`: server-sent events from the bus. Authenticated like any
-/// page; the connection lives until the client or the daemon goes away.
-/// Each event carries an SSE `id:` (the envelope's `seq`), so a reconnect
-/// with `Last-Event-ID` replays exactly the gap it missed from the bus
-/// ring.
+/// `GET /events`: server-sent events from the bus, for a panel session.
+/// Authenticated like any page; the connection lives until the client, the
+/// daemon or the session goes away.
 async fn serve_events(
     req: &Request,
     auth: &Auth,
@@ -1292,9 +1333,70 @@ async fn serve_events(
         write_response(&mut socket, Response::unauthorized()).await;
         return;
     };
-    // A role's stream carries only its own turn-scoped events: approval
-    // cards, admin notices and other subjects' turns never cross it.
-    let visible = |env: &Envelope| envelope_visible(&principal, env);
+    serve_stream(
+        req,
+        principal,
+        || auth.principal(store, &req.cookies),
+        bus,
+        socket,
+    )
+    .await;
+}
+
+/// `GET /v1/events`: the same sequenced stream, for a program's app token.
+/// A revoked token, a disabled account or a demotion lands mid-stream: the
+/// stream re-asks the store before each event that is not a streamed delta
+/// (at most once a second) and on each keepalive, then closes — a reconnect
+/// gets `401`.
+async fn serve_token_events(
+    req: &Request,
+    store: &Arc<Store>,
+    bus: Arc<EventBus>,
+    mut socket: tokio::net::TcpStream,
+) {
+    let refused = api_json(
+        401,
+        "token refused — unknown, revoked, or its account is disabled",
+    );
+    let Some(token) = bearer_token(req) else {
+        write_response(&mut socket, refused).await;
+        return;
+    };
+    let hash = sha256_hex(token);
+    let Some(user) = store
+        .api_token_user(&hash)
+        .ok()
+        .flatten()
+        .filter(|u| u.usable())
+    else {
+        write_response(&mut socket, refused).await;
+        return;
+    };
+    let _ = store.touch_api_token(&hash, ka_agent_core::now_ms());
+    let principal = Principal::app(&user.username, &user.role);
+    let recheck = || {
+        store
+            .api_token_user(&hash)
+            .ok()
+            .flatten()
+            .filter(|u| u.usable())
+            .map(|u| Principal::app(&u.username, &u.role))
+    };
+    serve_stream(req, principal, recheck, bus, socket).await;
+}
+
+/// One live stream for `principal`: replay since the named seq, then every
+/// event `envelope_visible` lets through. `recheck` answers who the caller is
+/// *now* — a session ended, a token revoked, an account disabled or demoted —
+/// and `None` ends the stream. It runs before each non-delta event (deltas are
+/// the high-frequency ones) at most once a second, and on each 25 s keepalive.
+async fn serve_stream(
+    req: &Request,
+    mut principal: Principal,
+    mut recheck: impl FnMut() -> Option<Principal>,
+    bus: Arc<EventBus>,
+    mut socket: tokio::net::TcpStream,
+) {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n";
     if socket.write_all(head.as_bytes()).await.is_err() {
         return;
@@ -1317,7 +1419,7 @@ async fn serve_events(
     for env in replay {
         // The `(missed events)` notice (seq 0) has no source: every stream
         // gets it, as in the live loop below.
-        if env.seq != 0 && !visible(&env) {
+        if env.seq != 0 && !envelope_visible(&principal, &env) {
             continue;
         }
         if write_sse(&mut socket, &env).await.is_err() {
@@ -1327,6 +1429,7 @@ async fn serve_events(
     let _ = socket.flush().await;
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut checked = std::time::Instant::now();
     loop {
         tokio::select! {
             env = rx.recv() => {
@@ -1346,12 +1449,25 @@ async fn serve_events(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
+                // Who may still watch: streamed text rides the answer, but any
+                // other event re-asks (at most once a second), so a revoked
+                // token or an ended session closes the stream here instead of
+                // streaming on.
+                if !matches!(env.ev, AgentEvent::Delta { .. })
+                    && checked.elapsed() >= Duration::from_secs(1)
+                {
+                    match recheck() {
+                        Some(now) => principal = now,
+                        None => return,
+                    }
+                    checked = std::time::Instant::now();
+                }
                 if matches!(env.ev, AgentEvent::Hello { .. } | AgentEvent::Reply { .. }) {
                     continue;
                 }
                 // The synthetic "missed events" notice has seq 0 and no
                 // source; it is safe to send to every stream.
-                if env.seq != 0 && !visible(&env) {
+                if env.seq != 0 && !envelope_visible(&principal, &env) {
                     continue;
                 }
                 if write_sse(&mut socket, &env).await.is_err() {
@@ -1359,6 +1475,10 @@ async fn serve_events(
                 }
             }
             _ = ping.tick() => {
+                if recheck().is_none() {
+                    return;
+                }
+                checked = std::time::Instant::now();
                 if socket.write_all(b": ping\n\n").await.is_err() {
                     return;
                 }
@@ -1525,6 +1645,64 @@ async fn op_route(
             .with_actor(principal.as_core());
     let reply = ka_agent_channels::ops::run(&ctx, &op).await;
     Response::base(200, "application/json", reply.to_string())
+}
+
+/// The `Authorization: Bearer <token>` a program presents.
+fn bearer_token(req: &Request) -> Option<&str> {
+    req.headers_get("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// The principal behind an app token. The role is read from the user row on
+/// every request — a demotion applies to the next call — and a revoked token
+/// or a disabled account resolves to nothing, the same answer as an unknown
+/// token.
+fn token_principal(store: &Store, token: &str) -> Option<Principal> {
+    let hash = sha256_hex(token);
+    let user = store.api_token_user(&hash).ok().flatten()?;
+    if !user.usable() {
+        return None;
+    }
+    let _ = store.touch_api_token(&hash, ka_agent_core::now_ms());
+    Some(Principal::app(&user.username, &user.role))
+}
+
+/// `/v1/*`: the HTTP lane for programs (a desktop shell, a phone app, a
+/// script), on a per-user token from `ka-agent user token create`. The
+/// operations are the same dispatcher the local endpoint and the panel's
+/// `/op` use, and the account's role decides what a token may ask — so a
+/// revoked token, a disabled account or a demotion loses access on its next
+/// call.
+async fn v1_route(
+    req: &Request,
+    runtime: &Runtime,
+    store: &Arc<Store>,
+    bus: &Arc<EventBus>,
+) -> Response {
+    let Some(principal) = bearer_token(req).and_then(|t| token_principal(store, t)) else {
+        return api_json(
+            401,
+            "token refused — unknown, revoked, or its account is disabled",
+        );
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/whoami") => Response::json(
+            serde_json::json!({
+                "ok": true,
+                "user": principal.username,
+                "role": principal.role,
+                "source": principal.source,
+            })
+            .to_string(),
+        ),
+        ("POST", "/v1/op") => op_route(req, runtime, store, bus, &principal).await,
+        _ => api_json(404, "no such v1 route"),
+    }
 }
 
 /// A JSON refusal a script can read: every status the local API and the

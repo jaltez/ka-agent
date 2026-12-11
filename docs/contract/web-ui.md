@@ -31,6 +31,14 @@ front, `docs/design/web-relay.md`).
   username out (audited).
 - Role is re-derived per request from the user row; the daemon never
   trusts a role or username asserted by the client.
+- **App tokens** (`ka-agent user token create --user <name> [--label …]`):
+  a per-user credential for a program that is not a browser. Only its
+  SHA-256 is stored (`api_tokens`); the secret prints once. It reaches
+  `/v1/*` only (`whoami`, `op`, `events`), speaks as `app:<username>` —
+  never a local source, so a shell watcher refuses it — and the account's
+  role is read per request: a demotion, a disable or a `user token revoke`
+  lands on the next call, and an open stream closes at its next non-delta
+  event (≤ 25 s).
 - `ka-agent pair web` and `POST /pair` are gone; the account path is
   `user invite`.
 
@@ -52,6 +60,12 @@ turn, the transcript's and the live one alike: streamed raw while the
 turn runs, redrawn rendered when it settles, and the whole answer — which
 the daemon delivers right after `turn_finished` — lands in that same
 bubble, once. The server renders no turn.
+
+The same page installs on a phone or a desktop as an app (the manifest and
+icon below, both served by the daemon); a program that is not a browser
+reaches the daemon through `/v1/*` on a per-user app token. Both speak the
+same operations and the same sequenced stream, so a new shell adds no
+server code.
 
 ## Enabling it
 
@@ -88,8 +102,9 @@ dashboard` mints a one-shot token in the daemon's store (`meta` key
 
 ## Routes
 
-Everything except `/healthz`, `/auth`, `/login`, `/invite` and the
-bearer-token `/api/*` group requires a valid session cookie.
+Everything except `/healthz`, `/auth`, `/login`, `/invite`,
+`/manifest.webmanifest`, `/icon.svg` and the bearer-token `/api/*` group
+requires a valid session cookie — or, for `/v1/*`, an app token.
 
 | Method | Path | Content |
 |---|---|---|
@@ -99,12 +114,16 @@ bearer-token `/api/*` group requires a valid session cookie.
 | GET | `/static/chat.js` | the chat script (same-origin, CSP-gated, `no-store`) |
 | GET | `/static/ui.js` | the UI script: theme preference (system/light/dark via `localStorage` + `data-theme`), loaded on every page |
 | POST | `/op` | one operator operation as JSON, for the panel's script (`admin-socket.md`, Operations; requires the `X-Ka-Agent: 1` header): every session asks for its own `status`, `say` and `history` — the chat page is made of them — and an admin session adds `command`; the request and the reply are exactly as the local endpoint speaks them, with the session's user and source (`web:<user>`) standing in for the operator; every other name is `404`, a body over 64 KiB `413`, a body that is not JSON `400` |
-| GET | `/events` | the SSE stream (one `data:` frame per sequenced bus envelope; `id:` carries the `seq` so a reconnect with `Last-Event-ID` replays exactly the gap the daemon still holds; a seq from before a daemon restart, or one older than that, yields one `(missed events)` notice instead, since seqs never repeat across starts — the rule is in `admin-socket.md`, Resuming) |
+| GET | `/v1/whoami` | `{"ok","user","role","source"}` for the token's caller (`app:<user>`) — what a program asks first; `401 {"error"}` when the token is unknown, revoked or its account disabled |
+| POST | `/v1/op` | the same operations as `/op`, for an app token (`Authorization: Bearer ka_…`): `status`, `say`, `history`, and `command` when the account is an admin; the reply is the local endpoint's own JSON; no `X-Ka-Agent` header (a token is no ambient credential); same body caps |
+| GET | `/v1/events` | the SSE stream for an app token: the same frames, `id:`/`Last-Event-ID` resume and role filter as `/events`; the token is re-checked before each non-delta event (at most once a second) and each keepalive, and the stream closes when it no longer resolves |
+| GET | `/events` | the SSE stream (one `data:` frame per sequenced bus envelope; `id:` carries the `seq` so a reconnect with `Last-Event-ID` replays exactly the gap the daemon still holds; a seq from before a daemon restart, or one older than that, yields one `(missed events)` notice instead, since seqs never repeat across starts — the rule is in `admin-socket.md`, Resuming; a session that ends, or an account disabled or demoted, stops the stream at its next non-delta event, ≤ 25 s) |
 | POST | `/api/notify` | `{"text"}` → a notice on every surface. **Bearer-only**: `Authorization: Bearer <web.api_token>`; `404` while no token is configured, `401` for a wrong one; 16 KiB bodies, 30 req/min |
 | POST | `/api/ask` | `{"text","background","wait"}` → queues a turn (`api` / `api-bg` source); with `wait:true` the reply is held until the turn settles (300 s cap) and carries `{"ok","queued","reply","stop"}`; same bearer auth as `/api/notify` |
 | POST | `/api/hook/<trigger>` | webhook ingress (ADR-0005): the trigger's **own** per-trigger secret is the only auth (`Authorization: Bearer <secret>`; `404` while it is unconfigured, `401` for a wrong one — the shared `web.api_token` plays no part here); body cap 16 KiB default / 64 KiB per-trigger (`413`), optional regex filter (no match → `200 {"ok":true,"filtered":true}`), dedupe by `X-Event-ID`/`event.id` — one of them is required (`400 {"error":"event id required"}`); a replay → `200 {"ok":true,"dup":true}`; acceptance arms the trigger → `200 {"ok":true,"queued":true}`. Triggers are created with `ka-agent watch add webhook` (`cron-and-refs.md`) |
 | GET | `/login` · `/invite` | the account forms (password, or invite code + password) |
 | POST | `/login` · `/invite` | sign in / redeem an invite and create the account; sets the session cookie |
+| GET | `/manifest.webmanifest` · `/icon.svg` | the installable panel: the web app manifest and its icon, public and same-origin only (no external asset), a day's cache |
 | POST | `/logout` | ends the session: its `web_sessions` row is deleted and the cookie expires with the answer → `303 /login` |
 | GET | `/users` | accounts: create (invite), disable/enable, reset password, export, purge, groups, role, quota |
 | POST | `/users/invite` · `/users/disable` · `/users/enable` · `/users/reset` · `/users/export` · `/users/purge` | the `ka-agent user …` operations (mutations require `X-Ka-Agent: 1`) |
@@ -293,6 +312,16 @@ engine no longer holds.
   (history/audit/intents included), AND-ing history search, the per-model
   usage split, the forget-unknown-id error page, reminder snooze, and the
   `final_chunk` settle on the SSE stream.
+- App tokens, end to end (`web_e2e.rs`): mint → `whoami` and `op` → revoke
+  (`401` at once); demote an admin (its `command` becomes `404` while the
+  chat operations stay); disable the account (`401`); the token and cookie
+  lanes never mix; a shell watcher refuses the `app:` source while the
+  panel's `web:` session is allowed.
+- The token stream (`web_e2e.rs`): its own turns and `app:<user>` source,
+  resume by `Last-Event-ID`, a member's stream never carries the
+  operator's turn, and revoking under an open stream closes it.
+- The installable panel (`web_e2e.rs`): the manifest and icon are public,
+  same-origin and name no external asset; every page links the manifest.
 
 An approval decision only lands when the live engine still has the ask
 pending (`Runtime::decide` → `UnknownApproval` otherwise); the e2e test

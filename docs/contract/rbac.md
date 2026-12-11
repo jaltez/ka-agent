@@ -180,6 +180,13 @@ default_role = "member"             # role an auto-provisioned user gets
   session.
 - Every mutating form POST requires the `X-Ka-Agent: 1` header, so only the
   panel's own JS can post.
+- **App tokens** are a per-user credential for programs (a desktop shell, a
+  phone app, a script): only `/v1/*` accepts them, they speak as
+  `app:<username>`, and the role is re-derived from the user row on every
+  request — a `ka-agent user token revoke`, a disable or a demotion lands on
+  the next call, and an open stream closes at its next non-delta event.
+  `app:` is not a local source: a shell watcher (local-only, operator-only)
+  refuses it even for an admin's token.
 - The daemon never trusts a username asserted by the client.
 
 ## Delivery

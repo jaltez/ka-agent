@@ -174,6 +174,11 @@ fn html_page(persona: &str, title: &str, body: String) -> String {
     format!(
         "<!DOCTYPE html>\n<html><head><title>{} — {}</title>\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">{STYLE}\
+         <link rel=\"manifest\" href=\"/manifest.webmanifest\">\
+         <link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\
+         <meta name=\"theme-color\" content=\"#6a43b0\">\
+         <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\
+         <meta name=\"apple-mobile-web-app-title\" content=\"Ka\">\
          <script src=\"/static/ui.js\" defer></script></head><body>\
          {body}</body></html>",
         escape_html(title),

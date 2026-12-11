@@ -256,7 +256,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: IdentityAction,
     },
-    /// Accounts: invite, list, disable/enable, reset, export, purge.
+    /// Accounts: invite, list, disable/enable, reset, export, purge; app
+    /// tokens for programs.
     User {
         #[command(subcommand)]
         action: UserAction,
@@ -816,6 +817,12 @@ pub(crate) enum UserAction {
         #[arg(long, value_delimiter = ',')]
         groups: Option<Vec<String>>,
     },
+    /// Mint, list and revoke app tokens: the credential a program that is
+    /// not a browser presents to the daemon's HTTP API (`/v1/*`).
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
     /// Clear an account's password and drop its web sessions.
     Reset { username: String },
     /// Write a tar of the account's data trees under backups/.
@@ -827,6 +834,32 @@ pub(crate) enum UserAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// App tokens: the credential a program that is not a browser presents as
+/// `Authorization: Bearer` to the daemon's `/v1/*` lane. The secret prints
+/// once; only its SHA-256 is stored, and the account's role decides what it
+/// may do — read fresh on every request, so a demotion or revocation lands
+/// at once.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub(crate) enum TokenAction {
+    /// Mint a token for an account; the secret prints once.
+    Create {
+        /// The account the token acts for (default: the operator).
+        #[arg(long, default_value = "operator")]
+        user: String,
+        /// A note to recognize it by later ("laptop", "phone").
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// List tokens with their id, account, label, last use and state.
+    List {
+        /// Only this account's tokens.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Revoke one token by id (a unique prefix is enough).
+    Revoke { id: String },
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]

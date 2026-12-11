@@ -450,6 +450,21 @@ Several people, one panel: `ka-agent user invite --role member` (or
 account signs in at `/login` and gets its own session, memory and toolset,
 never the admin pages (ADR-0004).
 
+From a phone or another machine: keep the daemon on loopback and put TLS in
+front (Caddy, nginx or Tailscale — the recipe is in
+`docs/design/web-relay.md`); the panel installs to a home screen. A program
+that is not a browser — a desktop shell, a script, another app — uses a
+per-user token:
+
+```sh
+ka-agent user token create --label laptop   # the secret prints once
+ka-agent user token revoke tok_ab12cd34     # access ends on the next call
+```
+
+It speaks `POST /v1/op` and `GET /v1/events` with
+`Authorization: Bearer <secret>`, with the account's role (a demotion lands
+on the next call).
+
 A custom domain/relay: `ka-agent setup web` writes `web.bind` and
 `web.public_url`; keep the daemon behind a TLS reverse proxy (Caddy,
 nginx, Tailscale) and links use the public URL. Design and deployment:

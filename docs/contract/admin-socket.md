@@ -47,8 +47,9 @@ The operations are written once, in `ka_agent_channels::ops`, and every
 transport calls them: this endpoint serves all of them; the local chat's own
 stream runs `say` and `status` on them; the web panel serves every session
 its own `status`, `say` and `history` at `POST /op` (an admin session adds
-`command`), and `notify` and `ask` at `/api/notify` and `/api/ask` with the
-bearer token.
+`command`), and the same at `POST /v1/op` for a program holding an app token
+(with the token's user and `app:<user>` source); `notify` and `ask` are at
+`/api/notify` and `/api/ask` with the bearer token.
 
 ## Resuming
 

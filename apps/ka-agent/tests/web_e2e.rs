@@ -1156,39 +1156,72 @@ fn open_events_with(port: u16, cookie: &str, resume: &str) -> (std::net::TcpStre
     (stream, String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Open `/v1/events` with an app token, optionally resuming from `seq`.
+fn open_token_events(port: u16, token: &str, since: Option<u64>) -> (std::net::TcpStream, String) {
+    use std::io::Read as _;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let resume = since
+        .map(|s| format!("Last-Event-ID: {s}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+         {resume}Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    (stream, String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Read the SSE stream until every marker is seen (or `timeout` passes);
 /// returns everything received.
 fn read_events_until(
-    mut stream: std::net::TcpStream,
-    mut seen: String,
+    stream: std::net::TcpStream,
+    seen: String,
     markers: &[&str],
     timeout: Duration,
 ) -> String {
+    read_stream_until(stream, seen, markers, timeout).1
+}
+
+/// [`read_events_until`] that hands the stream back, for a test that must
+/// watch what arrives after the markers.
+fn read_stream_until(
+    mut stream: std::net::TcpStream,
+    seen: String,
+    markers: &[&str],
+    timeout: Duration,
+) -> (std::net::TcpStream, String) {
     use std::io::Read as _;
     let deadline = Instant::now() + timeout;
-    let mut buf: Vec<u8> = seen.clone().into_bytes();
-    seen.clear();
+    let mut buf: Vec<u8> = seen.into_bytes();
     let mut tmp = [0u8; 4096];
     loop {
         let text = String::from_utf8_lossy(&buf).into_owned();
-        if markers.iter().all(|m| text.contains(m)) {
-            return text;
-        }
-        if Instant::now() >= deadline {
-            return text;
+        if markers.iter().all(|m| text.contains(m)) || Instant::now() >= deadline {
+            return (stream, text);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         stream
             .set_read_timeout(Some(remaining.min(Duration::from_millis(500))))
             .ok();
         match stream.read(&mut tmp) {
-            Ok(0) => break,
+            Ok(0) => return (stream, text),
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(_) if Instant::now() < deadline => continue,
-            Err(_) => break,
+            Err(_) => return (stream, text),
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[test]
@@ -3202,6 +3235,470 @@ fn webhook_rejects_oversized_and_unfiltered_bodies() {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(lineage_queue(&daemon, &lineage), 0, "no queued event");
     assert_eq!(lineage_turns(&daemon, &lineage), 0, "no fire");
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// App tokens (stage 3): the per-user credential a program that is not a
+// browser presents to `/v1/*`. The account's role decides what the token may
+// ask, read fresh on every request, so revocation and demotion land at once.
+// ---------------------------------------------------------------------------
+
+/// One request carrying an app token.
+fn request_bearer(port: u16, method: &str, path: &str, token: &str, body: &str) -> Http {
+    let auth = format!("Bearer {token}");
+    request_h(
+        port,
+        method,
+        path,
+        None,
+        body,
+        &[("Authorization", auth.as_str())],
+    )
+}
+
+/// Run the token CLI against the daemon's data root, as an operator would.
+fn token_cli(daemon: &Daemon, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ka-agent"))
+        .arg("user")
+        .arg("token")
+        .args(args)
+        .envs(daemon.env())
+        .output()
+        .unwrap()
+}
+
+/// Mint one token through the CLI; `(id, secret)` as printed.
+fn mint_token(daemon: &Daemon, user: &str, label: &str) -> (String, String) {
+    let out = token_cli(daemon, &["create", "--user", user, "--label", label]);
+    assert!(
+        out.status.success(),
+        "user token create: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let secret = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("secret: "))
+        .expect("the secret line")
+        .trim()
+        .to_string();
+    let id = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("token "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the token id")
+        .to_string();
+    (id, secret)
+}
+
+#[test]
+fn an_app_token_acts_for_its_account_until_revoked() {
+    let root = temp_root("token");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+
+    let (id, secret) = mint_token(&daemon, "operator", "phone");
+    // The identity is the account's, speaking as a program — not the panel.
+    let who = request_bearer(port, "GET", "/v1/whoami", &secret, "");
+    assert_eq!(who.status, 200, "{}", who.body);
+    let v: serde_json::Value = serde_json::from_str(&who.body).unwrap();
+    assert_eq!(v["user"], serde_json::json!("operator"), "{v}");
+    assert_eq!(v["role"], serde_json::json!("admin"), "{v}");
+    assert_eq!(v["source"], serde_json::json!("app:operator"), "{v}");
+
+    // The operations answer exactly as they do on the panel's lane.
+    let status = request_bearer(port, "POST", "/v1/op", &secret, r#"{"op":"status"}"#);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let v: serde_json::Value = serde_json::from_str(&status.body).unwrap();
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(v["report"]["status"].is_string(), "{v}");
+    let said = request_bearer(
+        port,
+        "POST",
+        "/v1/op",
+        &secret,
+        r#"{"op":"say","text":"/status"}"#,
+    );
+    assert_eq!(said.status, 200, "{}", said.body);
+    assert!(said.body.contains("queue"), "{}", said.body);
+
+    // The two credentials never mix: a token is no panel session, and the
+    // panel lane ignores the header.
+    assert_eq!(request(port, "GET", "/", None, "").status, 401);
+    let auth = format!("Bearer {secret}");
+    let as_cookie_lane = request_h(
+        port,
+        "POST",
+        "/op",
+        None,
+        r#"{"op":"status"}"#,
+        &[("Authorization", auth.as_str())],
+    );
+    assert_eq!(as_cookie_lane.status, 401, "{}", as_cookie_lane.body);
+    assert_eq!(
+        request(port, "GET", "/v1/whoami", None, "").status,
+        401,
+        "no bearer, no lane"
+    );
+
+    // Revoked through the CLI, refused on the next request — and an unknown
+    // secret gets the same answer, so the refusal names nothing.
+    let out = token_cli(&daemon, &["revoke", &id]);
+    assert!(
+        out.status.success(),
+        "revoke: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = request_bearer(port, "GET", "/v1/whoami", &secret, "");
+    assert_eq!(after.status, 401, "{}", after.body);
+    assert_eq!(
+        request_bearer(port, "POST", "/v1/op", &secret, r#"{"op":"status"}"#).status,
+        401
+    );
+    let unknown = request_bearer(port, "GET", "/v1/whoami", "ka_0000", "");
+    assert_eq!(unknown.status, 401);
+    assert_eq!(unknown.body, after.body, "no oracle");
+
+    // A revoked token is listed as such, and the panel's own session is
+    // untouched throughout.
+    let list = token_cli(&daemon, &["list"]);
+    let listing = String::from_utf8_lossy(&list.stdout);
+    assert!(listing.contains(&id), "{listing}");
+    assert!(listing.contains("revoked"), "{listing}");
+    let cookie = login(&daemon);
+    assert_eq!(request(port, "GET", "/", Some(&cookie), "").status, 200);
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_demoted_admin_token_loses_the_operator_operations() {
+    let root = temp_root("demote");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+
+    // A second admin account, made the way an operator would: invite + redeem.
+    let code = mint_invite(&daemon, "admin");
+    let redeemed = redeem(port, &code, "ana", "longpassword");
+    assert_eq!(redeemed.status, 303, "{}", redeemed.body);
+    let ana_cookie = redeemed.cookie();
+    let (_, secret) = mint_token(&daemon, "ana", "desk");
+
+    let who = request_bearer(port, "GET", "/v1/whoami", &secret, "");
+    assert_eq!(who.status, 200, "{}", who.body);
+    let v: serde_json::Value = serde_json::from_str(&who.body).unwrap();
+    assert_eq!(v["role"], serde_json::json!("admin"), "{v}");
+    let help = request_bearer(
+        port,
+        "POST",
+        "/v1/op",
+        &secret,
+        r#"{"op":"command","text":"/help"}"#,
+    );
+    assert_eq!(help.status, 200, "{}", help.body);
+    assert!(help.body.contains("\"reply\""), "{}", help.body);
+
+    // Demoted in the store under the running daemon: the very next request
+    // carries the new role (it is never trusted from the token).
+    let store = ka_agent_store::Store::open(&daemon.data.join("state.db")).unwrap();
+    assert!(store.set_user_role("ana", "member").unwrap());
+    let v: serde_json::Value =
+        serde_json::from_str(&request_bearer(port, "GET", "/v1/whoami", &secret, "").body).unwrap();
+    assert_eq!(v["role"], serde_json::json!("member"), "{v}");
+    let command = request_bearer(
+        port,
+        "POST",
+        "/v1/op",
+        &secret,
+        r#"{"op":"command","text":"/help"}"#,
+    );
+    assert_eq!(command.status, 404, "{}", command.body);
+    // The chat operations stay: a demotion narrows the token, it does not
+    // kill the conversation.
+    assert_eq!(
+        request_bearer(port, "POST", "/v1/op", &secret, r#"{"op":"status"}"#).status,
+        200
+    );
+    // The panel session of the same account narrows with it.
+    assert_eq!(
+        request(port, "GET", "/status", Some(&ana_cookie), "").status,
+        403
+    );
+
+    // A disabled account stops resolving for both credentials.
+    assert!(store.set_user_disabled("ana", true).unwrap());
+    assert_eq!(
+        request_bearer(port, "GET", "/v1/whoami", &secret, "").status,
+        401
+    );
+    assert_eq!(request(port, "GET", "/", Some(&ana_cookie), "").status, 401);
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_token_is_never_a_local_source() {
+    let root = temp_root("token-source");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let (_, secret) = mint_token(&daemon, "operator", "");
+
+    // The account is the operator (admin), yet a watcher runs a shell on this
+    // machine: the source decides, and a program never is one.
+    let line = r#"{"op":"say","text":"/watch every 1h build -- printf ok"}"#;
+    let said = request_bearer(port, "POST", "/v1/op", &secret, line);
+    assert_eq!(said.status, 200, "{}", said.body);
+    assert!(
+        said.body
+            .contains("add it from the terminal, CLI or web panel"),
+        "{}",
+        said.body
+    );
+    // The panel's own session is a local source and is not refused this way.
+    let cookie = login(&daemon);
+    let said = request_h(
+        port,
+        "POST",
+        "/op",
+        Some(&cookie),
+        line,
+        &[("X-Ka-Agent", "1")],
+    );
+    assert_eq!(said.status, 200, "{}", said.body);
+    assert!(
+        !said
+            .body
+            .contains("add it from the terminal, CLI or web panel"),
+        "{}",
+        said.body
+    );
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stream that ends when it should: `(closed, everything received)`.
+fn read_until_closed(
+    mut stream: std::net::TcpStream,
+    mut seen: String,
+    timeout: Duration,
+) -> (bool, String) {
+    use std::io::Read as _;
+    let deadline = Instant::now() + timeout;
+    let mut tmp = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (false, seen);
+        }
+        stream
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(500))))
+            .ok();
+        match stream.read(&mut tmp) {
+            Ok(0) => return (true, seen),
+            Ok(n) => seen.push_str(&String::from_utf8_lossy(&tmp[..n])),
+            Err(_) => continue,
+        }
+    }
+}
+
+#[test]
+fn an_app_token_stream_carries_its_turns_and_ends_on_revoke() {
+    let root = temp_root("token-stream");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let (id, secret) = mint_token(&daemon, "operator", "stream");
+    let cookie = login(&daemon);
+
+    // The stream carries this program's own turn, with resumable ids.
+    let (events, head) = open_token_events(port, &secret, None);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let said = request_bearer(
+        port,
+        "POST",
+        "/v1/op",
+        &secret,
+        r#"{"op":"say","text":"hello from an app"}"#,
+    );
+    assert_eq!(said.status, 200, "{}", said.body);
+    let (events, stream) = read_stream_until(
+        events,
+        head,
+        &[
+            "\"ev\":\"inbound\"",
+            "\"ev\":\"final_chunk\"",
+            "\"ev\":\"turn_finished\"",
+        ],
+        Duration::from_secs(60),
+    );
+    assert!(stream.contains("hello from an app"), "{stream}");
+    assert!(stream.contains("\"source\":\"app:operator\""), "{stream}");
+    assert!(stream.contains("id: "), "frames carry a seq: {stream}");
+
+    // A reconnect names a seq and replays from there — the same rule the
+    // panel's stream follows.
+    let first_seq: u64 = stream
+        .lines()
+        .filter_map(|l| l.strip_prefix("id: "))
+        .filter_map(|v| v.parse::<u64>().ok())
+        .min()
+        .expect("a seq");
+    let (_, fresh) = mint_token(&daemon, "operator", "resume");
+    let (resumed, head) = open_token_events(port, &fresh, Some(first_seq));
+    let replayed = read_events_until(
+        resumed,
+        head,
+        &["\"ev\":\"final_chunk\""],
+        Duration::from_secs(15),
+    );
+    assert!(replayed.contains("web-hello"), "{replayed}");
+    let replayed_seq: u64 = replayed
+        .lines()
+        .filter_map(|l| l.strip_prefix("id: "))
+        .filter_map(|v| v.parse::<u64>().ok())
+        .min()
+        .expect("a seq");
+    assert!(replayed_seq > first_seq, "{replayed}");
+
+    // A member's stream sees its own turns only, never the operator's.
+    let code = mint_invite(&daemon, "member");
+    assert_eq!(redeem(port, &code, "ana", "longpassword").status, 303);
+    let (_, ana) = mint_token(&daemon, "ana", "phone");
+    let (ana_events, head) = open_token_events(port, &ana, None);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let for_operator = request_h(
+        port,
+        "POST",
+        "/op",
+        Some(&cookie),
+        r#"{"op":"say","text":"for the operator only"}"#,
+        &[("X-Ka-Agent", "1")],
+    );
+    assert_eq!(for_operator.status, 200, "{}", for_operator.body);
+    let (_, seen) = read_stream_until(
+        ana_events,
+        head,
+        &["\"ev\":\"final_chunk\""],
+        Duration::from_secs(5),
+    );
+    assert!(!seen.contains("for the operator only"), "{seen}");
+
+    // Revoked under the open stream: what it would have received next closes
+    // it instead (the recheck runs at most once a second).
+    std::thread::sleep(Duration::from_millis(1100));
+    let revoked = token_cli(&daemon, &["revoke", &id]);
+    assert!(
+        revoked.status.success(),
+        "revoke: {}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    let after = request_h(
+        port,
+        "POST",
+        "/op",
+        Some(&cookie),
+        r#"{"op":"say","text":"after the revoke"}"#,
+        &[("X-Ka-Agent", "1")],
+    );
+    assert_eq!(after.status, 200, "{}", after.body);
+    let (closed, rest) = read_until_closed(events, stream, Duration::from_secs(20));
+    assert!(closed, "the revoked stream must close: {rest}");
+    assert!(!rest.contains("after the revoke"), "{rest}");
+
+    // And the reconnect is refused at the door.
+    let (dead, head) = open_token_events(port, &secret, None);
+    drop(dead);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The panel installs on a phone or a desktop: a manifest and an icon, both
+/// served by the daemon, naming no external asset.
+#[test]
+fn the_panel_is_installable_and_names_no_external_asset() {
+    let root = temp_root("pwa");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+
+    // Public, like the login page: a browser fetches the manifest before
+    // anyone signs in.
+    let manifest = request(port, "GET", "/manifest.webmanifest", None, "");
+    assert_eq!(manifest.status, 200, "{}", manifest.body);
+    assert!(
+        manifest
+            .header("content-type")
+            .is_some_and(|ct| ct.contains("manifest")),
+        "{:?}",
+        manifest.header("content-type")
+    );
+    let v: serde_json::Value = serde_json::from_str(&manifest.body).unwrap();
+    assert_eq!(v["name"], serde_json::json!("Ka Agent"), "{v}");
+    assert_eq!(v["display"], serde_json::json!("standalone"), "{v}");
+    assert_eq!(v["start_url"], serde_json::json!("/"), "{v}");
+    let icons = v["icons"].as_array().expect("icons");
+    assert!(!icons.is_empty(), "{v}");
+    for icon in icons {
+        let src = icon["src"].as_str().unwrap_or("");
+        assert!(src.starts_with('/'), "same origin only: {src}");
+    }
+    assert!(
+        !manifest.body.contains("http://") && !manifest.body.contains("https://"),
+        "no external asset: {}",
+        manifest.body
+    );
+
+    let icon = request(port, "GET", "/icon.svg", None, "");
+    assert_eq!(icon.status, 200, "{}", icon.body);
+    assert!(
+        icon.header("content-type")
+            .is_some_and(|ct| ct.contains("image/svg+xml")),
+        "{:?}",
+        icon.header("content-type")
+    );
+    assert!(icon.body.starts_with("<svg"), "{}", icon.body);
+
+    // Every page (the public login one included) links the manifest.
+    let login = request(port, "GET", "/login", None, "");
+    assert_eq!(login.status, 200, "{}", login.body);
+    assert!(
+        login
+            .body
+            .contains("rel=\"manifest\" href=\"/manifest.webmanifest\""),
+        "{}",
+        login.body
+    );
+    assert!(
+        login
+            .body
+            .contains("<meta name=\"theme-color\" content=\"#6a43b0\">"),
+        "{}",
+        login.body
+    );
 
     daemon.child.kill().ok();
     daemon.child.wait().ok();

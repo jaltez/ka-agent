@@ -1,7 +1,12 @@
 # Design: the web relay and control UI
 
-Status: proposed (2026-11). Prereq: in-process RBAC (ADR-0002) — the
-daemon already partitions sessions, memory, tools and budgets per role.
+Status: mostly shipped; the relay process and an OpenAI-compatible shim are
+not (§Later). The "Architecture", "Identity and auth", "Event stream" and
+"Frontend" sections are the original 2026-11 proposal; §Current design
+supersedes them.
+
+Prereq: in-process RBAC (ADR-0002) — the daemon already partitions sessions,
+memory, tools and budgets per role.
 
 ## Goal
 
@@ -17,10 +22,43 @@ Give Ka Agent a first-class browser surface, not a bolt-on chat box:
   `[web]`): a custom domain, TLS, the agent on a home machine, the UI on a
   VPS or behind Tailscale.
 
-Setup stays CLI/TUI (`ka-agent setup`, `ka-agent pair web`): a web server
+Setup stays CLI/TUI (`ka-agent setup`, `ka-agent user invite`): a web server
 cannot authenticate anyone before an operator exists, and a wizard over an
 unauthenticated socket is a liability. Once the token/code exists, the UI
 takes over.
+
+## Current design (shipped)
+
+Three ways in, one protocol:
+
+| Caller | Credential | Speaks |
+|---|---|---|
+| Browser (the panel) | `HttpOnly; SameSite=Strict` session cookie, from the one-shot login URL or `/login` | the HTML pages, `POST /op`, `GET /events` |
+| An installed copy of the panel (a phone's home screen, a desktop web app) | the same cookie, over HTTPS | the same |
+| A program that is not a browser (a desktop shell, a script, another app) | `Authorization: Bearer ka_…`, minted with `ka-agent user token create` | `GET /v1/whoami`, `POST /v1/op`, `GET /v1/events` |
+
+- **One operation set.** `ka_agent_channels::ops` is the only implementation:
+  the local endpoint, the panel's `/op` and a program's `/v1/op` run the same
+  `status`, `say`, `history` and — for an admin — `command`.
+  `admin-socket.md` is the contract.
+- **Identity is the account** (ADR-0004). The cookie and the token resolve to
+  the same `users` row, and the role is re-derived per request, so a demotion
+  applies to the next call. A session speaks as `web:<user>`; a token as
+  `app:<user>`, which is never a local source — local-only commands (a shell
+  watcher) refuse it, even for an admin's token.
+- **One sequenced stream.** `/events` and `/v1/events` serve the same
+  envelopes, `id:`/`Last-Event-ID` resume included, filtered by role. A
+  stream re-checks its credential before each non-delta event (at most once
+  a second) and on each keepalive, so a revocation, a disable or a demotion
+  ends it instead of leaking the next turns.
+- **No CORS, no relay in the daemon.** `/api/*` is the shared-token lane
+  (`notify`/`ask`, webhook ingress); `/v1/*` is the program lane. The daemon
+  speaks plain HTTP on loopback; TLS is the operator's proxy (Caddy, nginx,
+  Tailscale Serve) and `[web] public_url` — an https URL already marks the
+  session cookie `Secure`.
+- **Installable panel.** `/manifest.webmanifest` and `/icon.svg` make the
+  page addable to a home screen. There is no service worker: the panel needs
+  the daemon to say anything, so a cached shell would only lie.
 
 ## What the field does (and what we take)
 
@@ -158,6 +196,10 @@ logic), is audited with the admin role, and reports the reload class.
 
 ## Frontend
 
+> Not taken: the panel is server-rendered with one embedded stylesheet and
+> one script (§UI system). The build-step proposal below is kept for the
+> record.
+
 - **Stack**: Vite + React + TypeScript + Tailwind, shadcn-style primitives
   (owned components, no runtime UI dependency). A `web/` directory with
   `npm run build` → `dist/` embedded with `include_dir!` (override with
@@ -224,13 +266,18 @@ logic), is audited with the admin role, and reports the reload class.
    `proxy_buffering off;` for `/events` (SSE) and
    `proxy_read_timeout 1h;`. Tailscale Serve/Funnel is the no-DNS option
    (OpenClaw's recommendation too).
-3. Pair browsers with `ka-agent pair web --role <r>` over the TLS URL;
-   codes are one-time and short-lived, so a plaintext hop is the only
-   thing to avoid.
-4. `ka-agent doctor` (future check) should flag a public bind without TLS
-   and a pairing code past its TTL.
+3. Create accounts with `ka-agent user invite --role <role>` (or **Users →
+   invite**); the invite link is redeemed over the TLS URL — one-time, 24 h.
+4. Programs that are not browsers get a token: `ka-agent user token create
+   --user <name>`, then `POST /v1/op` / `GET /v1/events` with
+   `Authorization: Bearer <secret>`; `ka-agent user token revoke <id>` ends
+   it on the next call. Phones install the page from the browser's "add to
+   home screen".
+5. `ka-agent doctor` warns on a non-loopback bind without TLS. It does not
+   check tokens: they are account credentials, revoked where they are
+   minted.
 
-## Shipped in this change (v1 slice)
+## Shipped in the v1 slice (2026-11; historical — pairing was replaced by accounts with ADR-0004)
 
 - `web:<user>` RBAC sources and `ka-agent pair web --role`.
 - `POST /pair` → role session cookie; role pages are chat-only; `/events`
@@ -284,3 +331,14 @@ logic), is audited with the admin role, and reports the reload class.
 
 Each phase ships green: the daemon's existing tests stay, and the web layer
 gets router tests with a fake control API plus one browser-level smoke test.
+
+## Later
+
+- `ka-agent relay`: the same router in a small process that talks to a daemon
+  over the admin socket, for a public host. The `ControlApi` split the
+  2026-11 proposal describes is not built; today the UI must reach the
+  daemon directly, through the operator's TLS proxy.
+- An OpenAI-compatible `/v1/chat/completions` shim, so existing chat apps can
+  point at the daemon (chat only).
+- Built-in TLS (`rustls`) for a direct, proxy-less deployment.
+- A service worker for an offline shell; the panel needs the daemon anyway.

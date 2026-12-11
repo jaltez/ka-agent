@@ -39,6 +39,8 @@ mod sessions;
 mod skill_usage;
 mod tasks;
 pub use tasks::task_username;
+mod tokens;
+pub use tokens::{ApiTokenRow, ApiTokenUser};
 mod turn_origins;
 mod turn_sources;
 mod turns;
@@ -136,6 +138,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v21.sql"),
     include_str!("schema_v22.sql"),
     include_str!("schema_v23.sql"),
+    include_str!("schema_v24.sql"),
 ];
 
 /// One run of a background job (task runner, memory compaction, ...).

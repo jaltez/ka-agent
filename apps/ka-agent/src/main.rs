@@ -48,7 +48,7 @@ use std::path::PathBuf;
 pub(crate) use cli::{
     AgentAction, ApprovalsAction, BriefingAction, ConfigAction, CronAction, GrantAction,
     IdentityAction, ImportAction, KbAction, KbSourceAction, McpAction, MemoryAction, PluginAction,
-    ProfileAction, SkillsAction, UpdateAction, UserAction,
+    ProfileAction, SkillsAction, TokenAction, UpdateAction, UserAction,
 };
 use cli::{Cli, Command};
 

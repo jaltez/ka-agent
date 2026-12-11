@@ -69,7 +69,12 @@ fn flash(kind: &str, text: &str) -> String {
 fn page(title: &str, subtitle: &str, body: String) -> Response {
     Response::html(format!(
         "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>{t}</title><script src=\"/static/ui.js\"></script><style>\
+         <title>{t}</title><link rel=\"manifest\" href=\"/manifest.webmanifest\">\
+         <link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\
+         <meta name=\"theme-color\" content=\"#6a43b0\">\
+         <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\
+         <meta name=\"apple-mobile-web-app-title\" content=\"Ka\">\
+         <script src=\"/static/ui.js\"></script><style>\
          :root{{--bg:#fbf8f3;--fg:#201e1c;--muted:#5d5954;--border:#e7e2dc;--border-strong:#d3cfc8;--surface:#fff;--accent:#6a43b0;--accent-fg:#fbf8f3;--accent-soft:#ebe4f7;--bad:#b12532;--bad-soft:#fcecee;--shadow:0 1px 2px rgba(17,16,14,.05),0 8px 24px rgba(17,16,14,.06)}}\
          @media(prefers-color-scheme:dark){{:root:not([data-theme=\"light\"]){{--bg:#171615;--fg:#e3e0dc;--muted:#a7a29c;--border:#272523;--border-strong:#3c3935;--surface:#1f1e1c;--accent:#c0a3ff;--accent-fg:#141312;--accent-soft:#2b2636;--bad:#fe8589;--bad-soft:#2d1a1c;--shadow:0 1px 2px rgba(9,8,7,.45),0 8px 24px rgba(9,8,7,.4)}}}}\
          :root[data-theme=\"dark\"]{{--bg:#171615;--fg:#e3e0dc;--muted:#a7a29c;--border:#272523;--border-strong:#3c3935;--surface:#1f1e1c;--accent:#c0a3ff;--accent-fg:#141312;--accent-soft:#2b2636;--bad:#fe8589;--bad-soft:#2d1a1c;--shadow:0 1px 2px rgba(9,8,7,.45),0 8px 24px rgba(9,8,7,.4)}}\

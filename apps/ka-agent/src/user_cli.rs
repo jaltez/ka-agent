@@ -10,7 +10,7 @@ use ka_agent_runtime::paths::Paths;
 use ka_agent_runtime::user_ops;
 use ka_agent_store::{Store, UserRow};
 
-use crate::{KbAction, UserAction};
+use crate::{KbAction, TokenAction, UserAction};
 
 fn valid_role(role: &str, config: Option<&std::path::Path>) -> Result<(), String> {
     if role == ka_agent_core::ADMIN_ROLE {
@@ -36,6 +36,31 @@ fn random_code() -> String {
     let mut buf = [0u8; 16];
     rand_core::OsRng.fill_bytes(&mut buf);
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// An app-token secret: 32 random bytes, hex, prefixed so a leaked one is
+/// recognizable in a config, a log or a paste.
+fn random_secret() -> String {
+    use rand_core::RngCore;
+    let mut buf = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut buf);
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    format!("ka_{hex}")
+}
+
+/// A stored millisecond stamp as `YYYY-MM-DD HH:MM` in the system zone.
+fn when(ms: i64) -> String {
+    let z = jiff::Timestamp::from_millisecond(ms)
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+        .unwrap_or_else(|_| jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::system()));
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        z.year(),
+        z.month() as u8,
+        z.day(),
+        z.hour(),
+        z.minute()
+    )
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -160,6 +185,98 @@ pub fn user_action(action: UserAction) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        UserAction::Token { action } => match action {
+            TokenAction::Create { user, label } => {
+                let account = match store.get_user(&user) {
+                    Ok(Some(u)) => u,
+                    Ok(None) => {
+                        return fail(format!(
+                            "no account {user:?} — `ka-agent user list` shows the accounts"
+                        ));
+                    }
+                    Err(e) => return fail(e),
+                };
+                let secret = random_secret();
+                let hash = sha256_hex(&secret);
+                let token_id = format!("tok_{}", &hash[..8]);
+                let row = ka_agent_store::ApiTokenRow {
+                    token_hash: hash,
+                    token_id: token_id.clone(),
+                    username: account.username.clone(),
+                    label: label.clone(),
+                    created_ms: ka_agent_core::now_ms(),
+                    last_used_ms: None,
+                    revoked_ms: None,
+                };
+                if let Err(e) = store.insert_api_token(&row) {
+                    return fail(e);
+                }
+                audit(
+                    "user.token_created",
+                    &account.username,
+                    Some(format!("token {token_id}")),
+                );
+                println!(
+                    "token {token_id} for {}{}",
+                    account.username,
+                    if label.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({label})")
+                    }
+                );
+                println!("secret: {secret}");
+                println!("  prints once; the daemon stores only its hash");
+                println!(
+                    "  use:    Authorization: Bearer <secret> · POST /v1/op · GET /v1/events · \
+                     GET /v1/whoami"
+                );
+                println!(
+                    "  remote: reach the daemon over HTTPS (a reverse proxy or Tailscale) — see \
+                     docs/design/web-relay.md"
+                );
+                println!("  revoke: ka-agent user token revoke {token_id}");
+                ExitCode::SUCCESS
+            }
+            TokenAction::List { user } => {
+                let rows = match store.list_api_tokens(user.as_deref()) {
+                    Ok(rows) => rows,
+                    Err(e) => return fail(e),
+                };
+                if rows.is_empty() {
+                    println!("no tokens");
+                    return ExitCode::SUCCESS;
+                }
+                for t in rows {
+                    println!(
+                        "{:<14} {:<16} {:<14} created {}  last used {:<16} {}",
+                        t.token_id,
+                        t.username,
+                        if t.label.is_empty() { "-" } else { &t.label },
+                        when(t.created_ms),
+                        t.last_used_ms.map(when).unwrap_or_else(|| "never".into()),
+                        if t.revoked_ms.is_some() {
+                            "revoked"
+                        } else {
+                            "active"
+                        }
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            TokenAction::Revoke { id } => match store.revoke_api_token(&id) {
+                Ok(t) => {
+                    audit(
+                        "user.token_revoked",
+                        &t.username,
+                        Some(format!("token {}", t.token_id)),
+                    );
+                    println!("token {} revoked (was {}'s)", t.token_id, t.username);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            },
+        },
         UserAction::Disable { username } => {
             let user = match store.get_user(&username) {
                 Ok(Some(u)) => u,
