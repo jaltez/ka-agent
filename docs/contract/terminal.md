@@ -101,8 +101,9 @@ turn's stored text (never automatically).
 
 The same keys and the same rows on the whole screen. It is the first
 client built on the operator protocol alone: it reaches the agent only
-through `attach` and `say`, and takes the inline client's parts instead of
-copying them.
+through `attach` and `say`, and its operator panels through the same
+operations on the admin socket (`ka_agent_channels::ops`), and takes the
+inline client's parts instead of copying them.
 
 - Fixed at the bottom: the draft (soft-wrapped, the `»` prompt) and, above
   it, the status line. Above them one row, in this order of precedence: the
@@ -122,6 +123,18 @@ copying them.
   newest card as in the inline client.
 - A resized terminal is followed without a key: an idle screen is laid out
   again four times a second and painted only when the size changed.
+- Ctrl-P (or the local `/ops` command) opens the operator panels: a
+  palette of `status`, `queue`, `approvals`, `tasks`, `memory`, `models`,
+  `logs`, `usage` and `audit`, read through the same operations the web
+  panel and `/v1/op` serve. A panel is modal: ↑/↓ (or `j`/`k`) select or
+  scroll, `r` refreshes, `y`/`n`/`s` decide an approval (or accept/reject
+  a memory candidate), `x` removes/cancels/forgets the selected row, `p`
+  pauses or resumes a cron or trigger, `t` runs one now, `c` clears the
+  queue and `u` undoes the last memory commit; Esc returns to the palette
+  and `q` closes. An open panel follows its own events (an approval, the
+  queue depth, a reminder, a memory proposal) without a key. Each fetch is
+  synchronous with the endpoint's 3 s cap; with no daemon running, the
+  TUI's own local host serves the same socket.
 
 Nothing the model wrote reaches the terminal as an escape. Every row is
 cut into styled runs first: the renderer's weight and color codes are

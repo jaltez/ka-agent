@@ -85,7 +85,9 @@ leaves. Details: `docs/contract/terminal.md`.
 
 `ka-agent tui` is the same chat on the whole screen, with the same keys: the
 transcript and the answer streaming in above a live status line and the
-draft.
+draft. Ctrl-P opens the operator panels (status, queue, approvals, tasks,
+memory, models, logs, usage, audit) over the same operations the web panel
+uses.
 
 ## What it can do
 

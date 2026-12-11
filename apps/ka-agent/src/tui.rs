@@ -24,6 +24,7 @@ use ratatui_core::layout::{Position, Rect};
 use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::terminal::{Frame, Terminal};
 use ratatui_crossterm::CrosstermBackend;
+use serde_json::json;
 use unicode_width::UnicodeWidthChar as _;
 
 use crate::chat::Backend as Session;
@@ -581,8 +582,639 @@ fn compose(screen: &mut Screen, editor: &Editor, quit_armed: bool, area: Rect) -
     }
 }
 
+/// An operator surface over the chat: the palette, or one panel.
+#[derive(Debug)]
+enum Overlay {
+    Palette { at: usize },
+    Panel(Panel),
+}
+
+/// One operator panel: its rows, its selectable items and the keys it takes.
+#[derive(Debug)]
+struct Panel {
+    kind: PanelKind,
+    title: String,
+    /// Read-only rows below the items (a status report, a log tail, a table).
+    lines: Vec<String>,
+    items: Vec<PanelItem>,
+    at: usize,
+    /// First read-only line shown; ↑/↓ scroll a panel with no items.
+    offset: usize,
+    footer: String,
+    error: Option<String>,
+}
+
+/// One selectable row: the operation id, the row as shown, and what the
+/// keys do to it.
+#[derive(Clone, Debug)]
+struct PanelItem {
+    id: String,
+    row: String,
+    action: ItemAction,
+    /// What the pause key will do next.
+    paused: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ItemAction {
+    QueueRemove,
+    Approval,
+    MemoryCandidate,
+    MemoryEntry,
+    TaskCron,
+    TaskTrigger,
+    TaskReminder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelKind {
+    Status,
+    Queue,
+    Approvals,
+    Tasks,
+    Memory,
+    Models,
+    Logs,
+    Usage,
+    Audit,
+}
+
+/// The palette's entries, in order.
+const PANELS: [(&str, PanelKind); 9] = [
+    ("status", PanelKind::Status),
+    ("queue", PanelKind::Queue),
+    ("approvals", PanelKind::Approvals),
+    ("tasks", PanelKind::Tasks),
+    ("memory", PanelKind::Memory),
+    ("models", PanelKind::Models),
+    ("logs", PanelKind::Logs),
+    ("usage", PanelKind::Usage),
+    ("audit", PanelKind::Audit),
+];
+
+/// One admin request from a panel. A sync request on a healthy host is a
+/// few milliseconds; the 3 s cap keeps a wedged one from freezing the
+/// client for longer.
+fn panel_request(paths: &Paths, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    crate::admin::request(paths, req).map_err(|e| e.to_string())
+}
+
+/// Fetch one panel from the running host: the daemon, or the TUI's own
+/// local host, which serves the same admin socket.
+fn open_panel(paths: &Paths, kind: PanelKind) -> Panel {
+    let (title, op, footer) = match kind {
+        PanelKind::Status => ("status", "status", "r refresh · Esc palette · q close"),
+        PanelKind::Queue => (
+            "queue",
+            "queue",
+            "↑↓ select · x remove · c clear · r refresh · Esc palette · q close",
+        ),
+        PanelKind::Approvals => (
+            "approvals",
+            "approvals",
+            "↑↓ select · y allow · n deny · s session · r refresh · Esc palette · q close",
+        ),
+        PanelKind::Tasks => (
+            "tasks",
+            "tasks",
+            "↑↓ select · p pause/resume · t run now · x remove · r refresh · Esc palette · q close",
+        ),
+        PanelKind::Memory => (
+            "memory",
+            "memory",
+            "↑↓ select · y accept · n reject · x forget · u undo · r refresh · Esc palette · q close",
+        ),
+        PanelKind::Models => ("models", "model", "r refresh · Esc palette · q close"),
+        PanelKind::Logs => (
+            "logs",
+            "logs",
+            "↑↓ scroll · r refresh · Esc palette · q close",
+        ),
+        PanelKind::Usage => (
+            "usage",
+            "usage",
+            "↑↓ scroll · r refresh · Esc palette · q close",
+        ),
+        PanelKind::Audit => (
+            "audit",
+            "audit",
+            "↑↓ scroll · r refresh · Esc palette · q close",
+        ),
+    };
+    let mut panel = Panel {
+        kind,
+        title: title.into(),
+        lines: Vec::new(),
+        items: Vec::new(),
+        at: 0,
+        offset: 0,
+        footer: footer.into(),
+        error: None,
+    };
+    match panel_request(paths, &json!({ "op": op })) {
+        Ok(v) => fill_panel(&mut panel, &v),
+        Err(e) => panel.error = Some(e),
+    }
+    panel
+}
+
+/// Turn one operation's reply into the panel's rows.
+fn fill_panel(panel: &mut Panel, v: &serde_json::Value) {
+    if v["ok"] != json!(true) {
+        panel.error = Some(
+            v["error"]
+                .as_str()
+                .unwrap_or("the host refused the request")
+                .to_string(),
+        );
+        return;
+    }
+    panel.offset = 0;
+    match panel.kind {
+        PanelKind::Status => {
+            let r = &v["report"];
+            let text = |k: &str| r[k].as_str().unwrap_or("").to_string();
+            let model = r["model"].as_str().unwrap_or("(none)");
+            let budget = match r["limit_usd"].as_f64() {
+                Some(cap) => format!(
+                    "${:.4} of ${cap:.2}",
+                    r["spent_usd"].as_f64().unwrap_or(0.0)
+                ),
+                None => format!("${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
+            };
+            panel.lines = vec![
+                format!("state      {}", text("status")),
+                format!("mode       {}", text("mode")),
+                format!("model      {model}"),
+                format!("persona    {}", text("persona")),
+                format!(
+                    "worker     {}",
+                    if r["worker_running"].as_bool().unwrap_or(false) {
+                        "running"
+                    } else {
+                        "stopped"
+                    }
+                ),
+                format!("queue      {} waiting", r["queue"].as_i64().unwrap_or(0)),
+                format!(
+                    "approvals  {} pending",
+                    r["pending_approvals"].as_i64().unwrap_or(0)
+                ),
+                format!("today      {budget}"),
+                format!("session    {}", text("session_id")),
+            ];
+        }
+        PanelKind::Queue => {
+            let items = v["queue"].as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                panel.lines = vec!["the queue is empty".into()];
+            }
+            panel.items = items
+                .iter()
+                .map(|q| PanelItem {
+                    id: q["id"].as_str().unwrap_or("").to_string(),
+                    row: format!(
+                        "{}  {}  {}",
+                        q["id"]
+                            .as_str()
+                            .map(ka_agent_core::ids::short_id)
+                            .unwrap_or_default(),
+                        q["source"].as_str().unwrap_or(""),
+                        q["text"].as_str().unwrap_or("")
+                    ),
+                    action: ItemAction::QueueRemove,
+                    paused: false,
+                })
+                .collect();
+        }
+        PanelKind::Approvals => {
+            let items = v["approvals"].as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                panel.lines = vec!["nothing waiting — no engine is blocked on an ask".into()];
+            }
+            panel.items = items
+                .iter()
+                .map(|a| PanelItem {
+                    id: a["id"].as_str().unwrap_or("").to_string(),
+                    row: format!(
+                        "{}{}",
+                        a["question"].as_str().unwrap_or(""),
+                        if a["escalated"].as_bool().unwrap_or(false) {
+                            "  (escalated)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    action: ItemAction::Approval,
+                    paused: false,
+                })
+                .collect();
+        }
+        PanelKind::Tasks => {
+            let mut items = Vec::new();
+            for t in v["tasks"].as_array().cloned().unwrap_or_default() {
+                let kind = t["kind"].as_str().unwrap_or("");
+                items.push(PanelItem {
+                    id: t["id"].as_str().unwrap_or("").to_string(),
+                    row: format!(
+                        "{}  {}  {}",
+                        t["label"].as_str().unwrap_or(kind),
+                        t["next"].as_str().unwrap_or("-"),
+                        t["title"].as_str().unwrap_or("")
+                    ),
+                    action: if kind == "reminder" {
+                        ItemAction::TaskReminder
+                    } else {
+                        ItemAction::TaskCron
+                    },
+                    paused: t["paused"].as_bool().unwrap_or(false),
+                });
+            }
+            for t in v["triggers"].as_array().cloned().unwrap_or_default() {
+                items.push(PanelItem {
+                    id: t["id"].as_str().unwrap_or("").to_string(),
+                    row: format!(
+                        "{}  {}  {}",
+                        t["kind"].as_str().unwrap_or("trigger"),
+                        t["next"].as_str().unwrap_or("-"),
+                        t["title"].as_str().unwrap_or("")
+                    ),
+                    action: ItemAction::TaskTrigger,
+                    paused: t["paused"].as_bool().unwrap_or(false),
+                });
+            }
+            if items.is_empty() {
+                panel.lines = vec!["nothing scheduled".into()];
+            }
+            panel.items = items;
+        }
+        PanelKind::Memory => {
+            let mut items = Vec::new();
+            for c in v["candidates"].as_array().cloned().unwrap_or_default() {
+                items.push(PanelItem {
+                    id: c["id"].as_str().unwrap_or("").to_string(),
+                    row: format!(
+                        "candidate  {} ({})  {}",
+                        c["source"].as_str().unwrap_or(""),
+                        c["role"].as_str().unwrap_or(""),
+                        c["text"].as_str().unwrap_or("")
+                    ),
+                    action: ItemAction::MemoryCandidate,
+                    paused: false,
+                });
+            }
+            for e in v["entries"].as_array().cloned().unwrap_or_default() {
+                items.push(PanelItem {
+                    id: e["id"].as_str().unwrap_or("").to_string(),
+                    row: format!(
+                        "entry  {}  {}",
+                        e["file"].as_str().unwrap_or(""),
+                        e["text"].as_str().unwrap_or("")
+                    ),
+                    action: ItemAction::MemoryEntry,
+                    paused: false,
+                });
+            }
+            let mut lines = vec![format!(
+                "memory     {}B / {}B{}",
+                v["total_bytes"].as_u64().unwrap_or(0),
+                v["budget_bytes"].as_u64().unwrap_or(0),
+                if v["truncated"].as_bool().unwrap_or(false) {
+                    " (truncated)"
+                } else {
+                    ""
+                }
+            )];
+            let log = v["log"].as_array().cloned().unwrap_or_default();
+            for c in log.iter().take(5) {
+                lines.push(format!(
+                    "commit     {} {}",
+                    c["hash"]
+                        .as_str()
+                        .map(ka_agent_core::ids::short_id)
+                        .unwrap_or_default(),
+                    c["subject"].as_str().unwrap_or("")
+                ));
+            }
+            if items.is_empty() {
+                lines.insert(0, "no candidates, no accepted entries".into());
+            }
+            panel.lines = lines;
+            panel.items = items;
+        }
+        PanelKind::Models => {
+            let m = &v["model"];
+            let key = match m["key"]["state"].as_str() {
+                Some("missing") => format!("missing {}", m["key"]["env"].as_str().unwrap_or("")),
+                Some(state) => state.to_string(),
+                None => "-".into(),
+            };
+            let first = m["persona"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            panel.lines = vec![
+                format!("model      {}", m["model"].as_str().unwrap_or("(none)")),
+                format!("key        {key}"),
+                format!("mode       {}", m["mode"].as_str().unwrap_or("")),
+                format!(
+                    "effort     {}",
+                    m["effort"].as_str().unwrap_or("model default")
+                ),
+                format!(
+                    "providers  {}",
+                    m["providers"].as_array().map(|a| a.len()).unwrap_or(0)
+                ),
+                format!("persona    {first}"),
+            ];
+        }
+        PanelKind::Logs => {
+            let logs = &v["logs"];
+            let mut lines = vec![format!(
+                "{} · {} lines",
+                logs["path"].as_str().unwrap_or(""),
+                logs["total_lines"].as_u64().unwrap_or(0)
+            )];
+            lines.extend(
+                logs["tail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .map(str::to_string),
+            );
+            panel.lines = lines;
+        }
+        PanelKind::Usage => {
+            let usage = &v["usage"];
+            let cap = usage["cap_daily_usd"].as_f64();
+            let today = usage["today_cost"].as_f64().unwrap_or(0.0);
+            panel.lines.push(match cap {
+                Some(c) => format!("today      ${today:.4} of ${c:.2}"),
+                None => format!("today      ${today:.4} (no cap)"),
+            });
+            for u in usage["users"].as_array().cloned().unwrap_or_default() {
+                panel.lines.push(format!(
+                    "user       {:<16} {} tok  ${:.4}  {}",
+                    u["user"].as_str().unwrap_or(""),
+                    u["tokens"].as_u64().unwrap_or(0),
+                    u["cost"].as_f64().unwrap_or(0.0),
+                    u["quota_daily_usd"]
+                        .as_f64()
+                        .map(|q| format!("${q:.2}/day"))
+                        .unwrap_or_else(|| "role/profile".into())
+                ));
+            }
+            panel.lines.push(String::new());
+            let rows = usage["rows"].as_array().cloned().unwrap_or_default();
+            for r in rows.iter().rev().take(30) {
+                panel.lines.push(format!(
+                    "{}  {:<14} {:<20} {:>3}t  ${:.4}",
+                    r["day"].as_str().unwrap_or(""),
+                    r["user"].as_str().unwrap_or(""),
+                    r["model"].as_str().unwrap_or(""),
+                    r["turns"].as_u64().unwrap_or(0),
+                    r["cost"].as_f64().unwrap_or(0.0)
+                ));
+            }
+        }
+        PanelKind::Audit => {
+            for r in v["audit"].as_array().cloned().unwrap_or_default() {
+                panel.lines.push(format!(
+                    "{}  {}  {}  {}",
+                    r["at"].as_str().unwrap_or(""),
+                    r["actor"].as_str().unwrap_or(""),
+                    r["action"].as_str().unwrap_or(""),
+                    r["subject"].as_str().unwrap_or("")
+                ));
+            }
+            if panel.lines.is_empty() {
+                panel.lines.push("no audit records".into());
+            }
+        }
+    }
+    if panel.at >= panel.items.len() {
+        panel.at = 0;
+    }
+}
+
+/// Apply one key to a panel: selection, refresh, or its mutation.
+fn panel_key(paths: &Paths, panel: &mut Panel, key: &Key) {
+    let item = panel.items.get(panel.at).cloned();
+    let refresh = match key {
+        Key::Up | Key::Char('k') => {
+            if panel.items.is_empty() {
+                if panel.offset > 0 {
+                    panel.offset -= 1;
+                }
+            } else if panel.at > 0 {
+                panel.at -= 1;
+            }
+            false
+        }
+        Key::Down | Key::Char('j') => {
+            if panel.items.is_empty() {
+                if panel.offset + 1 < panel.lines.len() {
+                    panel.offset += 1;
+                }
+            } else if panel.at + 1 < panel.items.len() {
+                panel.at += 1;
+            }
+            false
+        }
+        Key::Char('r') => true,
+        Key::Char('c') if panel.kind == PanelKind::Queue => {
+            let _ = panel_request(paths, &json!({ "op": "queue_clear" }));
+            true
+        }
+        Key::Char('u') if panel.kind == PanelKind::Memory => {
+            let _ = panel_request(paths, &json!({ "op": "memory_undo" }));
+            true
+        }
+        Key::Char('y') => decide(paths, item.as_ref(), "y"),
+        Key::Char('n') => decide(paths, item.as_ref(), "n"),
+        Key::Char('s') => decide(paths, item.as_ref(), "session"),
+        Key::Char('x') => remove_item(paths, item.as_ref()),
+        Key::Char('p') => pause_item(paths, item.as_ref()),
+        Key::Char('t') => run_item(paths, item.as_ref()),
+        _ => false,
+    };
+    if refresh {
+        let kind = panel.kind;
+        *panel = open_panel(paths, kind);
+    }
+}
+
+/// The y/n/s keys: an approval decision, or a memory review decision.
+fn decide(paths: &Paths, item: Option<&PanelItem>, decision: &str) -> bool {
+    let Some(item) = item else { return false };
+    let req = match (item.action, decision) {
+        (ItemAction::Approval, _) => json!({
+            "op": "approval_decide",
+            "id": item.id.as_str(),
+            "decision": decision,
+        }),
+        (ItemAction::MemoryCandidate, "y") => json!({
+            "op": "memory_candidate",
+            "id": item.id.as_str(),
+            "decision": "y",
+        }),
+        (ItemAction::MemoryCandidate, "n") => json!({
+            "op": "memory_candidate",
+            "id": item.id.as_str(),
+            "decision": "n",
+        }),
+        _ => return false,
+    };
+    let _ = panel_request(paths, &req);
+    true
+}
+
+/// The x key: drop the selected row from its list.
+fn remove_item(paths: &Paths, item: Option<&PanelItem>) -> bool {
+    let Some(item) = item else { return false };
+    let req = match item.action {
+        ItemAction::QueueRemove => {
+            json!({ "op": "queue_remove", "id": item.id.as_str() })
+        }
+        ItemAction::MemoryEntry => {
+            json!({ "op": "memory_forget", "id": item.id.as_str() })
+        }
+        ItemAction::TaskCron => json!({
+            "op": "task_cron",
+            "id": item.id.as_str(),
+            "action": "remove",
+        }),
+        ItemAction::TaskTrigger => json!({
+            "op": "task_trigger",
+            "id": item.id.as_str(),
+            "action": "remove",
+        }),
+        ItemAction::TaskReminder => json!({ "op": "task_cancel", "id": item.id.as_str() }),
+        _ => return false,
+    };
+    let _ = panel_request(paths, &req);
+    true
+}
+
+/// The p key: pause or resume a cron or trigger.
+fn pause_item(paths: &Paths, item: Option<&PanelItem>) -> bool {
+    let Some(item) = item else { return false };
+    let action = if item.paused { "resume" } else { "pause" };
+    let req = match item.action {
+        ItemAction::TaskCron => json!({
+            "op": "task_cron",
+            "id": item.id.as_str(),
+            "action": action,
+        }),
+        ItemAction::TaskTrigger => json!({
+            "op": "task_trigger",
+            "id": item.id.as_str(),
+            "action": action,
+        }),
+        _ => return false,
+    };
+    let _ = panel_request(paths, &req);
+    true
+}
+
+/// The t key: arm a cron or trigger for the next tick.
+fn run_item(paths: &Paths, item: Option<&PanelItem>) -> bool {
+    let Some(item) = item else { return false };
+    let req = match item.action {
+        ItemAction::TaskCron => json!({
+            "op": "task_cron",
+            "id": item.id.as_str(),
+            "action": "trigger",
+        }),
+        ItemAction::TaskTrigger => json!({
+            "op": "task_trigger",
+            "id": item.id.as_str(),
+            "action": "trigger",
+        }),
+        _ => return false,
+    };
+    let _ = panel_request(paths, &req);
+    true
+}
+
+/// Paint the overlay over the whole frame: the chat is modal while a panel
+/// is open, so every cell is rewritten. Returns the cursor's row.
+fn draw_overlay(buffer: &mut Buffer, area: Rect, overlay: &Overlay) -> u16 {
+    buffer.reset();
+    let right = area.right();
+    let mut y = area.y;
+    let line = |buffer: &mut Buffer, y: &mut u16, spans: &[(String, Style)]| {
+        if *y < area.bottom() {
+            draw_row(buffer, area.x, *y, right, spans);
+            *y += 1;
+        }
+    };
+    let cursor = match overlay {
+        Overlay::Palette { at } => {
+            line(buffer, &mut y, &[(String::from("operator panels"), bold())]);
+            line(buffer, &mut y, &[(String::new(), dim())]);
+            for (i, (name, _)) in PANELS.iter().enumerate() {
+                let (mark, style) = if i == *at {
+                    ("▸ ", Style::new().add_modifier(Modifier::REVERSED))
+                } else {
+                    ("  ", Style::new())
+                };
+                line(buffer, &mut y, &[(format!("{mark}{name}"), style)]);
+            }
+            line(buffer, &mut y, &[(String::new(), dim())]);
+            line(
+                buffer,
+                &mut y,
+                &[(String::from("↑↓ move · Enter open · q close"), dim())],
+            );
+            area.y + 2 + *at as u16
+        }
+        Overlay::Panel(panel) => {
+            line(buffer, &mut y, &[(panel.title.clone(), bold())]);
+            if let Some(e) = &panel.error {
+                line(
+                    buffer,
+                    &mut y,
+                    &[(format!("! {e}"), Style::new().fg(Color::Red))],
+                );
+            }
+            for (i, item) in panel.items.iter().enumerate() {
+                let style = if i == panel.at {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::new()
+                };
+                line(buffer, &mut y, &[(item.row.clone(), style)]);
+            }
+            for row in panel.lines.iter().skip(panel.offset) {
+                line(buffer, &mut y, &[(row.clone(), Style::new())]);
+            }
+            if area.height > 0 {
+                draw_row(
+                    buffer,
+                    area.x,
+                    area.bottom() - 1,
+                    right,
+                    &[(panel.footer.clone(), dim())],
+                );
+            }
+            area.y + 1 + panel.at as u16
+        }
+    };
+    cursor.min(area.bottom().saturating_sub(1))
+}
+
 /// Paint one frame.
-fn draw(screen: &mut Screen, editor: &Editor, quit_armed: bool, frame: &mut Frame<'_>) {
+fn draw(
+    screen: &mut Screen,
+    editor: &Editor,
+    quit_armed: bool,
+    overlay: Option<&Overlay>,
+    frame: &mut Frame<'_>,
+) {
     let mut picture = compose(screen, editor, quit_armed, frame.area());
     let place = &picture.place;
     let right = place.transcript.right();
@@ -625,6 +1257,12 @@ fn draw(screen: &mut Screen, editor: &Editor, quit_armed: bool, frame: &mut Fram
     }
     for (i, row) in picture.draft.iter().enumerate() {
         draw_row(buffer, place.draft.x, place.draft.y + i as u16, right, row);
+    }
+    if let Some(overlay) = overlay {
+        let area = frame.area();
+        let cursor_y = draw_overlay(frame.buffer_mut(), area, overlay);
+        frame.set_cursor_position(Position::new(0, cursor_y));
+        return;
     }
     frame.set_cursor_position(place.cursor);
 }
@@ -721,6 +1359,8 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
     let mut pending_card: Option<PendingCard> = None;
     let mut quit_armed = None;
     let mut busy = false;
+    // The palette or one operator panel, drawn over the chat.
+    let mut overlay: Option<Overlay> = None;
     // Why the loop failed, said once the screen is given back.
     let mut why: Option<String> = None;
     // The terminal's size when the screen was last painted, and whether
@@ -738,9 +1378,15 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
         // the next is read. The idle tick paints a resized terminal alone.
         let size = terminal_size::terminal_size();
         if !idle_tick || size != painted_at {
-            if let Err(e) =
-                terminal.draw(|frame| draw(&mut screen, &editor, quit_armed.is_some(), frame))
-            {
+            if let Err(e) = terminal.draw(|frame| {
+                draw(
+                    &mut screen,
+                    &editor,
+                    quit_armed.is_some(),
+                    overlay.as_ref(),
+                    frame,
+                )
+            }) {
                 why = Some(format!("cannot draw on this terminal: {e}"));
                 break Left::Failed;
             }
@@ -766,6 +1412,26 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
                     }
                     chat::track_card(&mut pending_card, &env.ev);
                     screen.show(&env);
+                    // An open panel follows its own events (the queue and
+                    // the approval cards are the ones that move).
+                    let refresh = match &overlay {
+                        Some(Overlay::Panel(panel)) => matches!(
+                            (panel.kind, &env.ev),
+                            (
+                                PanelKind::Approvals,
+                                AgentEvent::Approval { .. } | AgentEvent::ApprovalSettled { .. }
+                            ) | (PanelKind::Queue, AgentEvent::Queue { .. })
+                                | (PanelKind::Tasks, AgentEvent::Reminder { .. })
+                                | (PanelKind::Memory, AgentEvent::MemoryProposal { .. })
+                        ),
+                        _ => false,
+                    };
+                    if refresh
+                        && let Some(Overlay::Panel(panel)) = &mut overlay
+                    {
+                        let kind = panel.kind;
+                        *panel = open_panel(&paths, kind);
+                    }
                     // A bell and a desktop notification go out between
                     // frames, on their own.
                     if let Some(notice) = term::attend(&mut editor, &screen.view, &env.ev) {
@@ -785,6 +1451,48 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
                     screen.view.focused = focused;
                     continue;
                 }
+                // A panel owns every key until it closes: it is modal.
+                if overlay.is_some() {
+                    let mut close = false;
+                    let mut next: Option<Overlay> = None;
+                    if let Some(active) = overlay.as_mut() {
+                        match active {
+                            Overlay::Palette { at } => match &key {
+                                Key::Up | Key::Char('k') => {
+                                    if *at > 0 {
+                                        *at -= 1;
+                                    }
+                                }
+                                Key::Down | Key::Char('j') => {
+                                    if *at + 1 < PANELS.len() {
+                                        *at += 1;
+                                    }
+                                }
+                                Key::Enter => {
+                                    next = Some(Overlay::Panel(open_panel(&paths, PANELS[*at].1)));
+                                }
+                                Key::Esc | Key::Char('q') | Key::Interrupt => close = true,
+                                _ => {}
+                            },
+                            Overlay::Panel(panel) => match &key {
+                                Key::Esc => next = Some(Overlay::Palette { at: 0 }),
+                                Key::Char('q') | Key::Interrupt => close = true,
+                                other => panel_key(&paths, panel, other),
+                            },
+                        }
+                    }
+                    if close {
+                        overlay = None;
+                    } else if let Some(o) = next {
+                        overlay = Some(o);
+                    }
+                    continue;
+                }
+                // Ctrl-P opens the palette from anywhere in the client.
+                if matches!(key, Key::Ctrl('p')) {
+                    overlay = Some(Overlay::Palette { at: 0 });
+                    continue;
+                }
                 // The reverse search takes the keys until it ends.
                 if search.is_some() {
                     policy::search_key(&mut search, &history, &mut editor, key);
@@ -797,6 +1505,13 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
                 }
                 match policy::step(&mut editor, &mut history, &mut quit_armed, &key, busy) {
                     Step::Submit(typed) => {
+                        // A local command: the panels are the client's, not
+                        // the model's.
+                        if matches!(typed.trim(), "/ops" | "/panels") {
+                            screen.said(&typed);
+                            overlay = Some(Overlay::Palette { at: 0 });
+                            continue;
+                        }
                         screen.said(&typed);
                         let (text, answered) =
                             chat::resolve_submission(&typed, pending_card.as_ref());
@@ -938,11 +1653,23 @@ mod tests {
         editor: &Editor,
         quit_armed: bool,
     ) -> (Vec<String>, Layout, Buffer) {
+        frame_with(width, height, screen, editor, quit_armed, None)
+    }
+
+    /// The same, with an operator overlay drawn over the chat.
+    fn frame_with(
+        width: u16,
+        height: u16,
+        screen: &mut Screen,
+        editor: &Editor,
+        quit_armed: bool,
+        overlay: Option<&Overlay>,
+    ) -> (Vec<String>, Layout, Buffer) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let area = Rect::new(0, 0, width, height);
         let place = compose(screen, editor, quit_armed, area).place;
         terminal
-            .draw(|frame| draw(screen, editor, quit_armed, frame))
+            .draw(|frame| draw(screen, editor, quit_armed, overlay, frame))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let rows = (0..height).map(|y| row(&buffer, y)).collect();
@@ -951,6 +1678,133 @@ mod tests {
 
     fn fresh() -> (Screen, Editor) {
         (Screen::new("Ka".into()), Editor::default())
+    }
+
+    #[test]
+    fn the_palette_lists_the_panels() {
+        let (mut screen, editor) = fresh();
+        let overlay = Overlay::Palette { at: 1 };
+        let (rows, _, _) = frame_with(40, 8, &mut screen, &editor, false, Some(&overlay));
+        assert_eq!(rows[0], "operator panels", "{rows:?}");
+        assert_eq!(rows[2], "  status", "{rows:?}");
+        assert_eq!(rows[3], "▸ queue", "{rows:?}");
+        assert_eq!(rows[4], "  approvals", "{rows:?}");
+    }
+
+    #[test]
+    fn a_panel_shows_its_items_lines_and_footer() {
+        let (mut screen, editor) = fresh();
+        let overlay = Overlay::Panel(Panel {
+            kind: PanelKind::Approvals,
+            title: "approvals".into(),
+            lines: vec!["nothing waiting".into()],
+            items: vec![PanelItem {
+                id: "approval_1".into(),
+                row: "deploy the site?".into(),
+                action: ItemAction::Approval,
+                paused: false,
+            }],
+            at: 0,
+            offset: 0,
+            footer: "y allow · n deny".into(),
+            error: None,
+        });
+        let (rows, _, _) = frame_with(40, 6, &mut screen, &editor, false, Some(&overlay));
+        assert_eq!(rows[0], "approvals", "{rows:?}");
+        assert_eq!(rows[1], "deploy the site?", "{rows:?}");
+        assert_eq!(rows[2], "nothing waiting", "{rows:?}");
+        assert_eq!(rows[5], "y allow · n deny", "{rows:?}");
+    }
+
+    #[test]
+    fn an_empty_panel_says_so() {
+        let mut panel = Panel {
+            kind: PanelKind::Queue,
+            title: "queue".into(),
+            lines: Vec::new(),
+            items: Vec::new(),
+            at: 0,
+            offset: 0,
+            footer: String::new(),
+            error: None,
+        };
+        fill_panel(&mut panel, &json!({"ok": true, "queue": []}));
+        assert_eq!(panel.lines, vec!["the queue is empty".to_string()]);
+        let mut refused = Panel {
+            kind: PanelKind::Status,
+            title: "status".into(),
+            lines: Vec::new(),
+            items: Vec::new(),
+            at: 0,
+            offset: 0,
+            footer: String::new(),
+            error: None,
+        };
+        fill_panel(&mut refused, &json!({"error": "the host is not running"}));
+        assert_eq!(refused.error.as_deref(), Some("the host is not running"));
+    }
+
+    /// An empty panel of one kind, for a fill test.
+    fn empty(kind: PanelKind) -> Panel {
+        Panel {
+            kind,
+            title: String::new(),
+            lines: Vec::new(),
+            items: Vec::new(),
+            at: 0,
+            offset: 0,
+            footer: String::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn the_tasks_panel_lists_schedules_and_triggers() {
+        let mut panel = empty(PanelKind::Tasks);
+        fill_panel(
+            &mut panel,
+            &json!({"ok": true,
+                "tasks": [{"id": "task_1", "kind": "cron", "label": "cron · watcher",
+                           "next": "in 5m", "title": "build", "paused": true}],
+                "triggers": [{"id": "task_2", "kind": "webhook", "next": "on delivery",
+                              "title": "ci", "paused": false}]}),
+        );
+        assert_eq!(panel.items.len(), 2, "{panel:?}");
+        assert_eq!(panel.items[0].action, ItemAction::TaskCron);
+        assert!(panel.items[0].paused);
+        assert_eq!(panel.items[1].action, ItemAction::TaskTrigger);
+        assert!(panel.items[0].row.contains("cron · watcher"));
+    }
+
+    #[test]
+    fn the_memory_panel_lists_candidates_and_entries() {
+        let mut panel = empty(PanelKind::Memory);
+        fill_panel(
+            &mut panel,
+            &json!({"ok": true, "total_bytes": 10, "budget_bytes": 100, "truncated": false,
+                "candidates": [{"id": "c1", "source": "web", "role": "admin", "text": "one"}],
+                "entries": [{"id": "e1", "file": "facts", "text": "two", "source": "web"}],
+                "log": [{"hash": "abcdef0123", "subject": "memory: add", "at": "now"}]}),
+        );
+        assert_eq!(panel.items.len(), 2, "{panel:?}");
+        assert_eq!(panel.items[0].action, ItemAction::MemoryCandidate);
+        assert_eq!(panel.items[1].action, ItemAction::MemoryEntry);
+        assert!(panel.lines[0].contains("10B / 100B"), "{panel:?}");
+        assert!(panel.lines[1].contains("memory: add"), "{panel:?}");
+    }
+
+    #[test]
+    fn the_models_panel_shows_the_session_choices() {
+        let mut panel = empty(PanelKind::Models);
+        fill_panel(
+            &mut panel,
+            &json!({"ok": true, "model": {"model": "zai/glm", "key": {"state": "present"},
+                "mode": "ask", "effort": "low",
+                "providers": [{"name": "zai"}], "persona": "# Ka\nbe kind"}}),
+        );
+        assert!(panel.lines[0].contains("zai/glm"), "{panel:?}");
+        assert!(panel.lines[4].contains('1'), "{panel:?}");
+        assert!(panel.lines[5].contains("# Ka"), "{panel:?}");
     }
 
     #[test]

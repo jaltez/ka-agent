@@ -705,3 +705,68 @@ fn full_screen_client_completes_searches_the_history_and_edits_outside() {
     assert!(read.contains("rests."), "the farewell:\n{read}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Ctrl-P: the operator panels, from any point in the full-screen client.
+const CTRL_P: &str = "\u{10}";
+
+/// The operator panels over the local host the TUI starts: the palette, the
+/// status report, and the queue panel - the same operations the daemon and
+/// the web panel serve.
+#[test]
+fn the_operator_panels_read_the_host() {
+    let root = temp_root("panels");
+    let mut tui = Pty::start(&root, &["tui"]);
+    tui.wait_for("the prompt", Duration::from_secs(10), |read| {
+        read.contains("»")
+    });
+    tui.keys(CTRL_P);
+    tui.wait_for("the palette", Duration::from_secs(5), |read| {
+        read.contains("operator panels")
+    });
+    tui.keys(ENTER);
+    tui.wait_for("the status panel", Duration::from_secs(5), |read| {
+        read.contains("state")
+    });
+    // Only the frames after this point matter: the palette's reopening must
+    // be seen, not remembered from the first time it was drawn.
+    tui.read.clear();
+    tui.keys("\u{1b}");
+    tui.wait_for("the palette again", Duration::from_secs(5), |read| {
+        read.contains("▸ status")
+    });
+    tui.keys("\u{1b}[B");
+    tui.wait_for("queue selected", Duration::from_secs(5), |read| {
+        read.contains("▸ queue")
+    });
+    tui.keys(ENTER);
+    // The panel's rows are written as runs split by cursor moves, so the
+    // footer is the contiguous marker that it drew.
+    tui.wait_for("the queue panel", Duration::from_secs(5), |read| {
+        read.contains("x remove")
+    });
+    // Tasks, memory and the log tail, from the same palette.
+    tui.read.clear();
+    tui.keys("\u{1b}");
+    tui.keys("\u{1b}[B\u{1b}[B\u{1b}[B"); // status -> tasks
+    tui.keys(ENTER);
+    tui.wait_for("the tasks panel", Duration::from_secs(5), |read| {
+        read.contains("p pause/resume")
+    });
+    tui.keys("\u{1b}");
+    tui.keys("\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B"); // -> memory
+    tui.keys(ENTER);
+    tui.wait_for("the memory panel", Duration::from_secs(5), |read| {
+        read.contains("y accept")
+    });
+    tui.keys("\u{1b}");
+    tui.keys("\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B\u{1b}[B"); // -> logs
+    tui.keys(ENTER);
+    tui.wait_for("the logs panel", Duration::from_secs(5), |read| {
+        read.contains("daemon.log")
+    });
+    tui.keys("q");
+    tui.keys("/quit\r");
+    let (status, read) = tui.finish();
+    assert!(status.success(), "exit was {status:?}; read:\n{read}");
+    let _ = std::fs::remove_dir_all(&root);
+}
