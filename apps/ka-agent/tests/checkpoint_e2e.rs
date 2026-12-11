@@ -18,6 +18,7 @@ struct Chat {
     child: Child,
     rx: Receiver<String>,
     seen: std::cell::RefCell<String>,
+    log: std::path::PathBuf,
 }
 
 impl Drop for Chat {
@@ -50,7 +51,9 @@ fn spawn_chat(root: &std::path::Path, scenario: &std::path::Path) -> Chat {
         .env_remove("KA_MODEL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(root.join("chat.stderr")).unwrap(),
+        ))
         .spawn()
         .unwrap();
     let rx = {
@@ -70,6 +73,7 @@ fn spawn_chat(root: &std::path::Path, scenario: &std::path::Path) -> Chat {
         child,
         rx,
         seen: std::cell::RefCell::new(String::new()),
+        log: root.join("chat.stderr"),
     }
 }
 
@@ -96,8 +100,9 @@ impl Chat {
                 return;
             }
             if Instant::now() >= deadline {
+                let log = std::fs::read_to_string(&self.log).unwrap_or_default();
                 panic!(
-                    "timed out waiting for {needle:?}; transcript:\n{}",
+                    "timed out waiting for {needle:?}; transcript:\n{}\nstderr:\n{log}",
                     self.transcript()
                 );
             }
@@ -122,8 +127,9 @@ impl Chat {
                 return;
             }
             if Instant::now() >= deadline {
+                let log = std::fs::read_to_string(&self.log).unwrap_or_default();
                 panic!(
-                    "timed out waiting for {needle:?}; transcript:\n{}",
+                    "timed out waiting for {needle:?}; transcript:\n{}\nstderr:\n{log}",
                     self.transcript()
                 );
             }
@@ -173,6 +179,7 @@ fn approved_write_checkpoints_and_rewind_restores() {
         }"#,
     );
     let mut chat = spawn_chat(&root, &sc);
+    chat.expect("local session", Duration::from_secs(60));
     let ws = root.join("ws");
     chat.send("fix the file");
     chat.expect("approve:", Duration::from_secs(60));
@@ -182,7 +189,7 @@ fn approved_write_checkpoints_and_rewind_restores() {
     // The second ask follows the first allow (the first card still
     // lingers in the transcript, so wait from a mark).
     let m = chat.mark();
-    chat.expect_from("approve:", m, Duration::from_secs(60));
+    chat.expect_from("echo worse > fix.rs", m, Duration::from_secs(60));
     std::fs::write(ws.join("fix.rs"), "worse\n").unwrap();
     chat.send("/y");
     chat.expect("both writes ran", Duration::from_secs(60));
@@ -232,6 +239,7 @@ fn denied_writes_leave_no_checkpoint() {
         }"#,
     );
     let mut chat = spawn_chat(&root, &sc);
+    chat.expect("local session", Duration::from_secs(60));
     chat.send("try the write");
     chat.expect("approve:", Duration::from_secs(60));
     chat.send("/n");
@@ -262,6 +270,7 @@ fn session_allowed_write_checkpoints_too() {
         }"#,
     );
     let mut chat = spawn_chat(&root, &sc);
+    chat.expect("local session", Duration::from_secs(60));
     chat.send("write it once");
     chat.expect("approve:", Duration::from_secs(60));
     chat.send("/y session");
@@ -295,6 +304,7 @@ fn rewind_refuses_while_cycle_open() {
         }"#,
     );
     let mut chat = spawn_chat(&root, &sc);
+    chat.expect("local session", Duration::from_secs(60));
     let ws = root.join("ws");
     chat.send("first turn");
     chat.expect("approve:", Duration::from_secs(60));
@@ -304,7 +314,7 @@ fn rewind_refuses_while_cycle_open() {
     // Second turn: its ask is pending, the cycle is open.
     chat.send("second turn");
     let m = chat.mark();
-    chat.expect_from("approve:", m, Duration::from_secs(60));
+    chat.expect_from("echo two > f.rs", m, Duration::from_secs(60));
     chat.send("/rewind 1");
     chat.expect("open cycle", Duration::from_secs(30));
     // The workspace is untouched by the refused rewind.
