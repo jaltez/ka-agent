@@ -5,8 +5,7 @@
 //! panel and `ka-agent user|kb|group` cannot drift.
 
 use crate::{Response, escape_html};
-use ka_agent_runtime::Runtime;
-use ka_agent_store::{KbDocInfo, Store};
+use ka_agent_channels::ops;
 
 /// A parsed `application/x-www-form-urlencoded` body.
 pub struct Form {
@@ -133,19 +132,13 @@ fn admin_page(title: &str, subtitle: &str, active: &str, body: String) -> Respon
 }
 
 /// `GET /users`.
-pub fn users(runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
-    let users = store.list_users().unwrap_or_default();
-    let groups = store.list_groups().unwrap_or_default();
-    let group_names: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
+pub fn users(ctx: &ops::OpCtx, msg: Option<&str>) -> Response {
+    let report = ops::users(ctx);
     let mut rows = String::new();
-    for u in &users {
+    for u in &report.users {
         let mut memberships = String::new();
-        for g in &group_names {
-            let checked = if store.groups_of(&u.username).unwrap_or_default().contains(g) {
-                " checked"
-            } else {
-                ""
-            };
+        for g in &report.groups {
+            let checked = if u.groups.contains(g) { " checked" } else { "" };
             memberships.push_str(&format!(
                 "<label class=small><input type=checkbox name=groups value=\"{}\"{checked}> {}</label> ",
                 escape_html(g),
@@ -161,10 +154,7 @@ pub fn users(runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
         } else {
             "<span class=\"ok\">active</span>"
         };
-        let identity_count = store
-            .identities_for_user(&u.username)
-            .map(|v| v.len())
-            .unwrap_or(0);
+        let identity_count = u.identity_count;
         rows.push_str(&format!(
             "<tr><td><code>{name}</code><div class=\"small muted\">{display}</div></td>\
              <td>{role}</td><td>{state}</td><td>{identities}</td><td class=nowrap>{quota}</td>\
@@ -202,26 +192,12 @@ pub fn users(runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
     if rows.is_empty() {
         rows.push_str("<tr><td colspan=7 class=muted>no accounts yet</td></tr>");
     }
-    let _group_options: String = group_names
-        .iter()
-        .map(|g| {
-            format!(
-                "<label class=small><input type=checkbox name=group value=\"{}\"> {}</label> ",
-                escape_html(g),
-                escape_html(g)
-            )
-        })
-        .collect();
     let flash_line = msg.map(|m| flash("ok", m)).unwrap_or_default();
-    let invites = store.list_invites().unwrap_or_default();
     let mut invite_rows = String::new();
-    for i in &invites {
-        let used = if i.used_ms.is_some() { "used" } else { "open" };
+    for i in &report.invites {
+        let used = if i.used { "used" } else { "open" };
         // Shown in the operator's zone, like every other time on the panel.
-        let when = jiff::Timestamp::from_millisecond(i.expires_ms)
-            .map(|t| t.to_zoned(runtime.now_zoned().time_zone().clone()))
-            .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_default();
+        let when = ops::local_timestamp(&ctx.runtime, i.expires_ms);
         invite_rows.push_str(&format!(
             "<tr><td>{used}</td><td>{role}</td><td>{groups}</td><td>{when}</td></tr>",
             used = used,
@@ -252,38 +228,15 @@ pub fn users(runtime: &Runtime, store: &Store, msg: Option<&str>) -> Response {
 }
 
 /// `POST /users/invite`: mint a code and show it once.
-pub fn users_invite(store: &Store, body: &[u8]) -> Response {
+pub fn users_invite(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let role = form.get("role").trim();
-    let role = if role.is_empty() { "member" } else { role };
-    let groups = form.list("groups");
-    let code = hex(16);
-    let invite = ka_agent_store::InviteRow {
-        code_hash: crate::sha256_hex(&code),
-        role: role.to_string(),
-        username: None,
-        groups: groups.clone(),
-        created_ms: ka_agent_core::now_ms(),
-        expires_ms: ka_agent_core::now_ms() + 24 * 60 * 60 * 1000,
-        used_ms: None,
-        created_by: ka_agent_core::OPERATOR_USER.to_string(),
+    let made = match ops::invite(ctx, form.get("role"), &form.list("groups")) {
+        Ok(made) => made,
+        Err(e) => return admin_page("Users", "", "/users", flash("bad", &e)),
     };
-    if let Err(e) = store.insert_invite(&invite) {
-        return admin_page(
-            "Users",
-            "",
-            "/users",
-            flash("bad", &format!("invite not stored: {e}")),
-        );
-    }
-    let mut rec = ka_agent_core::AuditRecord::new(
-        "web",
-        "user.invite",
-        role,
-        Some(format!("groups {}", groups.join(","))),
-    )
-    .with_user(ka_agent_core::OPERATOR_USER);
-    let _ = store.append_audit(&mut rec);
+    let role = made.role.as_str();
+    let groups = made.groups;
+    let code = made.code;
     admin_page(
         "Invite code",
         "Show this once. The person opens /invite, pastes it, and chooses a username and password.",
@@ -305,150 +258,38 @@ pub fn users_invite(store: &Store, body: &[u8]) -> Response {
 }
 
 /// `POST /users/save`: role, quota and group membership in one form.
-pub fn users_save(runtime: &Runtime, store: &Store, body: &[u8]) -> Response {
+pub fn users_save(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let username = form.get("username").trim();
-    let Some(user) = store.get_user(username).ok().flatten() else {
-        return admin_page("Users", "", "/users", flash("bad", "no such user"));
-    };
-    let refused = |why: &str| admin_page("Users", "", "/users", flash("bad", why));
-    let role = form.get("role").trim();
-    if !role.is_empty() && role != user.role {
-        // The panel and `ka-agent user set` hold one rule: a role exists
-        // or it is refused, and the operator never demotes itself (the
-        // panel would lock itself out).
-        if username == ka_agent_core::OPERATOR_USER {
-            return refused(
-                "refusing to change the operator's own role — the panel would lock itself out",
-            );
-        }
-        if role != ka_agent_core::ADMIN_ROLE
-            && !runtime.config().roles.iter().any(|r| r.name == role)
-        {
-            return refused(&format!(
-                "role {role:?} is not defined — add a [[role]] with that name to the config first"
-            ));
-        }
-        if let Err(e) = store.set_user_role(username, role) {
-            return refused(&format!("could not save the role: {e}"));
-        }
+    match ops::user_edit(
+        ctx,
+        form.get("username"),
+        form.get("role"),
+        form.get("quota"),
+        &form.all("groups"),
+    ) {
+        Ok(()) => users(ctx, Some("saved")),
+        Err(e) => admin_page("Users", "", "/users", flash("bad", &e)),
     }
-    let quota = form.get("quota").trim();
-    let quota = if quota.is_empty() {
-        None
-    } else {
-        match quota.parse::<f64>() {
-            Ok(q) if q > 0.0 => Some(q),
-            _ => {
-                return refused(&format!(
-                    "quota {quota:?} is not a number — a daily dollar cap such as 2.50, or empty for no cap"
-                ));
-            }
-        }
-    };
-    if let Err(e) = store.set_user_quota(username, quota) {
-        return refused(&format!("could not save the quota: {e}"));
-    }
-    let groups = form.all("groups");
-    for g in &groups {
-        let _ = store.ensure_group(g);
-    }
-    let _ = store.set_user_groups(username, &groups);
-    let mut rec = ka_agent_core::AuditRecord::new("web", "user.edit", username, None)
-        .with_user(ka_agent_core::OPERATOR_USER);
-    let _ = store.append_audit(&mut rec);
-    users(runtime, store, Some("saved"))
 }
 
 /// `POST /users/disable|enable` (offboarding, D10).
-pub fn users_state(store: &Store, body: &[u8], disable: bool) -> Response {
+pub fn users_state(ctx: &ops::OpCtx, body: &[u8], disable: bool) -> Response {
     let form = Form::parse(body);
-    let username = form.get("username").trim();
-    if username == ka_agent_core::OPERATOR_USER {
-        return admin_page(
-            "Users",
-            "",
-            "/users",
-            flash("bad", "refusing to disable the operator's own account"),
-        );
+    match ops::user_state(ctx, form.get("username"), disable) {
+        Ok(note) => admin_page("Users", "", "/users", flash("ok", &note)),
+        Err(e) => admin_page("Users", "", "/users", flash("bad", &e)),
     }
-    let Ok(Some(user)) = store.get_user(username) else {
-        return admin_page("Users", "", "/users", flash("bad", "no such user"));
-    };
-    let resumed = if disable {
-        let _ = store.set_user_disabled(username, true);
-        let _ = store.delete_web_sessions_for(username);
-        // Their crons pause; the same ones, and only those, resume when
-        // the account is enabled again.
-        let _ = store.pause_user_crons(username);
-        0
-    } else {
-        let _ = store.set_user_disabled(username, false);
-        store.resume_user_crons(username).unwrap_or(0)
-    };
-    let action = if disable {
-        "user.disable"
-    } else {
-        "user.enable"
-    };
-    let mut rec = ka_agent_core::AuditRecord::new("web", action, username, None)
-        .with_role(&user.role)
-        .with_user(ka_agent_core::OPERATOR_USER);
-    let _ = store.append_audit(&mut rec);
-    admin_page(
-        "Users",
-        "",
-        "/users",
-        flash(
-            "ok",
-            &format!(
-                "{username} {}",
-                if disable {
-                    "disabled: sessions cleared, identities silent, crons paused".to_string()
-                } else if resumed > 0 {
-                    format!("enabled: {resumed} paused cron(s) resumed")
-                } else {
-                    "enabled".to_string()
-                }
-            ),
-        ),
-    )
 }
 
 /// `POST /users/reset`: clear the password and mint a new invite.
-pub fn users_reset(store: &Store, body: &[u8]) -> Response {
+pub fn users_reset(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
     let username = form.get("username").trim();
-    let Ok(Some(user)) = store.get_user(username) else {
-        return admin_page("Users", "", "/users", flash("bad", "no such user"));
+    let made = match ops::user_reset(ctx, username) {
+        Ok(made) => made,
+        Err(e) => return admin_page("Users", "", "/users", flash("bad", &e)),
     };
-    // The old password and every open browser session go now; the account
-    // is reopened by a reset code that only works for this username.
-    let _ = store.set_user_password(username, None);
-    let _ = store.delete_web_sessions_for(username);
-    let code = hex(16);
-    let invite = ka_agent_store::InviteRow {
-        code_hash: crate::sha256_hex(&code),
-        role: user.role.clone(),
-        username: Some(username.to_string()),
-        groups: Vec::new(),
-        created_ms: ka_agent_core::now_ms(),
-        expires_ms: ka_agent_core::now_ms() + 24 * 60 * 60 * 1000,
-        used_ms: None,
-        created_by: ka_agent_core::OPERATOR_USER.to_string(),
-    };
-    if let Err(e) = store.insert_invite(&invite) {
-        return admin_page(
-            "Users",
-            "",
-            "/users",
-            flash("bad", &format!("the reset code could not be stored: {e}")),
-        );
-    }
-    let mut rec = ka_agent_core::AuditRecord::new("web", "user.reset", username, None)
-        .with_role(&user.role)
-        .with_user(ka_agent_core::OPERATOR_USER);
-    let _ = store.append_audit(&mut rec);
+    let code = made.code;
     admin_page(
         "Password reset",
         "The old password and sessions are gone. Give this code to the person: it only sets a new password for this account.",
@@ -465,94 +306,35 @@ pub fn users_reset(store: &Store, body: &[u8]) -> Response {
 }
 
 /// `POST /users/export`.
-pub fn users_export(runtime: &Runtime, body: &[u8]) -> Response {
+pub fn users_export(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let username = form.get("username").trim();
-    match ka_agent_runtime::user_ops::export_user(&runtime.paths(), username) {
+    match ops::user_export(ctx, form.get("username")) {
         Ok(path) => admin_page(
             "Export",
             "",
             "/users",
-            flash("ok", &format!("exported to {}", path.display())),
+            flash("ok", &format!("exported to {path}")),
         ),
         Err(e) => admin_page("Export", "", "/users", flash("bad", &e)),
     }
 }
 
 /// `POST /users/purge`: delete the user's data trees (account stays).
-pub fn users_purge(runtime: &Runtime, body: &[u8]) -> Response {
+pub fn users_purge(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let username = form.get("username").trim();
-    if form.get("confirm").trim() != username {
-        return admin_page(
-            "Purge",
-            "",
-            "/users",
-            flash("bad", "type the username to confirm"),
-        );
-    }
-    let warning = match ka_agent_runtime::user_ops::latest_export(&runtime.paths(), username) {
-        Some(p) => format!(" (last export: {})", p.display()),
-        None => " (no export on record — this is irreversible)".to_string(),
-    };
-    match ka_agent_runtime::user_ops::purge_user(&runtime.paths(), username) {
-        Ok(removed) => {
-            if let Err(e) = runtime.store().delete_memory_derived_for_user(username) {
-                return admin_page(
-                    "Purge",
-                    "",
-                    "/users",
-                    flash(
-                        "bad",
-                        &format!("purged the trees but not the derived memory rows: {e}"),
-                    ),
-                );
-            }
-            // Their scheduled jobs are their data too: left alive they
-            // would fire and rebuild the tree just deleted.
-            let cancelled = runtime.store().cancel_user_tasks(username).unwrap_or(0);
-            admin_page(
-                "Purge",
-                "",
-                "/users",
-                flash(
-                    "ok",
-                    &format!(
-                        "purged {}: {}{}{}",
-                        username,
-                        removed.join(", "),
-                        if cancelled > 0 {
-                            format!(" · {cancelled} scheduled job(s) cancelled")
-                        } else {
-                            String::new()
-                        },
-                        warning
-                    ),
-                ),
-            )
-        }
+    match ops::user_purge(ctx, form.get("username"), form.get("confirm")) {
+        Ok(note) => admin_page("Purge", "", "/users", flash("ok", &note)),
         Err(e) => admin_page("Purge", "", "/users", flash("bad", &e)),
     }
 }
 
 /// `GET /groups`.
-pub fn groups(store: &Store) -> Response {
-    let groups = store.list_groups().unwrap_or_default();
+pub fn groups(ctx: &ops::OpCtx) -> Response {
+    let groups = ops::groups(ctx);
     let mut rows = String::new();
     for g in &groups {
-        let members = store.group_members(&g.name).unwrap_or_default();
-        let kbs: Vec<String> = store
-            .list_kbs()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|k| {
-                store
-                    .kb_access(&k.name)
-                    .unwrap_or_default()
-                    .contains(&g.name)
-            })
-            .map(|k| k.name)
-            .collect();
+        let members = &g.members;
+        let kbs = &g.kbs;
         rows.push_str(&format!(
             "<tr><td><code>{name}</code></td>\
              <td>{members}</td>\
@@ -592,74 +374,35 @@ pub fn groups(store: &Store) -> Response {
 }
 
 /// `POST /groups/save`: upsert the policy and, when given, the members.
-pub fn groups_save(store: &Store, body: &[u8]) -> Response {
+pub fn groups_save(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let name = form.get("name").trim().to_ascii_lowercase();
-    if !ka_agent_store::valid_username(&name) {
-        return admin_page(
-            "Groups",
-            "",
-            "/groups",
-            flash(
-                "bad",
-                "group name: lowercase letters, digits, dot, dash or underscore",
-            ),
-        );
-    }
-    let allow = form.list("models_allow");
-    let default = form.get("models_default").trim();
     // The members box is the group's whole membership: a name dropped from
-    // it leaves the group, and an unknown name is reported, never skipped
-    // in silence. A form without the box leaves membership alone.
-    let mut members = Vec::new();
-    let mut unknown = Vec::new();
-    for member in form.list("members") {
-        if store.get_user(&member).ok().flatten().is_some() {
-            members.push(member);
-        } else {
-            unknown.push(member);
-        }
-    }
-    if let Err(e) = store.upsert_group(&name, &allow, (!default.is_empty()).then_some(default)) {
-        return admin_page(
+    // it leaves the group, and an unknown name is reported, never skipped in
+    // silence. A form without the box leaves membership alone.
+    let members = form.has("members").then(|| form.list("members"));
+    match ops::group_save(
+        ctx,
+        form.get("name"),
+        &form.list("models_allow"),
+        form.get("models_default"),
+        members.as_deref(),
+    ) {
+        Ok(None) => admin_page("Groups", "", "/groups", flash("ok", "group saved")),
+        Ok(Some(warning)) => admin_page(
             "Groups",
             "",
             "/groups",
-            flash("bad", &format!("could not save the group: {e}")),
-        );
+            flash("bad", &format!("group saved, but {warning}")),
+        ),
+        Err(e) => admin_page("Groups", "", "/groups", flash("bad", &e)),
     }
-    if form.has("members") {
-        for member in &members {
-            let _ = store.add_user_group(member, &name);
-        }
-        if let Ok(current) = store.group_members(&name) {
-            for gone in current.iter().filter(|m| !members.contains(m)) {
-                let _ = store.remove_user_group(gone, &name);
-            }
-        }
-    }
-    let mut rec = ka_agent_core::AuditRecord::new("web", "group.edit", &name, None)
-        .with_user(ka_agent_core::OPERATOR_USER);
-    let _ = store.append_audit(&mut rec);
-    let note = if unknown.is_empty() {
-        flash("ok", "group saved")
-    } else {
-        flash(
-            "bad",
-            &format!(
-                "group saved, but no account is named {} — nobody was added for it",
-                unknown.join(", ")
-            ),
-        )
-    };
-    admin_page("Groups", "", "/groups", note)
 }
 
 /// `POST /groups/delete`.
-pub fn groups_delete(store: &Store, body: &[u8]) -> Response {
+pub fn groups_delete(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
     let name = form.get("name").trim();
-    match store.delete_group(name) {
+    match ops::group_delete(ctx, name) {
         Ok(true) => admin_page("Groups", "", "/groups", flash("ok", "group deleted")),
         Ok(false) => admin_page(
             "Groups",
@@ -667,25 +410,17 @@ pub fn groups_delete(store: &Store, body: &[u8]) -> Response {
             "/groups",
             flash("bad", &format!("no group named {name}")),
         ),
-        Err(e) => admin_page(
-            "Groups",
-            "",
-            "/groups",
-            flash("bad", &format!("could not delete the group: {e}")),
-        ),
+        Err(e) => admin_page("Groups", "", "/groups", flash("bad", &e)),
     }
 }
 
 /// `GET /kb`: knowledge bases with access, documents and the upload form.
-pub fn kb_page(runtime: &Runtime, store: &Store) -> Response {
-    let _ = runtime;
-    let kbs = store.list_kbs().unwrap_or_default();
+pub fn kb_page(ctx: &ops::OpCtx) -> Response {
+    let kbs = ops::knowledge(ctx);
     let mut cards = String::new();
     for kb in &kbs {
-        let docs: Vec<KbDocInfo> = store.kb_list_docs(&kb.name).unwrap_or_default();
-        let access = store.kb_access(&kb.name).unwrap_or_default();
         let mut doc_rows = String::new();
-        for d in &docs {
+        for d in &kb.docs {
             doc_rows.push_str(&format!(
                 "<tr><td><code>{path}</code></td><td>{title}</td><td>{bytes}B</td><td>{source}</td>\
                  <td><form method=post action=/kb/rm><input type=hidden name=kb value=\"{kb}\"><input type=hidden name=path value=\"{path}\"><button class=\"sm danger\">remove</button></form></td></tr>",
@@ -715,8 +450,8 @@ pub fn kb_page(runtime: &Runtime, store: &Store) -> Response {
              <form method=post action=/kb/rm><input type=hidden name=kb value=\"{name}\"><button class=\"sm danger\">delete knowledge base</button></form></div>",
             display = escape_html(&kb.display_name),
             name = escape_html(&kb.name),
-            owner = escape_html(&kb.owner_username),
-            access = escape_html(&access.join(", ")),
+            owner = escape_html(&kb.owner),
+            access = escape_html(&kb.access.join(", ")),
         ));
     }
     if cards.is_empty() {
@@ -738,91 +473,45 @@ pub fn kb_page(runtime: &Runtime, store: &Store) -> Response {
 }
 
 /// `POST /kb/create`.
-pub fn kb_create(store: &Store, body: &[u8], who: &ka_agent_core::Principal) -> Response {
+pub fn kb_create(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let name = form.get("name").trim().to_ascii_lowercase();
-    if !ka_agent_store::valid_username(&name) {
-        return admin_page(
+    match ops::kb_create(
+        ctx,
+        form.get("name"),
+        form.get("display_name"),
+        &form.list("groups"),
+    ) {
+        Ok(()) => admin_page(
             "Knowledge",
             "",
             "/kb",
-            flash("bad", "kb name: lowercase word"),
-        );
-    }
-    let display = form.get("display_name").trim();
-    let display = if display.is_empty() { &name } else { display };
-    match store.create_kb(&name, display, &who.username) {
-        Ok(true) => {
-            let groups = form.list("groups");
-            let _ = store.set_kb_access(&name, &groups);
-            admin_page(
-                "Knowledge",
-                "",
-                "/kb",
-                flash("ok", "knowledge base created"),
-            )
-        }
-        Ok(false) => admin_page(
-            "Knowledge",
-            "",
-            "/kb",
-            flash("bad", "that KB already exists"),
+            flash("ok", "knowledge base created"),
         ),
-        Err(e) => admin_page("Knowledge", "", "/kb", flash("bad", &e.to_string())),
+        Err(e) => admin_page("Knowledge", "", "/kb", flash("bad", &e)),
     }
 }
 
 /// `POST /kb/access`.
-pub fn kb_access(store: &Store, body: &[u8]) -> Response {
+pub fn kb_access(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let kb = form.get("kb").trim();
-    let groups = form.list("groups");
-    let _ = store.set_kb_access(kb, &groups);
+    ops::kb_access(ctx, form.get("kb"), &form.list("groups"));
     admin_page("Knowledge", "", "/kb", flash("ok", "access saved"))
 }
 
-/// `POST /kb/rm` (with a path) or `POST /kb/rm` (kb only).
-pub fn kb_rm(store: &Store, body: &[u8]) -> Response {
+/// `POST /kb/rm` (with a path: one document; without: the whole KB).
+pub fn kb_rm(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let kb = form.get("kb").trim();
-    let path = form.get("path").trim();
-    if path.is_empty() {
-        match store.delete_kb(kb) {
-            Ok(true) => admin_page(
-                "Knowledge",
-                "",
-                "/kb",
-                flash("ok", "knowledge base deleted"),
-            ),
-            Ok(false) => admin_page(
-                "Knowledge",
-                "",
-                "/kb",
-                flash("bad", &format!("no knowledge base named {kb}")),
-            ),
-            Err(e) => admin_page(
-                "Knowledge",
-                "",
-                "/kb",
-                flash("bad", &format!("could not delete it: {e}")),
-            ),
+    match ops::kb_remove(ctx, form.get("kb"), form.get("path")) {
+        Ok(ops::KbRemoval::Kb) => admin_page(
+            "Knowledge",
+            "",
+            "/kb",
+            flash("ok", "knowledge base deleted"),
+        ),
+        Ok(ops::KbRemoval::Doc) => {
+            admin_page("Knowledge", "", "/kb", flash("ok", "document removed"))
         }
-    } else {
-        match store.kb_remove_doc(kb, path) {
-            Ok(true) => admin_page("Knowledge", "", "/kb", flash("ok", "document removed")),
-            Ok(false) => admin_page(
-                "Knowledge",
-                "",
-                "/kb",
-                flash("bad", &format!("no document {path} in {kb}")),
-            ),
-            Err(e) => admin_page(
-                "Knowledge",
-                "",
-                "/kb",
-                flash("bad", &format!("could not remove the document: {e}")),
-            ),
-        }
+        Err(e) => admin_page("Knowledge", "", "/kb", flash("bad", &e)),
     }
 }
 
@@ -830,7 +519,7 @@ pub fn kb_rm(store: &Store, body: &[u8]) -> Response {
 /// `title`, `content` — the panel's textarea) or a raw body with the
 /// `X-Ka-Filename` header (the CLI/JS upload path).
 pub fn kb_upload(
-    store: &Store,
+    ctx: &ops::OpCtx,
     kb: &str,
     body: &[u8],
     raw_name: Option<&str>,
@@ -858,62 +547,20 @@ pub fn kb_upload(
             form.get("title").trim(),
         ),
     };
-    if content.trim().is_empty() {
-        return admin_page(
-            "Knowledge",
-            "",
-            "/kb",
-            flash("bad", "no content — paste the document text in `content`"),
-        );
-    }
-    if path.is_empty() {
-        return admin_page(
-            "Knowledge",
-            "",
-            "/kb",
-            flash("bad", "a document needs a path"),
-        );
-    }
-    if content.len() > 10 * 1024 * 1024 {
-        return admin_page(
-            "Knowledge",
-            "",
-            "/kb",
-            flash("bad", "document exceeds 10 MiB"),
-        );
-    }
-    let digest = crate::sha256_hex(content);
-    let title = if title.is_empty() { path } else { title };
-    match store.kb_upsert_doc(
-        kb,
-        path,
-        title,
-        content,
-        &digest,
-        "upload",
-        ka_agent_core::now_ms(),
-    ) {
-        Ok(_) => admin_page("Knowledge", "", "/kb", flash("ok", "document indexed")),
-        Err(e) => admin_page("Knowledge", "", "/kb", flash("bad", &e.to_string())),
+    match ops::kb_put(ctx, kb, path, title, content) {
+        Ok(()) => admin_page("Knowledge", "", "/kb", flash("ok", "document indexed")),
+        Err(e) => admin_page("Knowledge", "", "/kb", flash("bad", &e)),
     }
 }
 
 /// `GET /agents`: the shared agents this user can see, with their level.
-pub fn agents(store: &Store, who: &ka_agent_core::Principal) -> Response {
-    let views = store
-        .agents_for_user(&who.username, &who.role)
-        .unwrap_or_default();
+pub fn agents(ctx: &ops::OpCtx) -> Response {
+    let views = ops::agents(ctx);
     let mut cards = String::new();
-    for view in &views {
-        let a = &view.agent;
-        let grants: Vec<String> = store
-            .agent_access(&a.name)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|g| format!("{}={}", g.group_name, g.level))
-            .collect();
-        let can_edit = matches!(view.level.as_str(), "editor" | "owner");
-        let manage = if view.level == "owner" {
+    for a in &views {
+        let grants = &a.grants;
+        let can_edit = a.can_edit;
+        let manage = if a.can_delete {
             format!(
                 "<form method=post action=/agents/rm style=display:inline>\
                  <input type=hidden name=name value=\"{name}\"><button class=\"sm danger\">delete</button></form>",
@@ -931,8 +578,8 @@ pub fn agents(store: &Store, who: &ka_agent_core::Principal) -> Response {
              <p class=small><code>/agent {name}</code> in a chat runs your conversation as this agent.</p>\
              {manage}</div>",
             name = escape_html(&a.name),
-            level = escape_html(&view.level),
-            owner = escape_html(&a.owner_username),
+            level = escape_html(&a.level),
+            owner = escape_html(&a.owner),
             model = escape_html(a.model.as_deref().unwrap_or("user default")),
             skills = escape_html(&a.skills.join(",")),
             kbs = escape_html(&a.kbs.join(",")),
@@ -983,138 +630,46 @@ pub fn agents(store: &Store, who: &ka_agent_core::Principal) -> Response {
 }
 
 /// `POST /agents/create`.
-pub fn agents_create(store: &Store, body: &[u8], who: &ka_agent_core::Principal) -> Response {
+pub fn agents_create(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let name = form.get("name").trim().to_ascii_lowercase();
-    if !ka_agent_store::valid_username(&name) {
-        return admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", "agent name: lowercase word"),
-        );
+    match ops::agent_create(
+        ctx,
+        form.get("name"),
+        form.get("persona"),
+        form.get("model"),
+        &form.list("skills"),
+        &form.list("kbs"),
+        form.get("group"),
+    ) {
+        Ok(()) => admin_page("Shared agents", "", "/agents", flash("ok", "agent created")),
+        Err(e) => admin_page("Shared agents", "", "/agents", flash("bad", &e)),
     }
-    let agent = ka_agent_store::AgentRow {
-        name: name.clone(),
-        persona: {
-            let p = form.get("persona").trim();
-            if p.is_empty() {
-                "You are a shared team agent. Answer carefully and cite the knowledge you use."
-                    .to_string()
-            } else {
-                p.to_string()
-            }
-        },
-        model: (!form.get("model").trim().is_empty()).then(|| form.get("model").trim().to_string()),
-        skills: form.list("skills"),
-        kbs: form.list("kbs"),
-        owner_username: who.username.clone(),
-        created_ms: ka_agent_core::now_ms(),
-    };
-    if let Err(e) = store.create_agent(&agent) {
-        return admin_page("Shared agents", "", "/agents", flash("bad", &e.to_string()));
-    }
-    let group = form.get("group").trim();
-    if !group.is_empty() {
-        let _ = store.ensure_group(group);
-        let _ = store.set_agent_access(
-            &name,
-            &[ka_agent_store::AgentAccess {
-                group_name: group.to_string(),
-                level: "viewer".into(),
-            }],
-        );
-    }
-    admin_page("Shared agents", "", "/agents", flash("ok", "agent created"))
 }
 
 /// `POST /agents/save` (editor or owner).
-pub fn agents_save(store: &Store, body: &[u8], who: &ka_agent_core::Principal) -> Response {
+pub fn agents_save(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let name = form.get("name").trim();
-    let Some(level) = store
-        .agent_level(name, &who.username, &who.role)
-        .ok()
-        .flatten()
-    else {
-        return admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", "no access to that agent"),
-        );
-    };
-    if level == "viewer" {
-        return admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", "viewers cannot edit an agent"),
-        );
-    }
-    let Some(mut agent) = store.get_agent(name).ok().flatten() else {
-        return admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", "no such agent"),
-        );
-    };
-    agent.persona = form.get("persona").trim().to_string();
-    agent.model =
-        (!form.get("model").trim().is_empty()).then(|| form.get("model").trim().to_string());
-    agent.skills = form.list("skills");
-    agent.kbs = form.list("kbs");
-    match store.update_agent(&agent) {
+    match ops::agent_save(
+        ctx,
+        form.get("name"),
+        form.get("persona"),
+        form.get("model"),
+        &form.list("skills"),
+        &form.list("kbs"),
+    ) {
         Ok(()) => admin_page("Shared agents", "", "/agents", flash("ok", "agent saved")),
-        Err(e) => admin_page("Shared agents", "", "/agents", flash("bad", &e.to_string())),
+        Err(e) => admin_page("Shared agents", "", "/agents", flash("bad", &e)),
     }
 }
 
 /// `POST /agents/rm` (owner only; the owner account is the admin or the
 /// creator).
-pub fn agents_rm(store: &Store, body: &[u8], who: &ka_agent_core::Principal) -> Response {
+pub fn agents_rm(ctx: &ops::OpCtx, body: &[u8]) -> Response {
     let form = Form::parse(body);
-    let name = form.get("name").trim();
-    let level = store
-        .agent_level(name, &who.username, &who.role)
-        .ok()
-        .flatten();
-    if level.as_deref() != Some("owner") {
-        return admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", "only an owner can delete an agent"),
-        );
+    match ops::agent_delete(ctx, form.get("name")) {
+        Ok(()) => admin_page("Shared agents", "", "/agents", flash("ok", "agent deleted")),
+        Err(e) => admin_page("Shared agents", "", "/agents", flash("bad", &e)),
     }
-    match store.delete_agent(name) {
-        Ok(true) => admin_page("Shared agents", "", "/agents", flash("ok", "agent deleted")),
-        Ok(false) => admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", &format!("no shared agent named {name}")),
-        ),
-        Err(e) => admin_page(
-            "Shared agents",
-            "",
-            "/agents",
-            flash("bad", &format!("could not delete the agent: {e}")),
-        ),
-    }
-}
-
-/// Random lowercase hex (invite codes).
-fn hex(bytes: usize) -> String {
-    use rand_core::RngCore;
-    let mut buf = vec![0u8; bytes];
-    rand_core::OsRng.fill_bytes(&mut buf);
-    let mut out = String::with_capacity(bytes * 2);
-    for b in buf {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1123,7 +678,7 @@ mod tests {
 
     use super::*;
     use ka_agent_runtime::{Envelope, Paths, Runtime, surface::Surface};
-    use ka_agent_store::{MemoryIndexRow, MemoryVectorRow};
+    use ka_agent_store::{MemoryIndexRow, MemoryVectorRow, Store};
     use std::sync::Arc;
 
     struct Noop;
@@ -1184,7 +739,12 @@ mod tests {
         )
         .unwrap();
 
-        let resp = users_purge(&rt, b"username=ana&confirm=ana");
+        let ctx = ops::OpCtx::new(
+            rt,
+            Arc::clone(&store),
+            Arc::new(ka_agent_runtime::EventBus::new()),
+        );
+        let resp = users_purge(&ctx, b"username=ana&confirm=ana");
         assert_eq!(resp.status, 200, "{}", resp.body);
         assert_eq!(store.count_memory_fts_for_user("ana").unwrap(), 0);
         assert_eq!(store.count_memory_vectors_for_user("ana").unwrap(), 0);

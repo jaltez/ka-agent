@@ -37,3 +37,31 @@ fn url_decode_handles_percent_plus_and_malformed_input() {
     // char-by-char decoder mangled it).
     assert_eq!(url_decode("%C3%A9"), "é");
 }
+
+/// The panel's pages act only through `ka_agent_channels::ops`: no page
+/// function reads the runtime or the state store directly, so the same
+/// operation serves the panel, `/op` and `/v1/op`.
+#[test]
+fn pages_make_no_direct_runtime_or_store_calls() {
+    for (name, source) in [
+        ("pages.rs", include_str!("../src/pages.rs")),
+        (
+            "pages_accounts.rs",
+            include_str!("../src/pages_accounts.rs"),
+        ),
+    ] {
+        // The unit tests may build fixtures; production code may not.
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        for (line_no, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !code.contains("runtime.") && !code.contains("store."),
+                "{name}:{} reaches past the operations: {line}",
+                line_no + 1
+            );
+        }
+    }
+}

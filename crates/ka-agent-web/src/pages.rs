@@ -2,15 +2,9 @@
 //! [`escape_html`](crate::escape_html). Mutations are POST-only.
 
 use crate::{Response, escape_html};
-use ka_agent_core::ApprovalDecision;
+use ka_agent_channels::ops;
 use ka_agent_runtime::Runtime;
 use ka_agent_store::Store;
-
-/// The actor of the admin-only pages (they are rendered only for the
-/// operator; per-user pages take an explicit principal).
-fn op() -> ka_agent_core::Principal {
-    ka_agent_core::Principal::operator()
-}
 
 /// One sidebar entry: `(path, label, badge count)`.
 type NavItem = (&'static str, &'static str, usize);
@@ -187,9 +181,9 @@ fn html_page(persona: &str, title: &str, body: String) -> String {
 }
 
 /// A page head using the display name of the profile the runtime serves
-/// (`runtime.persona_name()` reads `<data root>/memory/persona.md`).
+/// (`ops::chrome` reads `<data root>/memory/persona.md`).
 fn runtime_page(runtime: &Runtime, title: &str, body: String) -> String {
-    html_page(&runtime.persona_name(), title, body)
+    html_page(&ops::chrome(runtime).persona, title, body)
 }
 
 /// The panel chrome for the account pages (users, groups, knowledge): the
@@ -235,16 +229,10 @@ fn nav_page_sub(
     subtitle: &str,
     body: String,
 ) -> Response {
-    let operator = ka_agent_core::Principal::operator();
-    let approvals = runtime
-        .pending_approval_cards(&operator)
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let review = runtime
-        .pending_candidates_for(&operator)
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let queued = runtime.queued(&operator).map(|q| q.len()).unwrap_or(0);
+    let chrome = ops::chrome(runtime);
+    let approvals = chrome.approvals;
+    let review = chrome.review;
+    let queued = chrome.queued;
     let groups: [(&str, &[NavItem]); 3] = [
         ("Chat", &[("/", "Chat", 0), ("/queue", "Queue", queued)]),
         (
@@ -299,7 +287,7 @@ fn nav_page_sub(
     }
     let who = format!(
         "{} · {}",
-        escape_html(&runtime.persona_name()),
+        escape_html(&chrome.persona),
         escape_html(&ka_agent_core::layout::profile_name())
     );
     let sub = if subtitle.is_empty() {
@@ -351,34 +339,6 @@ fn json_error(message: &str) -> crate::Response {
     )
 }
 
-/// A fingerprint of the config file as a page last saw it. The settings
-/// form carries it, and a save from a page that predates a change is
-/// refused instead of writing every other key back to its stale value.
-fn config_stamp(path: &std::path::Path) -> String {
-    std::fs::metadata(path)
-        .map(|m| {
-            let modified = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            format!("{}:{modified}", m.len())
-        })
-        .unwrap_or_else(|_| "0:0".to_string())
-}
-
-/// Why the config file cannot be read, when it cannot. A hand edit that
-/// broke the TOML is said on the pages that edit the file, instead of a
-/// blank form that cannot say why.
-fn config_problem(path: &std::path::Path) -> Option<String> {
-    ka_agent_core::config_file::read_doc(path).err().map(|e| {
-        format!(
-            "config.toml does not parse: {e} — fix that line (the last good file is beside it as \
-             .bak); nothing can be saved here until it reads again"
-        )
-    })
-}
-
 /// The problem as a red line, or nothing.
 fn problem_flash(problem: Option<String>) -> String {
     problem
@@ -390,43 +350,46 @@ fn problem_flash(problem: Option<String>) -> String {
 /// the persona editor, and the provider catalog with one-click switching —
 /// the TUI's `/model`, `/mode`, `/effort` and `ka-agent persona` in one
 /// page.
-pub fn models(runtime: &Runtime) -> crate::Response {
-    let cfg = runtime.config();
-    let current = cfg.model.clone().unwrap_or_else(|| "unset".into());
-    let key_line = match runtime.model_key_state() {
-        Ok(Some((_, ka_agent_runtime::ModelKeyState::Present))) => {
-            "<span class=\"ok\">key present</span>".to_string()
-        }
-        Ok(Some((_, ka_agent_runtime::ModelKeyState::Missing(env)))) => format!(
+pub fn models(ctx: &ops::OpCtx) -> crate::Response {
+    let view = ops::model(ctx);
+    let current = view.model.clone().unwrap_or_else(|| "unset".into());
+    let key_line = match &view.key {
+        ops::ModelKeyView::Present => "<span class=\"ok\">key present</span>".to_string(),
+        ops::ModelKeyView::Missing { env } => format!(
             "<span class=\"bad\">✗ {env} missing — on your computer run <code>ka-agent key set {env}</code></span>",
-            env = escape_html(&env)
+            env = escape_html(env)
         ),
-        Ok(Some((_, ka_agent_runtime::ModelKeyState::Keyless))) => {
-            "<span class=\"muted\">no key needed</span>".to_string()
-        }
-        Ok(None) => {
+        ops::ModelKeyView::Keyless => "<span class=\"muted\">no key needed</span>".to_string(),
+        ops::ModelKeyView::None => {
             "<span class=\"muted\">no model configured — run ka-agent setup</span>".to_string()
         }
-        Err(e) => format!("<span class=\"bad\">{}</span>", escape_html(&e.to_string())),
+        ops::ModelKeyView::Error { message } => {
+            format!("<span class=\"bad\">{}</span>", escape_html(message))
+        }
     };
-    let mode = runtime.effective_mode_for(ka_agent_core::OPERATOR_USER);
-    let modes: String = ka_agent_channels::commands::MODES
+    let mode = view.mode.as_str();
+    let modes: String = view
+        .modes
         .iter()
-        .map(|(name, desc)| {
-            let class = if *name == mode { "primary" } else { "" };
+        .map(|m| {
+            let name = &m.name;
+            let class = if name == mode { "primary" } else { "" };
             format!(
                 "<form method=post action=/models/mode style=display:inline>\
                  <input type=hidden name=mode value=\"{name}\">\
                  <button class=\"{class}\">{name}</button></form> \
-                 <span class=\"muted small\">{desc}</span>"
+                 <span class=\"muted small\">{}</span>",
+                escape_html(&m.description)
             )
         })
         .collect::<Vec<_>>()
         .join("<br>");
-    let effort = runtime
-        .effort(&op())
+    let effort = view
+        .effort
+        .clone()
         .unwrap_or_else(|| "model default".to_string());
-    let efforts: String = ka_agent_channels::commands::EFFORTS
+    let efforts: String = view
+        .efforts
         .iter()
         .map(|level| {
             let class = if *level == effort { "primary" } else { "" };
@@ -438,19 +401,16 @@ pub fn models(runtime: &Runtime) -> crate::Response {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let persona = escape_html(&runtime.persona_text());
-    let listing = runtime.models_listing();
+    let persona = escape_html(&view.persona);
+    let listing_current = view.current.as_deref();
     let mut provider_rows = String::new();
-    for p in &listing.providers {
-        let is_current = listing
-            .current
-            .as_deref()
-            .is_some_and(|c| c.starts_with(&format!("{}/", p.name)));
+    for p in &view.providers {
+        let is_current = p.current;
         let mut rows = String::new();
         // A big catalog is collapsed: the current provider opens, and each
         // list caps at 20 with a pointer to the selector form.
         for m in p.models.iter().take(20) {
-            let current_mark = if listing.current.as_deref() == Some(m.as_str()) {
+            let current_mark = if listing_current == Some(m.as_str()) {
                 " <span class=\"tag\">current</span>"
             } else {
                 ""
@@ -485,7 +445,7 @@ pub fn models(runtime: &Runtime) -> crate::Response {
     }
     // Every group's model policy, read from the store (the toggles for the
     // catalog itself live on the Groups page, one editor for one concept).
-    let groups = runtime.store().list_groups().unwrap_or_default();
+    let groups = &view.groups;
     let group_rows = if groups.is_empty() {
         "<div class=\"empty\">no groups — every user may use every model</div>".to_string()
     } else {
@@ -532,7 +492,7 @@ pub fn models(runtime: &Runtime) -> crate::Response {
         current = escape_html(&current),
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/models",
         "Models & behavior",
         "The session's model, mode, effort and persona — the TUI's /model, /mode, /effort and the persona editor.",
@@ -540,88 +500,61 @@ pub fn models(runtime: &Runtime) -> crate::Response {
     )
 }
 
-pub async fn models_set(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn models_set(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let selector = form_field(body, "selector");
-    let operator = ka_agent_core::Principal::operator();
-    match runtime.set_model(selector.trim(), &operator).await {
+    match ops::model_set(ctx, &selector).await {
         Ok(id) => result_page(
-            runtime,
+            &ctx.runtime,
             "/models",
             "Models & behavior",
             &format!("model → {id}"),
             true,
         ),
-        Err(e) => result_page(
-            runtime,
-            "/models",
-            "Models & behavior",
-            &e.to_string(),
-            false,
-        ),
+        Err(e) => result_page(&ctx.runtime, "/models", "Models & behavior", &e, false),
     }
 }
 
-pub async fn models_mode(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn models_mode(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let mode = form_field(body, "mode");
-    let operator = ka_agent_core::Principal::operator();
-    match runtime.set_mode(&mode, "web", &operator).await {
+    match ops::model_mode(ctx, &mode).await {
         Ok(applied) => result_page(
-            runtime,
+            &ctx.runtime,
             "/models",
             "Models & behavior",
             &format!("mode → {applied}"),
             true,
         ),
-        Err(e) => result_page(
-            runtime,
-            "/models",
-            "Models & behavior",
-            &e.to_string(),
-            false,
-        ),
+        Err(e) => result_page(&ctx.runtime, "/models", "Models & behavior", &e, false),
     }
 }
 
-pub async fn models_effort(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn models_effort(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let level = form_field(body, "level");
-    let operator = ka_agent_core::Principal::operator();
-    match runtime.set_effort(&level, &operator).await {
-        Ok(reply) => result_page(runtime, "/models", "Models & behavior", &reply, true),
-        Err(e) => result_page(
-            runtime,
-            "/models",
-            "Models & behavior",
-            &e.to_string(),
-            false,
-        ),
+    match ops::model_effort(ctx, &level).await {
+        Ok(reply) => result_page(&ctx.runtime, "/models", "Models & behavior", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/models", "Models & behavior", &e, false),
     }
 }
 
-pub fn persona_set(runtime: &Runtime, body: &str) -> crate::Response {
+pub fn persona_set(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let text = form_field(body, "text");
-    match runtime.set_persona(&text) {
+    match ops::persona_set(ctx, &text) {
         Ok(()) => result_page(
-            runtime,
+            &ctx.runtime,
             "/models",
             "Models & behavior",
             "persona saved (IDENTITY.md recompiled for every role's engine home)",
             true,
         ),
-        Err(e) => result_page(
-            runtime,
-            "/models",
-            "Models & behavior",
-            &e.to_string(),
-            false,
-        ),
+        Err(e) => result_page(&ctx.runtime, "/models", "Models & behavior", &e, false),
     }
 }
 
 /// `GET /config`: every registered key (path, kind, apply timing, default,
 /// current value) plus the editable web-safe form and the raw file.
 pub fn config_page(runtime: &Runtime) -> crate::Response {
-    use ka_agent_core::config_keys::KEYS;
-    let Some(path) = runtime.config_path() else {
+    let view = ops::config(runtime);
+    let Some(path) = view.path.as_deref() else {
         return nav_page_sub(
             runtime,
             "/config",
@@ -631,32 +564,26 @@ pub fn config_page(runtime: &Runtime) -> crate::Response {
         );
     };
     let mut rows = String::new();
-    for spec in KEYS {
-        let value = ka_agent_core::config_file::get(&path, spec.path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "—".to_string());
+    for spec in &view.keys {
         rows.push_str(&format!(
             "<tr><td><code>{}</code><div class=\"muted small\">{}</div></td>\
              <td>{}</td><td>{}</td><td class=\"muted small\">{}</td><td><code>{}</code></td></tr>",
-            escape_html(spec.path),
-            escape_html(spec.doc),
+            escape_html(&spec.path),
+            escape_html(&spec.doc),
             escape_html(spec.kind.label()),
-            escape_html(spec.apply.label()),
-            escape_html(spec.default),
-            escape_html(&value)
+            escape_html(&spec.apply),
+            escape_html(&spec.default),
+            escape_html(&spec.current)
         ));
     }
-    let raw = std::fs::read_to_string(&path)
-        .map(|t| escape_html(&t))
-        .unwrap_or_else(|e| escape_html(&e.to_string()));
+    let raw = escape_html(&view.raw);
     let body = format!(
         "{problem}<p class=\"muted\">file <code>{}</code> · changes apply now, next turn or after a restart (see each row); the form below edits only keys the panel may touch.</p>\
          {}<h2>Every key</h2><div class=\"tablewrap\"><table><tr><th>key</th><th>type</th><th>applies</th><th>default</th><th>current</th></tr>{rows}</table></div>\
          <h2>config.toml</h2><details><summary class=\"muted\">show the raw file</summary><pre><code>{raw}</code></pre></details>",
-        escape_html(&path.display().to_string()),
-        settings_form(runtime),
-        problem = problem_flash(config_problem(&path)),
+        escape_html(path),
+        settings_form(&view),
+        problem = problem_flash(view.problem.clone()),
     );
     nav_page_sub(
         runtime,
@@ -668,11 +595,11 @@ pub fn config_page(runtime: &Runtime) -> crate::Response {
 }
 
 /// `GET /queue`: messages waiting for the next turn, with remove/clear.
-pub fn queue(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Response {
-    let items = runtime.queued(who).unwrap_or_default();
+pub fn queue(ctx: &ops::OpCtx) -> crate::Response {
+    let items = ops::queue(ctx).unwrap_or_default();
     if items.is_empty() {
         return nav_page_sub(
-            runtime,
+            &ctx.runtime,
             "/queue",
             "Queue",
             "Messages that arrived mid-turn wait here until the next turn.",
@@ -681,20 +608,20 @@ pub fn queue(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Respon
     }
     let rows: String = items
         .iter()
-        .map(|(id, source, text)| {
+        .map(|item| {
             format!(
                 "<tr><td><code>{}</code></td><td>{}</td><td>{}</td>\
                  <td><form method=post action=/queue/remove>\
                  <input type=hidden name=id value=\"{}\"><button class=sm>remove</button></form></td></tr>",
-                escape_html(ka_agent_core::ids::short_id(id)),
-                escape_html(source),
-                escape_html(text),
-                escape_html(id)
+                escape_html(ka_agent_core::ids::short_id(&item.id)),
+                escape_html(&item.source),
+                escape_html(&item.text),
+                escape_html(&item.id)
             )
         })
         .collect();
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/queue",
         "Queue",
         "Messages that arrived mid-turn wait here until the next turn.",
@@ -705,43 +632,38 @@ pub fn queue(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Respon
     )
 }
 
-pub fn queue_remove(
-    runtime: &Runtime,
-    body: &str,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
+pub fn queue_remove(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
-    match runtime.remove_queued(&id, who) {
+    match ops::queue_remove(ctx, &id) {
         Ok(true) => Response::see_other("/queue"),
         Ok(false) => result_page(
-            runtime,
+            &ctx.runtime,
             "/queue",
             "Queue",
             "no queued message matches that id",
             false,
         ),
-        Err(e) => result_page(runtime, "/queue", "Queue", &e.to_string(), false),
+        Err(e) => result_page(&ctx.runtime, "/queue", "Queue", &e, false),
     }
 }
 
-pub fn queue_clear(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Response {
-    match runtime.clear_queue(who) {
+pub fn queue_clear(ctx: &ops::OpCtx) -> crate::Response {
+    match ops::queue_clear(ctx) {
         Ok(n) => result_page(
-            runtime,
+            &ctx.runtime,
             "/queue",
             "Queue",
             &format!("cleared {n} queued message(s)"),
             true,
         ),
-        Err(e) => result_page(runtime, "/queue", "Queue", &e.to_string(), false),
+        Err(e) => result_page(&ctx.runtime, "/queue", "Queue", &e, false),
     }
 }
 
 /// `GET /grants`: scoped tool grants (`ka-agent grant add|list|rm`).
-pub fn grants(runtime: &Runtime) -> crate::Response {
-    let grants = ka_agent_channels::grants::Grants::load(runtime.store()).unwrap_or_default();
-    let rows: String = grants
-        .scopes
+pub fn grants(ctx: &ops::OpCtx) -> crate::Response {
+    let scopes = ops::grants(ctx);
+    let rows: String = scopes
         .iter()
         .map(|scope| {
             format!(
@@ -759,7 +681,7 @@ pub fn grants(runtime: &Runtime) -> crate::Response {
          <input name=scope placeholder=\"http:get:api.github.com\" style=\"flex:1\" required>\
          <button class=primary>add grant</button></form></div>\
          {}",
-        grants.scopes.len(),
+        scopes.len(),
         if rows.is_empty() {
             "<div class=\"empty\">no grants</div>".to_string()
         } else {
@@ -769,7 +691,7 @@ pub fn grants(runtime: &Runtime) -> crate::Response {
         }
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/grants",
         "Grants",
         "Authority for scoped tools, stored in the state store — the CLI's `ka-agent grant`.",
@@ -777,41 +699,29 @@ pub fn grants(runtime: &Runtime) -> crate::Response {
     )
 }
 
-pub fn grants_add(runtime: &Runtime, body: &str) -> crate::Response {
-    let scope = form_field(body, "scope");
-    let mut grants = match ka_agent_channels::grants::Grants::load(runtime.store()) {
-        Ok(g) => g,
-        Err(e) => return result_page(runtime, "/grants", "Grants", &e.to_string(), false),
-    };
-    grants.add(&scope);
-    match grants.save(runtime.store()) {
+pub fn grants_add(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    match ops::grant_add(ctx, &form_field(body, "scope")) {
         Ok(()) => Response::see_other("/grants"),
-        Err(e) => result_page(runtime, "/grants", "Grants", &e.to_string(), false),
+        Err(e) => result_page(&ctx.runtime, "/grants", "Grants", &e, false),
     }
 }
 
-pub fn grants_rm(runtime: &Runtime, body: &str) -> crate::Response {
-    let scope = form_field(body, "scope");
-    let mut grants = match ka_agent_channels::grants::Grants::load(runtime.store()) {
-        Ok(g) => g,
-        Err(e) => return result_page(runtime, "/grants", "Grants", &e.to_string(), false),
-    };
-    grants.remove(&scope);
-    match grants.save(runtime.store()) {
+pub fn grants_rm(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    match ops::grant_rm(ctx, &form_field(body, "scope")) {
         Ok(()) => Response::see_other("/grants"),
-        Err(e) => result_page(runtime, "/grants", "Grants", &e.to_string(), false),
+        Err(e) => result_page(&ctx.runtime, "/grants", "Grants", &e, false),
     }
 }
 
 /// `GET /keys`: which provider keys and channel secrets exist — names
 /// only, never values (`ka-agent key list`, `secret list`).
-pub fn keys(runtime: &Runtime) -> crate::Response {
-    let env_path = ka_agent_port::catalog::engine_env_path(&runtime.engine_home());
-    let env = ka_agent_port::catalog::read_env_file(&env_path);
-    let provider_rows: String = if env.is_empty() {
+pub fn keys(ctx: &ops::OpCtx) -> crate::Response {
+    let view = ops::keys(ctx);
+    let provider_rows: String = if view.providers.is_empty() {
         "<tr><td colspan=2 class=\"muted\">no provider keys in the engine .env</td></tr>".into()
     } else {
-        env.keys()
+        view.providers
+            .iter()
             .map(|k| {
                 format!(
                     "<tr><td><code>{}</code></td><td class=\"ok\">set</td></tr>",
@@ -820,21 +730,10 @@ pub fn keys(runtime: &Runtime) -> crate::Response {
             })
             .collect()
     };
-    let secrets_dir = runtime.data_root().join("secrets");
-    let mut secret_names: Vec<String> = std::fs::read_dir(&secrets_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
-    secret_names.sort();
-    let secret_rows: String = if secret_names.is_empty() {
+    let secret_rows: String = if view.secrets.is_empty() {
         "<tr><td colspan=2 class=\"muted\">no channel/connector secrets</td></tr>".into()
     } else {
-        secret_names
+        view.secrets
             .iter()
             .map(|n| {
                 format!(
@@ -848,17 +747,14 @@ pub fn keys(runtime: &Runtime) -> crate::Response {
             })
             .collect()
     };
-    let model_line = match runtime.model_key_state() {
-        Ok(Some((id, ka_agent_runtime::ModelKeyState::Missing(env)))) => format!(
+    let model_line = match (&view.model, &view.model_key) {
+        (Some(id), ops::ModelKeyView::Missing { env }) => format!(
             "<div class=\"flash bad\">{} needs <code>{}</code> — on your computer run <code>ka-agent key set {}</code></div>",
-            escape_html(&id),
-            escape_html(&env),
-            escape_html(&env)
+            escape_html(id),
+            escape_html(env),
+            escape_html(env)
         ),
-        Ok(Some((id, _))) => format!(
-            "<div class=\"flash ok\">{} is ready</div>",
-            escape_html(&id)
-        ),
+        (Some(id), _) => format!("<div class=\"flash ok\">{} is ready</div>", escape_html(id)),
         _ => "<div class=\"flash\">no model configured</div>".into(),
     };
     let body = format!(
@@ -873,7 +769,7 @@ pub fn keys(runtime: &Runtime) -> crate::Response {
          </div>"
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/keys",
         "Keys & secrets",
         "Which credentials exist (names only) and whether the current model has its key — `ka-agent key` / `ka-agent secret` parity.",
@@ -883,264 +779,104 @@ pub fn keys(runtime: &Runtime) -> crate::Response {
 
 /// `POST /keys/provider`: write one provider key into the engine `.env`
 /// (0600). The value is never rendered or audited.
-pub fn keys_provider(runtime: &Runtime, body: &str) -> crate::Response {
-    let name = form_field(body, "name").trim().to_string();
+pub fn keys_provider(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let name = form_field(body, "name");
     let value = form_field(body, "value");
-    let valid = (2..=64).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if !valid {
-        return result_page(
-            runtime,
-            "/keys",
-            "Keys & secrets",
-            "bad key name (A-Z, 0-9, _)",
-            false,
-        );
-    }
-    if value.is_empty() {
-        return result_page(runtime, "/keys", "Keys & secrets", "empty value", false);
-    }
-    let path = ka_agent_port::catalog::engine_env_path(&runtime.engine_home());
-    match ka_agent_port::catalog::upsert_env_file(&path, &name, &value) {
-        Ok(()) => {
-            let mut rec = ka_agent_core::AuditRecord::new("operator", "key.set", &name, None)
-                .with_role(ka_agent_core::ADMIN_ROLE);
-            let _ = runtime.store().append_audit(&mut rec);
-            result_page(
-                runtime,
-                "/keys",
-                "Keys & secrets",
-                &format!("{name} set (0600) — applies the next time a worker starts"),
-                true,
-            )
-        }
-        Err(e) => result_page(runtime, "/keys", "Keys & secrets", &e.to_string(), false),
+    match ops::keys_provider(ctx, &name, &value) {
+        Ok(reply) => result_page(&ctx.runtime, "/keys", "Keys & secrets", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/keys", "Keys & secrets", &e, false),
     }
 }
 
 /// `POST /keys/secret`: write one secret file (0600). Same "never echo"
 /// rule as the CLI.
-pub fn keys_secret(runtime: &Runtime, body: &str) -> crate::Response {
-    let name = form_field(body, "name").trim().to_string();
+pub fn keys_secret(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let name = form_field(body, "name");
     let value = form_field(body, "value");
-    let valid = (1..=64).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !valid {
-        return result_page(runtime, "/keys", "Keys & secrets", "bad secret name", false);
-    }
-    if value.is_empty() {
-        return result_page(runtime, "/keys", "Keys & secrets", "empty value", false);
-    }
-    let dir = runtime.data_root().join("secrets");
-    match ka_agent_core::secret::store(&name, &value, &dir) {
-        Ok(_path) => {
-            let mut rec = ka_agent_core::AuditRecord::new("operator", "secret.set", &name, None)
-                .with_role(ka_agent_core::ADMIN_ROLE);
-            let _ = runtime.store().append_audit(&mut rec);
-            result_page(
-                runtime,
-                "/keys",
-                "Keys & secrets",
-                &format!("secret {name} set (0600)"),
-                true,
-            )
-        }
-        Err(e) => result_page(runtime, "/keys", "Keys & secrets", &e.to_string(), false),
+    match ops::keys_secret(ctx, &name, &value) {
+        Ok(reply) => result_page(&ctx.runtime, "/keys", "Keys & secrets", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/keys", "Keys & secrets", &e, false),
     }
 }
 
 /// `POST /mcp/add`: append one MCP server to `[[mcp]]` and hot-reload.
-pub async fn mcp_add(runtime: &Runtime, body: &str) -> crate::Response {
-    let name = form_field(body, "name").trim().to_string();
-    if !ka_agent_core::config::McpServer::valid_name(&name) {
-        return result_page(
-            runtime,
-            "/extensions",
-            "Extensions",
-            "MCP name: [a-z0-9_-], up to 32, not kagent",
-            false,
-        );
-    }
+pub async fn mcp_add(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let name = form_field(body, "name");
     let kind = form_field(body, "kind");
-    let command = form_field(body, "command").trim().to_string();
-    let url = form_field(body, "url").trim().to_string();
-    let (command, url) = match kind.as_str() {
-        "http" if !url.is_empty() => (None, Some(url)),
-        "stdio" if !command.is_empty() => {
-            let mut words = command.split_whitespace();
-            let bin = words.next().unwrap_or_default().to_string();
-            (
-                Some((bin, words.map(str::to_string).collect::<Vec<_>>())),
-                None,
-            )
-        }
-        _ => {
-            return result_page(
-                runtime,
-                "/extensions",
-                "Extensions",
-                "give exactly one of a stdio command or an http url",
-                false,
-            );
-        }
-    };
-    let mut server = ka_agent_core::config::McpServer {
-        name: name.clone(),
-        url,
-        ..Default::default()
-    };
-    if let Some((bin, args)) = command {
-        server.command = Some(bin);
-        server.args = args;
-    }
-    for line in form_field(body, "env").lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            let (k, v) = (k.trim(), v.trim());
-            if k.is_empty() {
-                continue;
-            }
-            if kind == "http" {
-                server.headers.insert(k.to_string(), v.to_string());
-            } else {
-                server.env.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-    let Some(path) = runtime.config_path() else {
-        return result_page(
-            runtime,
-            "/extensions",
-            "Extensions",
-            "no config file to edit",
-            false,
-        );
-    };
-    let cfg = runtime.config();
-    let mut servers = cfg.mcp.clone();
-    if servers.iter().any(|m| m.name == name) {
-        return result_page(
-            runtime,
-            "/extensions",
-            "Extensions",
-            "an MCP server with that name exists",
-            false,
-        );
-    }
-    servers.push(server);
-    match ka_agent_core::config_file::set_mcp(&path, &servers) {
-        Ok(new_cfg) => {
-            runtime.reload_config(new_cfg, false).await;
-            result_page(
-                runtime,
-                "/extensions",
-                "Extensions",
-                &format!("MCP server {name} added — the next worker starts it"),
-                true,
-            )
-        }
-        Err(e) => result_page(runtime, "/extensions", "Extensions", &e.to_string(), false),
+    let command = form_field(body, "command");
+    let url = form_field(body, "url");
+    let env = form_field(body, "env");
+    match ops::mcp_add(ctx, &name, &kind, &command, &url, &env).await {
+        Ok(reply) => result_page(&ctx.runtime, "/extensions", "Extensions", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/extensions", "Extensions", &e, false),
     }
 }
 
 /// `POST /mcp/rm`: remove one MCP server by name.
-pub async fn mcp_rm(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn mcp_rm(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let name = form_field(body, "name");
-    let Some(path) = runtime.config_path() else {
-        return result_page(
-            runtime,
-            "/extensions",
-            "Extensions",
-            "no config file to edit",
-            false,
-        );
-    };
-    let cfg = runtime.config();
-    let servers: Vec<_> = cfg.mcp.iter().filter(|m| m.name != name).cloned().collect();
-    if servers.len() == cfg.mcp.len() {
-        return result_page(
-            runtime,
-            "/extensions",
-            "Extensions",
-            "no such MCP server",
-            false,
-        );
-    }
-    match ka_agent_core::config_file::set_mcp(&path, &servers) {
-        Ok(new_cfg) => {
-            runtime.reload_config(new_cfg, false).await;
-            result_page(
-                runtime,
-                "/extensions",
-                "Extensions",
-                &format!("MCP server {name} removed"),
-                true,
-            )
-        }
-        Err(e) => result_page(runtime, "/extensions", "Extensions", &e.to_string(), false),
+    match ops::mcp_rm(ctx, &name).await {
+        Ok(reply) => result_page(&ctx.runtime, "/extensions", "Extensions", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/extensions", "Extensions", &e, false),
     }
 }
 
 /// `GET /extensions`: MCP servers, plugins, hooks and the live tool
 /// inventory — read-only where the CLI mutates (install/enable is the
 /// operator's terminal), visible so the panel covers the surface.
-pub fn extensions(runtime: &Runtime) -> crate::Response {
-    let cfg = runtime.config();
-    let mcp_rows: String = if cfg.mcp.is_empty() {
+pub fn extensions(ctx: &ops::OpCtx) -> crate::Response {
+    let view = ops::extensions(ctx);
+    let mcp_rows: String = if view.mcp.is_empty() {
         "<tr><td colspan=4 class=\"muted\">none — add one below or with <code>ka-agent mcp add</code></td></tr>".into()
     } else {
-        cfg.mcp
+        view.mcp
             .iter()
             .map(|m| {
-                let transport = m
-                    .command
-                    .as_ref()
-                    .map(|c| format!("stdio · <code>{}</code>", escape_html(c)))
-                    .or_else(|| {
-                        m.url
-                            .as_ref()
-                            .map(|u| format!("http · <code>{}</code>", escape_html(u)))
-                    })
-                    .unwrap_or_default();
+                let transport = match (m.transport.as_deref(), m.target.as_deref()) {
+                    (Some(kind), Some(target)) => {
+                        format!("{kind} · <code>{}</code>", escape_html(target))
+                    }
+                    (Some(kind), None) => escape_html(kind),
+                    _ => String::new(),
+                };
                 format!(
                     "<tr><td><code>{}</code></td><td>{transport}</td><td>{}</td><td>\
                      <form method=post action=/mcp/rm style=display:inline>\
                      <input type=hidden name=name value=\"{}\">\
                      <button class=\"sm danger\">remove</button></form></td></tr>",
                     escape_html(&m.name),
-                    escape_html(&m.args.join(" ")),
+                    escape_html(&m.args),
                     escape_html(&m.name)
                 )
             })
             .collect()
     };
-    let lock = runtime.data_root().join("plugins/installed.json");
-    let plugins = ka_agent_plugins::Lockfile::load(&lock)
-        .map(|l| {
-            if l.plugins.is_empty() {
-                "<tr><td colspan=3 class=\"muted\">none — <code>ka-agent plugin install</code></td></tr>".to_string()
-            } else {
-                l.plugins
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
-                            escape_html(&p.id),
-                            escape_html(&p.version),
-                            if p.enabled { "<span class=\"ok\">enabled</span>" } else { "disabled" }
-                        )
-                    })
-                    .collect()
-            }
-        })
-        .unwrap_or_else(|_| "<tr><td colspan=3 class=\"muted\">no plugin lockfile</td></tr>".into());
-    let hooks: String = if cfg.hooks.is_empty() {
+    let plugins: String = if !view.plugins_loaded {
+        "<tr><td colspan=3 class=\"muted\">no plugin lockfile</td></tr>".into()
+    } else if view.plugins.is_empty() {
+        "<tr><td colspan=3 class=\"muted\">none — <code>ka-agent plugin install</code></td></tr>"
+            .into()
+    } else {
+        view.plugins
+            .iter()
+            .map(|p| {
+                format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&p.id),
+                    escape_html(&p.version),
+                    if p.enabled {
+                        "<span class=\"ok\">enabled</span>"
+                    } else {
+                        "disabled"
+                    }
+                )
+            })
+            .collect()
+    };
+    let hooks: String = if view.hooks.is_empty() {
         "<tr><td colspan=3 class=\"muted\">none — <code>[[hooks]]</code></td></tr>".into()
     } else {
-        cfg.hooks
+        view.hooks
             .iter()
             .map(|h| {
                 format!(
@@ -1152,14 +888,13 @@ pub fn extensions(runtime: &Runtime) -> crate::Response {
             })
             .collect()
     };
-    let tools = runtime.tools(&op());
-    let tools_html = if tools.is_empty() {
+    let tools_html = if view.tools.is_empty() {
         "<div class=\"empty\">no live inventory — the worker starts with the next message</div>"
             .to_string()
     } else {
         format!(
             "<div class=\"actions\">{}</div>",
-            tools
+            view.tools
                 .iter()
                 .map(|t| format!("<span class=\"tag\"><code>{}</code></span>", escape_html(t)))
                 .collect::<Vec<_>>()
@@ -1178,11 +913,11 @@ pub fn extensions(runtime: &Runtime) -> crate::Response {
          <div class=\"tablewrap\"><table><tr><th>event</th><th>tool</th><th>command</th></tr>{hooks}</table></div></div>\
          </div>\
          <h2>Live tools</h2>{tools_html}",
-        cfg.mcp.len(),
-        cfg.hooks.len()
+        view.mcp.len(),
+        view.hooks.len()
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/extensions",
         "Extensions",
         "What the engine can reach beyond its hands: MCP servers, plugins, hooks and the live tool inventory.",
@@ -1191,49 +926,23 @@ pub fn extensions(runtime: &Runtime) -> crate::Response {
 }
 
 /// `GET /logs`: the daemon log's tail (the same file `ka-agent logs` reads).
-pub fn logs(runtime: &Runtime) -> crate::Response {
-    use std::io::{Read, Seek, SeekFrom};
-    let path = runtime.data_root().join("logs/daemon.log");
-    // Read only the last 256 KiB: a rotated log can be large, and the page
-    // only shows the tail.
-    let mut text = String::new();
-    if let Ok(mut f) = std::fs::File::open(&path) {
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let start = len.saturating_sub(256 * 1024);
-        if f.seek(SeekFrom::Start(start)).is_ok() {
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            text = String::from_utf8_lossy(&buf).into_owned();
-            if start > 0 {
-                // Drop the partial first line of a mid-line seek.
-                if let Some(nl) = text.find('\n') {
-                    text = text[nl + 1..].to_string();
-                }
-            }
-        }
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let tail: String = lines
-        .iter()
-        .skip(lines.len().saturating_sub(300))
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
+pub fn logs(ctx: &ops::OpCtx) -> crate::Response {
+    let view = ops::logs(ctx);
     let body = format!(
         "<p class=\"muted\">{} · last {} of {} line(s)</p>\
          {}",
-        escape_html(&path.display().to_string()),
-        lines.len().min(300),
-        lines.len(),
-        if tail.is_empty() {
+        escape_html(&view.path),
+        view.shown_lines,
+        view.total_lines,
+        if view.tail.is_empty() {
             "<div class=\"empty\">the log is empty (ka-agent logs -f follows the journal)</div>"
                 .to_string()
         } else {
-            format!("<pre>{}</pre>", escape_html(&tail))
+            format!("<pre>{}</pre>", escape_html(&view.tail))
         }
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/logs",
         "Logs",
         "The daemon log tail — the same file `ka-agent logs` reads.",
@@ -1244,159 +953,56 @@ pub fn logs(runtime: &Runtime) -> crate::Response {
 /// `POST /doctor/fix`: the binary's safe repairs (0700 roots, 0600 secret
 /// files), with the child's own output.
 pub async fn doctor_fix(runtime: &Runtime) -> crate::Response {
-    let Ok(exe) = std::env::current_exe() else {
-        return result_page(
+    match ops::doctor_fix(runtime).await {
+        Ok(out) => result_page(
             runtime,
             "/doctor",
             "Doctor",
-            "cannot locate the binary",
-            false,
-        );
-    };
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg("doctor").arg("--fix");
-    if let Some(cfg) = runtime.config_path() {
-        cmd.arg("--config").arg(cfg);
+            if out.text.is_empty() {
+                "doctor --fix finished"
+            } else {
+                &out.text
+            },
+            out.ok,
+        ),
+        Err(e) => result_page(runtime, "/doctor", "Doctor", &e, false),
     }
-    cmd.env("KA_AGENT_DATA_DIR", runtime.data_root());
-    // Awaited, not blocked on: a child that runs for seconds must not
-    // stall the event loop every other page and stream shares.
-    let (ok, text) = match cmd.output().await {
-        Ok(o) => {
-            let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if !o.status.success() {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                text = if err.is_empty() {
-                    text
-                } else {
-                    format!("{text}\n{err}")
-                };
-            }
-            (o.status.success(), text)
-        }
-        Err(e) => (false, format!("doctor did not start: {e}")),
-    };
-    result_page(
-        runtime,
-        "/doctor",
-        "Doctor",
-        if text.is_empty() {
-            "doctor --fix finished"
-        } else {
-            &text
-        },
-        ok,
-    )
 }
 
 /// `POST /keys/secret/rm`: delete one secret file (the CLI's `secret rm`).
-pub fn keys_secret_rm(runtime: &Runtime, body: &str) -> crate::Response {
-    let name = form_field(body, "name").trim().to_string();
-    let valid = (1..=64).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !valid || name == "." || name == ".." {
-        return result_page(runtime, "/keys", "Keys & secrets", "bad secret name", false);
-    }
-    let path = runtime.data_root().join("secrets").join(&name);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {
-            let mut rec = ka_agent_core::AuditRecord::new("operator", "secret.rm", &name, None)
-                .with_role(ka_agent_core::ADMIN_ROLE);
-            let _ = runtime.store().append_audit(&mut rec);
-            result_page(
-                runtime,
-                "/keys",
-                "Keys & secrets",
-                &format!("secret {name} removed"),
-                true,
-            )
-        }
-        Err(e) => result_page(runtime, "/keys", "Keys & secrets", &e.to_string(), false),
+pub fn keys_secret_rm(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let name = form_field(body, "name");
+    match ops::keys_secret_rm(ctx, &name) {
+        Ok(reply) => result_page(&ctx.runtime, "/keys", "Keys & secrets", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/keys", "Keys & secrets", &e, false),
     }
 }
 
 /// `POST /backup`: run the binary's own `backup` (no user path input) and
 /// show its output. Restore is destructive and stays in the CLI.
 pub async fn backup_now(runtime: &Runtime) -> crate::Response {
-    let Some(cfg) = runtime.config_path() else {
-        return result_page(
+    match ops::backup(runtime).await {
+        Ok(out) => result_page(
             runtime,
             "/status",
             "Status",
-            "no config file — nothing to back up",
-            false,
-        );
-    };
-    let Ok(exe) = std::env::current_exe() else {
-        return result_page(
-            runtime,
-            "/status",
-            "Status",
-            "cannot locate the binary",
-            false,
-        );
-    };
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg("backup")
-        .arg("--config")
-        .arg(&cfg)
-        .env("KA_AGENT_DATA_DIR", runtime.data_root());
-    let out = cmd.output().await;
-    let (ok, text) = match out {
-        Ok(o) => {
-            let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if !o.status.success() {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                text = if err.is_empty() {
-                    text
-                } else {
-                    format!("{text}\n{err}")
-                };
-            }
-            (o.status.success(), text)
-        }
-        Err(e) => (false, format!("backup did not start: {e}")),
-    };
-    if ok {
-        let mut rec = ka_agent_core::AuditRecord::new("operator", "backup.create", "backups", None)
-            .with_role(ka_agent_core::ADMIN_ROLE);
-        let _ = runtime.store().append_audit(&mut rec);
+            if out.text.is_empty() {
+                "backup done"
+            } else {
+                &out.text
+            },
+            out.ok,
+        ),
+        Err(e) => result_page(runtime, "/status", "Status", &e, false),
     }
-    result_page(
-        runtime,
-        "/status",
-        "Status",
-        if text.is_empty() {
-            "backup done"
-        } else {
-            &text
-        },
-        ok,
-    )
 }
 
-/// The full `ka-agent doctor --json` (pin, contract hash, sandbox, live
-/// checks), rendered beside the in-process checks. Args are fixed: the
-/// admin page supplies no input.
-async fn full_doctor(runtime: &Runtime) -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg("doctor").arg("--json");
-    if let Some(cfg) = runtime.config_path() {
-        cmd.arg("--config").arg(cfg);
-    }
-    cmd.env("KA_AGENT_DATA_DIR", runtime.data_root());
-    let out = cmd.output().await.ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
-    let checks = v["checks"].as_array()?;
+/// The full doctor's rows (fixed args: the admin page supplies no input).
+fn full_doctor_rows(checks: &[ops::DoctorFullCheckView]) -> String {
     let rows: String = checks
         .iter()
         .map(|c| {
-            let level = c["level"].as_str().unwrap_or("info");
-            let (mark, class) = match level {
+            let (mark, class) = match c.level.as_str() {
                 "ok" => ("✓", "ok"),
                 "warn" => ("!", "warn"),
                 "fail" => ("✗", "bad"),
@@ -1404,127 +1010,44 @@ async fn full_doctor(runtime: &Runtime) -> Option<String> {
             };
             format!(
                 "<tr><td class=\"{class}\">{mark}</td><td>{}</td></tr>",
-                escape_html(c["text"].as_str().unwrap_or(""))
+                escape_html(&c.text)
             )
         })
         .collect();
-    Some(format!(
+    format!(
         "<div class=\"card\"><div class=\"cardhead\"><span class=\"k\">full doctor</span><span class=\"tag\">ka-agent doctor --json</span></div>\
          <div class=\"tablewrap\"><table><tr><th></th><th>check</th></tr>{rows}</table></div></div>"
-    ))
+    )
 }
 
 /// `GET /doctor`: the in-process half of `ka-agent doctor` — config,
 /// model key, store, data-root permissions, web publication and channel
 /// tokens, each with the remedy.
 pub async fn doctor(runtime: &Runtime) -> crate::Response {
-    let mut rows: Vec<(bool, String, String)> = Vec::new(); // (ok, check, detail)
-    let cfg = runtime.config();
-    rows.push((
-        true,
-        "config".into(),
-        format!(
-            "loaded from {}",
-            runtime
-                .config_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(no file)".into())
-        ),
-    ));
-    match runtime.model_key_state() {
-        Ok(Some((id, ka_agent_runtime::ModelKeyState::Present))) => {
-            rows.push((true, "model".into(), format!("{id} · key present")))
-        }
-        Ok(Some((id, ka_agent_runtime::ModelKeyState::Keyless))) => {
-            rows.push((true, "model".into(), format!("{id} · no key needed")))
-        }
-        Ok(Some((id, ka_agent_runtime::ModelKeyState::Missing(env)))) => rows.push((
-            false,
-            "model".into(),
-            format!("{id} needs {env} — `ka-agent key set {env}`"),
-        )),
-        Ok(None) => rows.push((false, "model".into(), "no model — `ka-agent setup`".into())),
-        Err(e) => rows.push((false, "model".into(), e.to_string())),
-    }
-    let version = runtime.store().user_version().unwrap_or(0);
-    rows.push((
-        version > 0,
-        "store".into(),
-        format!("state.db schema v{version}, {} sessions", {
-            runtime
-                .store()
-                .list_recent_sessions(1000, false)
-                .map(|s| s.len())
-                .unwrap_or(0)
-        }),
-    ));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let root = runtime.data_root();
-        let mode = std::fs::metadata(&root)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0);
-        let ok = mode & 0o077 == 0;
-        rows.push((
-            ok,
-            "data root".into(),
-            format!(
-                "{} · {:03o}{}",
-                root.display(),
-                mode,
-                if ok {
-                    ""
-                } else {
-                    " — others can enter; `ka-agent doctor --fix` tightens it"
-                }
-            ),
-        ));
-    }
-    let web_url = runtime
-        .store()
-        .meta_get("web.url")
-        .ok()
-        .flatten()
-        .filter(|u| !u.is_empty());
-    rows.push((
-        web_url.is_some() || !cfg.web.enabled,
-        "web".into(),
-        web_url.unwrap_or_else(|| "not published (disabled or failed to bind)".into()),
-    ));
-    let secrets = runtime.data_root().join("secrets");
-    let token_state = |enabled: bool, name: Option<&str>| -> (bool, String) {
-        if !enabled {
-            return (true, "off".into());
-        }
-        match name {
-            Some(n) if secrets.join(n).is_file() => (true, format!("secret {n} present")),
-            Some(n) => (
-                false,
-                format!("secret {n} missing — `ka-agent secret set {n}`"),
-            ),
-            None => (false, "enabled without token_secret".into()),
-        }
-    };
-    let (t_ok, t_text) = token_state(cfg.telegram.enabled, cfg.telegram.token_secret.as_deref());
-    rows.push((t_ok, "telegram".into(), t_text));
-    let (m_ok, m_text) = token_state(cfg.matrix.enabled, cfg.matrix.token_secret.as_deref());
-    rows.push((m_ok, "matrix".into(), m_text));
-    let html: String = rows
+    let view = ops::doctor(runtime).await;
+    let html: String = view
+        .checks
         .iter()
-        .map(|(ok, check, detail)| {
-            let mark = if *ok {
+        .map(|c| {
+            let mark = if c.ok {
                 "<span class=\"ok\">✓</span>"
             } else {
                 "<span class=\"bad\">✗</span>"
             };
             format!(
                 "<tr><td>{mark}</td><td>{}</td><td>{}</td></tr>",
-                escape_html(check),
-                escape_html(detail)
+                escape_html(&c.check),
+                escape_html(&c.detail)
             )
         })
         .collect();
+    let full = view
+        .full
+        .as_deref()
+        .map(full_doctor_rows)
+        .unwrap_or_else(|| {
+            "<div class=\"empty\">the full doctor could not run here</div>".to_string()
+        });
     nav_page_sub(
         runtime,
         "/doctor",
@@ -1534,40 +1057,34 @@ pub async fn doctor(runtime: &Runtime) -> crate::Response {
             "<div class=\"tablewrap\"><table><tr><th></th><th>check</th><th>detail</th></tr>{html}</table></div>\
              <form method=post action=/doctor/fix style=\"margin:.6rem 0\">\
              <button>apply safe fixes (0700 roots, 0600 secrets)</button></form>\
-             <h2>Full doctor</h2>{}",
-            full_doctor(runtime).await.unwrap_or_else(|| {
-                "<div class=\"empty\">the full doctor could not run here</div>".to_string()
-            })
+             <h2>Full doctor</h2>{full}"
         ),
     )
 }
 
 /// `GET /status`: the operator report plus the settings with the CLI that
 /// changes each.
-pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Response {
-    let report = match runtime.status_report_for(&op()) {
-        Ok(r) => r,
+pub fn status(ctx: &ops::OpCtx) -> crate::Response {
+    let view = match ops::status_view(ctx) {
+        Ok(v) => v,
         Err(e) => {
             return nav_page(
-                runtime,
+                &ctx.runtime,
                 "/status",
                 "Error",
-                format!("<p>{}</p>", escape_html(&e.to_string())),
+                format!("<p>{}</p>", escape_html(&e)),
             );
         }
     };
-    let cfg = runtime.config();
-    let channels = [
-        ("telegram", cfg.telegram.enabled),
-        ("matrix", cfg.matrix.enabled),
-    ]
-    .iter()
-    .filter(|&(_n, on)| *on)
-    .map(|(n, _on)| {
-        format!("<li>{n} — <code>ka-agent config set {n}.enabled false</code> to turn off</li>")
-    })
-    .collect::<Vec<_>>()
-    .join("");
+    let report = &view.report;
+    let channels = view
+        .channels
+        .iter()
+        .map(|n| {
+            format!("<li>{n} — <code>ka-agent config set {n}.enabled false</code> to turn off</li>")
+        })
+        .collect::<Vec<_>>()
+        .join("");
     let card = |k: &str, v: String| {
         format!("<div class='card'><div class='k'>{k}</div><div class='v'>{v}</div></div>")
     };
@@ -1575,7 +1092,7 @@ pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Resp
         Some(cap) => format!("${:.4} / ${cap:.2}", report.spent_usd),
         None => format!("${:.4}", report.spent_usd),
     };
-    let settings = settings_form(runtime);
+    let settings = settings_form(&ops::config(&ctx.runtime));
     let usd_bar = report.limit_usd.map(|cap| {
         let pct = (report.spent_usd / cap * 100.0).clamp(0.0, 100.0);
         format!(
@@ -1592,7 +1109,7 @@ pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Resp
             report.spent_tokens
         )
     });
-    let stderr = runtime.worker_stderr_tail();
+    let stderr = &view.worker_stderr;
     let stderr_html = if stderr.is_empty() {
         String::new()
     } else {
@@ -1612,14 +1129,14 @@ pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Resp
     );
     let model = card(
         "model",
-        escape_html(cfg.model.as_deref().unwrap_or("(none)")),
+        escape_html(view.model.as_deref().unwrap_or("(none)")),
     );
     let mode = card(
         "mode / effort",
         format!(
             "{} / {}",
             escape_html(&report.mode),
-            escape_html(runtime.effort(&op()).as_deref().unwrap_or("default"))
+            escape_html(view.effort.as_deref().unwrap_or("default"))
         ),
     );
     let today = card("today", escape_html(&usd));
@@ -1645,11 +1162,7 @@ pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Resp
     );
     let role = card(
         "role / tools",
-        format!(
-            "{} · {} tools",
-            escape_html(&op().role),
-            runtime.tools(&op()).len()
-        ),
+        format!("{} · {} tools", escape_html(&view.role), view.tools),
     );
     let budget = format!(
         "{}{}",
@@ -1677,7 +1190,7 @@ pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Resp
          <h2>channels</h2><ul>{channels}</ul>{stderr_html}"
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/status",
         "Status",
         "Session, model, spend, queue, worker and channels at a glance.",
@@ -1685,23 +1198,19 @@ pub fn status(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Resp
     )
 }
 
-/// The settings form: every `KEYS` entry marked `web`, its control chosen
-/// by kind, the current value read from the config file, and the key's
-/// apply timing beside it (one registry, one form).
-fn settings_form(runtime: &Runtime) -> String {
-    use ka_agent_core::config_keys::{KEYS, Kind};
-    let Some(path) = runtime.config_path() else {
+/// The settings form: every registered key marked `web`, its control chosen
+/// by kind, the current value from the operation's view, and the key's apply
+/// timing beside it (one registry, one form).
+fn settings_form(view: &ops::ConfigView) -> String {
+    if view.path.is_none() {
         return "<p class='muted'>no config file to edit</p>".into();
-    };
+    }
     let mut rows = String::new();
-    for spec in KEYS.iter().filter(|k| k.web) {
-        let current = ka_agent_core::config_file::get(&path, spec.path)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+    for spec in view.keys.iter().filter(|k| k.web) {
+        let current = spec.current.as_str();
         let field = spec.path.replace('.', "_");
-        let control = match spec.kind {
-            Kind::Bool => format!(
+        let control = match &spec.kind {
+            ops::ConfigKind::Bool => format!(
                 "<select name='{field}'><option value=''>—</option>{}</select>",
                 ["true", "false"]
                     .iter()
@@ -1711,56 +1220,51 @@ fn settings_form(runtime: &Runtime) -> String {
                     ))
                     .collect::<String>()
             ),
-            Kind::Enum(options) => format!(
+            ops::ConfigKind::Enum { options } => format!(
                 "<select name='{field}'><option value=''>—</option>{}</select>",
                 options
                     .iter()
                     .map(|v| format!(
                         "<option value='{v}'{}>{v}</option>",
-                        if current == *v { " selected" } else { "" }
+                        if current == v { " selected" } else { "" }
                     ))
                     .collect::<String>()
             ),
-            Kind::Int { min, max } => format!(
+            ops::ConfigKind::Int { min, max } => format!(
                 "<input name='{field}' type='number' min='{min}' max='{max}' value='{}' placeholder='{}'>",
-                escape_html(&current),
-                escape_html(spec.default)
+                escape_html(current),
+                escape_html(&spec.default)
             ),
-            Kind::Float { min } => format!(
+            ops::ConfigKind::Float { min } => format!(
                 "<input name='{field}' type='number' step='any' min='{min}' value='{}' placeholder='{}'>",
-                escape_html(&current),
-                escape_html(spec.default)
+                escape_html(current),
+                escape_html(&spec.default)
             ),
-            Kind::List => format!(
+            ops::ConfigKind::List | ops::ConfigKind::Str | ops::ConfigKind::Table => format!(
                 "<input name='{field}' value='{}' placeholder='{}'>",
-                escape_html(&current),
-                escape_html(spec.default)
-            ),
-            Kind::Str | Kind::Table => format!(
-                "<input name='{field}' value='{}' placeholder='{}'>",
-                escape_html(&current),
-                escape_html(spec.default)
+                escape_html(current),
+                escape_html(&spec.default)
             ),
         };
         // Each control remembers the value it was rendered with: the
         // page's script leaves an untouched one out of the save.
         let control = match control.split_once(' ') {
             Some((tag, rest)) => {
-                format!("{tag} data-initial='{}' {rest}", escape_html(&current))
+                format!("{tag} data-initial='{}' {rest}", escape_html(current))
             }
             None => control,
         };
         rows.push_str(&format!(
             "<tr><td><code>{}</code><div class='muted small'>{}</div></td>\
              <td>{control}</td><td class='muted small nowrap'>{}</td></tr>",
-            escape_html(spec.path),
-            escape_html(spec.doc),
-            spec.apply.label()
+            escape_html(&spec.path),
+            escape_html(&spec.doc),
+            escape_html(&spec.apply)
         ));
     }
     // A file that no longer parses is said here, and the form cannot
     // save anything until it reads again.
-    let problem = problem_flash(config_problem(&path));
+    let problem = problem_flash(view.problem.clone());
     let save = if problem.is_empty() {
         "<button class='primary'>save</button>"
     } else {
@@ -1772,19 +1276,17 @@ fn settings_form(runtime: &Runtime) -> String {
          <div class=\"tablewrap\"><table>{rows}</table></div>\
          <p>{save} \
          <span class='muted small'>only the keys you change are written; each key shows when it applies</span></p></form></div>",
-        escape_html(&config_stamp(&path))
+        escape_html(&view.stamp)
     )
 }
 
 /// `GET /profiles`: profiles on disk, the configured roles, and the linked
 /// identities with their role (ADR-0002).
-pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
-    let cfg = runtime.config();
-    let active = ka_agent_core::layout::profile_name();
-    let profiles = ka_agent_core::layout::list_profiles();
+pub fn profiles(ctx: &ops::OpCtx) -> crate::Response {
+    let view = ops::profiles(ctx);
     let mut profile_rows = String::new();
-    for name in &profiles {
-        let mark = if *name == active {
+    for name in &view.profiles {
+        let mark = if *name == view.active {
             " <span class=\"tag\">active</span>"
         } else {
             ""
@@ -1794,7 +1296,7 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
              <input type=hidden name=name value=\"{}\"><button class=sm>use</button></form>",
             escape_html(name)
         );
-        if *name != active {
+        if *name != view.active {
             actions.push_str(&format!(
                 "<form method=post action=/profiles/remove style=display:inline>\
                  <input type=hidden name=name value=\"{}\">\
@@ -1811,7 +1313,7 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
     if profile_rows.is_empty() {
         profile_rows.push_str("<tr><td class='muted' colspan='2'>no profiles on disk</td></tr>");
     }
-    let roles: String = cfg
+    let roles: String = view
         .roles
         .iter()
         .map(|r| {
@@ -1833,13 +1335,12 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
         .collect();
     let mut role_options = String::new();
     for name in std::iter::once(ka_agent_core::ADMIN_ROLE.to_string())
-        .chain(cfg.roles.iter().map(|r| r.name.clone()))
+        .chain(view.roles.iter().map(|r| r.name.clone()))
     {
         role_options.push_str(&format!("<option value='{name}'>{name}</option>"));
     }
-    let identities = store.list_identities().unwrap_or_default();
     let mut identity_rows = String::new();
-    for id in &identities {
+    for id in &view.identities {
         // A `web:` identity is an account's panel login: it follows the
         // account's role, and re-rolling or unlinking it here would cut
         // that account off from its own login.
@@ -1853,7 +1354,7 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
             continue;
         }
         let options: String = std::iter::once(ka_agent_core::ADMIN_ROLE.to_string())
-            .chain(cfg.roles.iter().map(|r| r.name.clone()))
+            .chain(view.roles.iter().map(|r| r.name.clone()))
             .map(|name| {
                 format!(
                     "<option value='{name}'{}>{name}</option>",
@@ -1908,13 +1409,13 @@ pub fn profiles(runtime: &Runtime, store: &Store) -> crate::Response {
          <select name=role>{role_options}</select> <button class=primary>link identity</button></form></div>\
          <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new web user</span></div>\
          <p class=\"muted small\">Web accounts are made by invite: <a href=\"/users\">Users → mint an invite</a>. The person redeems it at <code>/invite</code> and signs in at <code>/login</code>.</p></div>",
-        count = profiles.len(),
-        role_count = cfg.roles.len(),
-        identity_count = identities.len(),
-        tools = escape_html(&cfg.tools.disable.join(", "))
+        count = view.profiles.len(),
+        role_count = view.roles.len(),
+        identity_count = view.identities.len(),
+        tools = escape_html(&view.tools_disable.join(", "))
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/profiles",
         "Profiles & roles",
         "Profiles on disk, the configured roles, and who is linked as which role.",
@@ -1934,52 +1435,41 @@ fn csv_list(raw: &str) -> Vec<String> {
 /// `GET /roles/new` and `GET /roles/edit/<name>`: the role editor. Roles
 /// are config (`[[role]]`), so the form writes the same file the CLI edits
 /// and the daemon's hot reload applies it.
-pub fn role_edit(runtime: &Runtime, name: Option<&str>) -> crate::Response {
-    let cfg = runtime.config();
-    let existing = name.and_then(|n| cfg.roles.iter().find(|r| r.name == n).cloned());
-    if name.is_some() && existing.is_none() {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "no such role in the config",
-            false,
-        );
-    }
-    let editing = existing.is_some();
-    let role = existing
-        .clone()
-        .unwrap_or_else(|| ka_agent_core::config::RoleSpec {
-            name: String::new(),
-            mode: "ask".into(),
-            ..Default::default()
-        });
-    let mode_options: String = ka_agent_channels::commands::MODES
+pub fn role_edit(ctx: &ops::OpCtx, name: Option<&str>) -> crate::Response {
+    let view = match ops::role_edit(ctx, name) {
+        Ok(v) => v,
+        Err(e) => return result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
+    };
+    let mode_options: String = view
+        .modes
         .iter()
-        .map(|(m, desc)| {
+        .map(|m| {
             format!(
-                "<option value=\"{m}\"{}>{m} — {desc}</option>",
-                if role.mode == *m { " selected" } else { "" }
+                "<option value=\"{}\"{}>{} — {}</option>",
+                escape_html(&m.name),
+                if view.mode == m.name { " selected" } else { "" },
+                escape_html(&m.name),
+                escape_html(&m.description)
             )
         })
         .collect();
-    let name_field = if editing {
+    let name_field = if view.editing {
         format!(
             "<input name=name value=\"{}\" readonly><input type=hidden name=original value=\"{}\">",
-            escape_html(&role.name),
-            escape_html(&role.name)
+            escape_html(&view.name),
+            escape_html(&view.name)
         )
     } else {
         "<input name=name placeholder=\"guest\" required pattern=\"[a-z0-9-]{1,32}\"><input type=hidden name=original value=\"\">".to_string()
     };
-    let delete = if editing {
+    let delete = if view.editing {
         format!(
             "<form method=post action=/roles/delete style=\"margin-top:.6rem\">\
              <input type=hidden name=name value=\"{}\">\
              <label class=field><span>force (a role still bound to identities is refused without it)</span>\
              <input name=force value=\"\" placeholder=\"1\"></label>\
              <button class=\"danger\">delete role</button></form>",
-            escape_html(&role.name)
+            escape_html(&view.name)
         )
     } else {
         String::new()
@@ -2001,24 +1491,22 @@ pub fn role_edit(runtime: &Runtime, name: Option<&str>) -> crate::Response {
          <input name=commands value=\"{}\" placeholder=\"status, help, mode, skills, history, memory, cron\"></label>\
          <p><button class=primary>save role</button> <a href=\"/profiles\">cancel</a></p></form>\
          {delete}</div>",
-        escape_html(&role.allow.join(", ")),
-        escape_html(&role.disable.join(", ")),
-        escape_html(
-            &role
-                .workspace
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        ),
-        role.budget_daily_usd
+        escape_html(&view.allow.join(", ")),
+        escape_html(&view.disable.join(", ")),
+        escape_html(&view.workspace.clone().unwrap_or_default()),
+        view.budget_daily_usd
             .map(|u| u.to_string())
             .unwrap_or_default(),
-        escape_html(&role.commands.join(", ")),
+        escape_html(&view.commands.join(", ")),
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/profiles",
-        if editing { "Edit role" } else { "New role" },
+        if view.editing {
+            "Edit role"
+        } else {
+            "New role"
+        },
         "A role is config policy: session, memory, tools, grants, budget and commands. Identities bind to it.",
         body,
     )
@@ -2026,73 +1514,16 @@ pub fn role_edit(runtime: &Runtime, name: Option<&str>) -> crate::Response {
 
 /// `POST /roles/save`: validate and write `[[role]]` through the core
 /// config editor (the whole file is re-validated before it is written).
-pub async fn role_save(runtime: &Runtime, body: &str) -> crate::Response {
-    let original = form_field(body, "original");
-    let name = form_field(body, "name").trim().to_string();
-    if !ka_agent_core::valid_role_name(&name) {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "role name must be [a-z0-9-], 1..=32",
-            false,
-        );
-    }
-    if !original.is_empty() && original != name {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "renaming a role is not supported (identities and crons reference it)",
-            false,
-        );
-    }
-    let Some(path) = runtime.config_path() else {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "no config file to edit",
-            false,
-        );
-    };
-    let cfg = runtime.config();
-    let mut roles = cfg.roles.clone();
-    let mut role = if original.is_empty() {
-        ka_agent_core::config::RoleSpec {
-            name: name.clone(),
-            grants: Default::default(),
-            ..Default::default()
-        }
-    } else {
-        match roles.iter().find(|r| r.name == original) {
-            Some(r) => r.clone(),
-            None => {
-                return result_page(
-                    runtime,
-                    "/profiles",
-                    "Profiles & roles",
-                    "no such role any more",
-                    false,
-                );
-            }
-        }
-    };
-    let mode = form_field(body, "mode");
-    role.mode = if mode.is_empty() { "ask".into() } else { mode };
-    role.allow = csv_list(&form_field(body, "allow"));
-    role.disable = csv_list(&form_field(body, "disable"));
-    let workspace = form_field(body, "workspace").trim().to_string();
-    role.workspace = (!workspace.is_empty()).then(|| std::path::PathBuf::from(workspace));
-    let budget = form_field(body, "budget").trim().to_string();
-    role.budget_daily_usd = if budget.is_empty() {
+pub async fn role_save(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let budget_raw = form_field(body, "budget").trim().to_string();
+    let budget = if budget_raw.is_empty() {
         None
     } else {
-        match budget.parse::<f64>() {
+        match budget_raw.parse::<f64>() {
             Ok(v) => Some(v),
             Err(_) => {
                 return result_page(
-                    runtime,
+                    &ctx.runtime,
                     "/profiles",
                     "Profiles & roles",
                     "budget is not a number",
@@ -2101,324 +1532,74 @@ pub async fn role_save(runtime: &Runtime, body: &str) -> crate::Response {
             }
         }
     };
-    role.commands = csv_list(&form_field(body, "commands"));
-    if original.is_empty() {
-        roles.push(role);
-    } else if let Some(slot) = roles.iter_mut().find(|r| r.name == original) {
-        *slot = role;
-    }
-    match ka_agent_core::config_file::set_roles(&path, &roles) {
-        Ok(new_cfg) => {
-            runtime.reload_config(new_cfg, false).await;
-            result_page(
-                runtime,
-                "/profiles",
-                "Profiles & roles",
-                &format!("role {name} saved — workers pick it up with the next message"),
-                true,
-            )
-        }
-        Err(e) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &e.to_string(),
-            false,
-        ),
+    let draft = ops::RoleDraft {
+        original: form_field(body, "original"),
+        name: form_field(body, "name"),
+        mode: form_field(body, "mode"),
+        allow: csv_list(&form_field(body, "allow")),
+        disable: csv_list(&form_field(body, "disable")),
+        workspace: Some(form_field(body, "workspace")),
+        budget_daily_usd: budget,
+        commands: csv_list(&form_field(body, "commands")),
+    };
+    match ops::role_save(ctx, draft).await {
+        Ok(reply) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
     }
 }
 
 /// `POST /roles/delete`: refuse while identities or crons still reference
 /// the role unless `force=1`.
-pub async fn role_delete(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn role_delete(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let name = form_field(body, "name");
     let force = form_field(body, "force") == "1";
-    let Some(path) = runtime.config_path() else {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "no config file to edit",
-            false,
-        );
-    };
-    let cfg = runtime.config();
-    let mut roles = cfg.roles.clone();
-    let Some(index) = roles.iter().position(|r| r.name == name) else {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "no such role",
-            false,
-        );
-    };
-    let identities = runtime
-        .store()
-        .list_identities()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| i.role == name)
-        .count();
-    let crons = runtime
-        .list_crons()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| {
-            t.payload
-                .as_deref()
-                .and_then(ka_agent_core::CronSpec::from_payload)
-                .and_then(|s| s.role)
-                .as_deref()
-                == Some(name.as_str())
-        })
-        .count();
-    if (identities > 0 || crons > 0) && !force {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &format!(
-                "role {name} is still bound to {identities} identity(ies) and {crons} cron(s) — reassign/remove them or submit force=1"
-            ),
-            false,
-        );
-    }
-    roles.remove(index);
-    match ka_agent_core::config_file::set_roles(&path, &roles) {
-        Ok(new_cfg) => {
-            runtime.reload_config(new_cfg, false).await;
-            result_page(
-                runtime,
-                "/profiles",
-                "Profiles & roles",
-                &format!("role {name} deleted"),
-                true,
-            )
-        }
-        Err(e) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &e.to_string(),
-            false,
-        ),
+    match ops::role_delete(ctx, &name, force).await {
+        Ok(reply) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
     }
 }
 
 /// `POST /tools/disable`: the profile-wide engine baseline (also admin's).
-pub async fn tools_disable(runtime: &Runtime, body: &str) -> crate::Response {
-    let Some(path) = runtime.config_path() else {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "no config file to edit",
-            false,
-        );
-    };
-    let specs = csv_list(&form_field(body, "specs"));
-    match ka_agent_core::config_file::set_tools_disable(&path, &specs) {
-        Ok(new_cfg) => {
-            runtime.reload_config(new_cfg, false).await;
-            result_page(
-                runtime,
-                "/profiles",
-                "Profiles & roles",
-                &format!("tools.disable has {} spec(s)", specs.len()),
-                true,
-            )
-        }
-        Err(e) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &e.to_string(),
-            false,
-        ),
+pub async fn tools_disable(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let specs = form_field(body, "specs");
+    match ops::tools_disable(ctx, &specs).await {
+        Ok(reply) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
     }
 }
 
 /// `POST /identities/link`: bind a channel identity to a role (the CLI
 /// `ka-agent identity link … --role …`).
-pub fn identity_link(runtime: &Runtime, body: &str) -> crate::Response {
-    let channel = form_field(body, "channel").trim().to_string();
-    let address = form_field(body, "address").trim().to_string();
-    let role = form_field(body, "role").trim().to_string();
-    let channel_ok = !channel.is_empty()
-        && channel
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !channel_ok || address.is_empty() || address.chars().any(char::is_control) {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "channel/address are not valid",
-            false,
-        );
-    }
-    let cfg = runtime.config();
-    if role != ka_agent_core::ADMIN_ROLE && !cfg.roles.iter().any(|r| r.name == role) {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "role is not defined in the config",
-            false,
-        );
-    }
-    match runtime
-        .store()
-        .link_identity_as(&channel, &address, "web", &role)
-    {
-        Ok(true) => {
-            let mut rec = ka_agent_core::AuditRecord::new(
-                "operator",
-                ka_agent_core::audit::actions::IDENTITY_LINK,
-                &format!("{channel}:{address}"),
-                Some(format!("role {role}")),
-            )
-            .with_role(ka_agent_core::ADMIN_ROLE);
-            let _ = runtime.store().append_audit(&mut rec);
-            result_page(
-                runtime,
-                "/profiles",
-                "Profiles & roles",
-                &format!("linked {channel}:{address} as role {role}"),
-                true,
-            )
-        }
-        Ok(false) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &format!("{channel}:{address} was already linked (use set role to change it)"),
-            false,
-        ),
-        Err(e) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &e.to_string(),
-            false,
-        ),
+pub fn identity_link(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let channel = form_field(body, "channel");
+    let address = form_field(body, "address");
+    let role = form_field(body, "role");
+    match ops::identity_link(ctx, &channel, &address, &role) {
+        Ok(reply) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
     }
 }
 
 /// `POST /identities/unlink`: remove one binding (audited).
-pub fn identity_unlink(runtime: &Runtime, body: &str) -> crate::Response {
+pub fn identity_unlink(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let channel = form_field(body, "channel");
     let address = form_field(body, "address");
-    if channel == "web" {
-        return result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &format!(
-                "a web identity ({channel}:{address}) is an account's panel login — unlinking it \
-                 here would cut that account off; disable the account on the Users page instead"
-            ),
-            false,
-        );
-    }
-    match runtime.store().unlink_identity(&channel, &address) {
-        Ok(true) => {
-            let mut rec = ka_agent_core::AuditRecord::new(
-                "operator",
-                ka_agent_core::audit::actions::IDENTITY_UNLINK,
-                &format!("{channel}:{address}"),
-                None,
-            )
-            .with_role(ka_agent_core::ADMIN_ROLE);
-            let _ = runtime.store().append_audit(&mut rec);
-            result_page(
-                runtime,
-                "/profiles",
-                "Profiles & roles",
-                &format!("unlinked {channel}:{address}"),
-                true,
-            )
-        }
-        Ok(false) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            "no such identity",
-            false,
-        ),
-        Err(e) => result_page(
-            runtime,
-            "/profiles",
-            "Profiles & roles",
-            &e.to_string(),
-            false,
-        ),
+    match ops::identity_unlink(ctx, &channel, &address) {
+        Ok(reply) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
     }
 }
 
 /// `POST /identities/role`: reassign one identity's role (audited with the
 /// admin role, like the CLI).
-pub fn identity_role(runtime: &Runtime, store: &Store, body: &str) -> crate::Response {
+pub fn identity_role(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let channel = form_field(body, "channel");
     let address = form_field(body, "address");
     let role = form_field(body, "role");
-    let refused = |why: &str| result_page(runtime, "/profiles", "Profiles & roles", why, false);
-    if channel.is_empty() || address.is_empty() || role.trim().is_empty() {
-        return refused("channel, address and role are all needed");
+    match ops::identity_role(ctx, &channel, &address, &role) {
+        Ok(()) => Response::see_other("/profiles"),
+        Err(e) => result_page(&ctx.runtime, "/profiles", "Profiles & roles", &e, false),
     }
-    if channel == "web" {
-        return refused(
-            "a web identity is an account's panel login — it follows the account's role; set \
-             that on the Users page instead",
-        );
-    }
-    // The same rule as `ka-agent identity role`: the role exists or nothing moves.
-    let role = role.trim();
-    if role != ka_agent_core::ADMIN_ROLE && !runtime.config().roles.iter().any(|r| r.name == role) {
-        return refused(&format!(
-            "role {role:?} is not defined — add it to the config first"
-        ));
-    }
-    match store.set_identity_role(&channel, &address, role) {
-        Ok(_) => {
-            let mut rec = ka_agent_core::AuditRecord::new(
-                "operator",
-                ka_agent_core::audit::actions::IDENTITY_ROLE,
-                &format!("{channel}:{address}"),
-                Some(format!("role → {role}")),
-            )
-            .with_role(ka_agent_core::ADMIN_ROLE);
-            let _ = store.append_audit(&mut rec);
-            Response::see_other("/profiles")
-        }
-        Err(e) => refused(&format!("the role was not changed: {e}")),
-    }
-}
-
-/// The largest upload accepted from the web chat (bytes). The request
-/// parser allows a little more so the route can answer 413 cleanly.
-const UPLOAD_MAX: usize = 8 * 1024 * 1024;
-
-/// A safe file base name: no separators, `[A-Za-z0-9._-]`, 1..=80 chars,
-/// not a dot-only name.
-fn upload_name(raw: &str) -> Option<String> {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let mut out = String::new();
-    for c in base.chars() {
-        out.push(
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            },
-        );
-    }
-    let out = out.trim_matches('.').to_string();
-    if out.is_empty() {
-        return None;
-    }
-    Some(out.chars().take(80).collect())
 }
 
 /// `POST /upload`: one file from the chat composer, stored under the
@@ -2431,33 +1612,24 @@ pub fn web_upload(
     raw_name: &str,
     bytes: &[u8],
 ) -> crate::Response {
-    if bytes.is_empty() {
-        return Response::bad_request("empty upload");
-    }
-    if bytes.len() > UPLOAD_MAX {
-        return Response::base(413, "text/plain", "file too large (max 8 MiB)\n".into());
-    }
-    let Some(name) = upload_name(raw_name) else {
-        return Response::bad_request("bad file name");
-    };
     let who = ka_agent_core::Principal::new(username, role);
-    let dir = runtime.workspace_for(&who).join("attachments");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Response::base(500, "text/plain", format!("attachments: {e}\n"));
+    match ops::store_attachment(runtime, &who, raw_name, bytes) {
+        Ok(stored) => Response::json(
+            serde_json::json!({
+                "ok": true,
+                "name": stored.name,
+                "ref": format!("@attachments/{}", stored.name),
+                "size": stored.size,
+            })
+            .to_string(),
+        ),
+        Err(ops::AttachmentError::Empty) => Response::bad_request("empty upload"),
+        Err(ops::AttachmentError::TooLarge) => {
+            Response::base(413, "text/plain", "file too large (max 8 MiB)\n".into())
+        }
+        Err(ops::AttachmentError::BadName) => Response::bad_request("bad file name"),
+        Err(ops::AttachmentError::Io(e)) => Response::base(500, "text/plain", format!("{e}\n")),
     }
-    let stored = format!("web-{}-{name}", &crate::random_hex(4)[..8]);
-    if let Err(e) = std::fs::write(dir.join(&stored), bytes) {
-        return Response::base(500, "text/plain", format!("write: {e}\n"));
-    }
-    Response::json(
-        serde_json::json!({
-            "ok": true,
-            "name": stored,
-            "ref": format!("@attachments/{stored}"),
-            "size": bytes.len(),
-        })
-        .to_string(),
-    )
 }
 
 /// The content type (and whether a browser may render it inline) for a
@@ -2485,7 +1657,7 @@ fn attachment_type(name: &str) -> (&'static str, bool) {
 /// children of that role's `attachments/` are served (traversal and
 /// symlinks are refused).
 pub fn serve_file(runtime: &Runtime, role: &str, username: &str, raw: &str) -> crate::Response {
-    let Some(name) = upload_name(raw) else {
+    let Some(name) = ops::attachment_name(raw) else {
         return Response::bad_request("bad file name");
     };
     // Reject spellings that only normalize to a name (a traversal attempt).
@@ -2495,21 +1667,7 @@ pub fn serve_file(runtime: &Runtime, role: &str, username: &str, raw: &str) -> c
     // A direct child of the role's `attachments/` or of its workspace
     // (where `send_file` may point). Nothing deeper, no symlink escapes.
     let who = ka_agent_core::Principal::new(username, role);
-    let ws = runtime.workspace_for(&who);
-    let mut found = None;
-    for dir in [ws.join("attachments"), ws.clone()] {
-        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
-            continue;
-        };
-        let Ok(path) = std::fs::canonicalize(canon_dir.join(&name)) else {
-            continue;
-        };
-        if path.starts_with(&canon_dir) && path.is_file() {
-            found = Some(path);
-            break;
-        }
-    }
-    let Some(path) = found else {
+    let Some(path) = ops::attachment_path(runtime, &who, &name) else {
         return Response::not_found();
     };
     let Ok(bytes) = std::fs::read(&path) else {
@@ -2582,6 +1740,7 @@ pub async fn profile_action(action: &str, body: &str) -> crate::Response {
 /// transcript, the session chips and everything the user says go through
 /// the operations (`/op`); what happens after arrives on `/events`.
 pub fn chat_page_user(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Response {
+    let persona = ops::chrome(runtime).persona;
     let body = chat_markup(runtime, who);
     if who.is_admin() {
         // The operator's panel: full navigation.
@@ -2593,10 +1752,10 @@ pub fn chat_page_user(runtime: &Runtime, who: &ka_agent_core::Principal) -> crat
         "<div class=\"layout\"><aside><div class=\"brand\">{}<span class=\"who\">{}</span>\
          <form method=post action=/logout><button class=\"ghost\" type=\"submit\">sign out</button></form></div></aside>\
          <main><div class=\"pagehead\"><div><h1>Chat</h1></div></div>{body}</main></div>",
-        escape_html(&runtime.persona_name()),
+        escape_html(&persona),
         escape_html(&who.username)
     );
-    Response::html(html_page(&runtime.persona_name(), "Chat", shell))
+    Response::html(html_page(&persona, "Chat", shell))
 }
 
 /// The chat itself: a toolbar, a log the script fills from `history`, and
@@ -2625,7 +1784,7 @@ fn chat_markup(runtime: &Runtime, who: &ka_agent_core::Principal) -> String {
          <label class='filebtn' title='attach a file (up to 8 MiB)'>attach<input type='file' id='file' hidden></label>\
          <button type='button' id='private' title='start a private conversation (nothing is remembered)'>private</button><button class='primary'>send</button></form></div>\
          <script src=\"/static/chat.js\" defer></script>",
-        persona = escape_html(&runtime.persona_name()),
+        persona = escape_html(&ops::chrome(runtime).persona),
         role = escape_html(&who.role),
         waiting = waiting,
         source = escape_html(&format!("web:{}", who.username)),
@@ -2657,61 +1816,30 @@ fn pause_toggle(paused: bool) -> &'static str {
     }
 }
 
-/// A paused row reads as paused, not by its store status.
-fn row_status(status: ka_agent_core::TaskStatus) -> String {
-    match status {
-        ka_agent_core::TaskStatus::Interrupted => "Interrupted (paused)".to_string(),
-        other => format!("{other:?}"),
-    }
-}
-
 /// The triggers table of `/tasks`: one row per webhook or schedule
-/// trigger — a webhook with its lane's address and whether its secret is
-/// set, a schedule with its cadence and next fire.
-fn trigger_rows(runtime: &Runtime, triggers: &[ka_agent_core::Task], now: &jiff::Zoned) -> String {
-    use ka_agent_runtime::trigger_ops;
+/// trigger — its lane and cadence, its status and its actions.
+fn trigger_rows(triggers: &[ops::TriggerView]) -> String {
     if triggers.is_empty() {
         return "<div class=\"empty\">nothing watched from outside — add a trigger above</div>"
             .to_string();
     }
-    let base = trigger_ops::hook_base(runtime.store());
     let mut table = String::new();
     for t in triggers {
-        let spec = t
-            .payload
-            .as_deref()
-            .and_then(ka_agent_core::TriggerSpec::from_payload);
-        let (kind, next, detail) = match spec.as_ref() {
-            Some(s) if s.kind == ka_agent_core::TriggerKind::Webhook => {
-                let path = s.hook_path.as_deref().unwrap_or("?");
-                let secret = trigger_ops::secret_name(s);
-                let state = if trigger_ops::secret_is_set(&secret) {
+        let detail = match (&t.hook_url, &t.secret) {
+            (Some(url), Some(secret)) => format!(
+                "<code>{}</code><br>secret <code>{}</code> {}",
+                escape_html(url),
+                escape_html(secret),
+                if t.secret_set {
                     "set"
                 } else {
                     "NOT SET — the lane answers 404"
-                };
-                (
-                    "webhook",
-                    "on delivery".to_string(),
-                    format!(
-                        "<code>{}{}</code><br>secret <code>{}</code> {state}",
-                        escape_html(base.as_deref().unwrap_or("")),
-                        escape_html(&format!("/api/hook/{path}")),
-                        escape_html(&secret)
-                    ),
-                )
-            }
-            Some(s) => (
-                "schedule",
-                t.scheduled_at_ms
-                    .map(|at| escape_html(&ka_agent_core::when::describe(at, now)))
-                    .unwrap_or_else(|| "-".into()),
-                escape_html(&trigger_ops::cadence(s)),
+                }
             ),
-            None => ("trigger", "-".to_string(), String::new()),
+            _ => t.cadence.as_deref().map(escape_html).unwrap_or_default(),
         };
-        let id = escape_html(t.id.as_str());
-        let run = if kind == "schedule" {
+        let id = escape_html(&t.id);
+        let run = if t.kind == "schedule" {
             format!(
                 "<form method=post action=/tasks/trigger class=inline>\
                  <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=trigger>\
@@ -2727,13 +1855,12 @@ fn trigger_rows(runtime: &Runtime, triggers: &[ka_agent_core::Task], now: &jiff:
              <form method=post action=/tasks/trigger class=inline>\
              <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=remove>\
              <button class=\"sm danger\">remove</button></form></td></tr>",
-            escape_html(ka_agent_core::ids::short_id(t.id.as_str())),
+            escape_html(ka_agent_core::ids::short_id(&t.id)),
             escape_html(&t.title),
-            escape_html(&row_status(t.status)),
-            pause_toggle(matches!(
-                t.status,
-                ka_agent_core::TaskStatus::Interrupted
-            )),
+            escape_html(&t.status),
+            pause_toggle(t.paused),
+            kind = escape_html(&t.kind),
+            next = escape_html(&t.next),
         ));
     }
     format!(
@@ -2744,47 +1871,22 @@ fn trigger_rows(runtime: &Runtime, triggers: &[ka_agent_core::Task], now: &jiff:
 /// `GET /tasks`: reminders, crons (shell watchers among them) and the
 /// triggers — created with the same grammar the chat uses, and
 /// pause/resume/trigger/remove on each row.
-pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Response {
-    let now = runtime.now_zoned();
-    let rows = match runtime.scheduled_tasks() {
-        Ok(r) => r,
+pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
+    let view = match ops::tasks(ctx) {
+        Ok(v) => v,
         Err(e) => {
-            return result_page(runtime, "/tasks", "Tasks & cron", &e.to_string(), false);
-        }
-    };
-    let triggers = match runtime.list_triggers() {
-        Ok(r) => r,
-        Err(e) => {
-            return result_page(runtime, "/tasks", "Tasks & cron", &e.to_string(), false);
+            return result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false);
         }
     };
     let mut table = String::new();
-    for t in &rows {
-        let spec = t
-            .payload
-            .as_deref()
-            .and_then(ka_agent_core::CronSpec::from_payload);
-        let next = t
-            .scheduled_at_ms
-            .map(|at| escape_html(&ka_agent_core::when::describe(at, &now)))
-            .unwrap_or_else(|| "-".into());
-        let role = spec
-            .as_ref()
-            .and_then(|s| s.role.clone())
-            .unwrap_or_else(|| ka_agent_core::ADMIN_ROLE.to_string());
-        let tools = spec
-            .as_ref()
-            .filter(|s| !s.tools.is_empty())
-            .map(|s| format!("<code>{}</code>", escape_html(&s.tools.join(","))))
-            .unwrap_or_else(|| "—".into());
-        // A watcher is a cron by storage, not by nature: say which.
-        let kind = match spec.as_ref() {
-            Some(s) if t.kind == "cron" && s.mode.is_shell_watch() => "cron · watcher",
-            Some(s) if t.kind == "cron" && s.gate_must_print => "cron · wake-watch",
-            _ => t.kind.as_str(),
+    for t in &view.tasks {
+        let tools = if t.tools.is_empty() {
+            "—".to_string()
+        } else {
+            format!("<code>{}</code>", escape_html(&t.tools.join(",")))
         };
-        let paused = matches!(t.status, ka_agent_core::TaskStatus::Interrupted);
-        let id = escape_html(t.id.as_str());
+        let paused = t.paused;
+        let id = escape_html(&t.id);
         let actions = if t.kind == "reminder" {
             format!(
                 "<form method=post action=/tasks/snooze class=inline>\
@@ -2808,13 +1910,13 @@ pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Respo
         };
         table.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"actions\">{}</td></tr>",
-            escape_html(ka_agent_core::ids::short_id(t.id.as_str())),
-            escape_html(kind),
-            escape_html(&role),
-            next,
+            escape_html(ka_agent_core::ids::short_id(&t.id)),
+            escape_html(&t.label),
+            escape_html(&t.role),
+            escape_html(&t.next),
             escape_html(&t.title),
             tools,
-            escape_html(&row_status(t.status)),
+            escape_html(&t.status),
             actions
         ));
     }
@@ -2876,10 +1978,10 @@ pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Respo
          {scheduled}\
          <h2>Triggers</h2>\
          {}{INLINE_FORMS}",
-        trigger_rows(runtime, &triggers, &now)
+        trigger_rows(&view.triggers)
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/tasks",
         "Tasks & cron",
         "Scheduled prompts, reminders, shell watchers and triggers — the same grammar as /cron, /remind and /watch — plus pause, resume, trigger and remove.",
@@ -2890,240 +1992,69 @@ pub fn tasks(runtime: &Runtime, _who: &ka_agent_core::Principal) -> crate::Respo
 /// `POST /tasks/add`: run the router's own `/cron add`, `/remind`,
 /// `/watch` or `/watch schedule` so the web and the chat share one parser
 /// and one reply.
-pub async fn tasks_add(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn tasks_add(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let kind = form_field(body, "kind");
-    let args = form_field(body, "args").trim().to_string();
-    if args.is_empty() {
-        return result_page(
-            runtime,
-            "/tasks",
-            "Tasks & cron",
-            "the schedule is empty",
-            false,
-        );
-    }
-    let command = match kind.as_str() {
-        "reminder" => format!("/remind {args}"),
-        "watcher" => format!("/watch {args}"),
-        "schedule" => format!("/watch schedule {args}"),
-        _ => format!("/cron add {args}"),
-    };
-    match ka_agent_channels::commands::route(runtime, "web", &command).await {
-        ka_agent_channels::commands::Outcome::Reply(reply) => {
-            let ok = !reply.starts_with('!') && !reply.starts_with("usage:");
-            result_page(runtime, "/tasks", "Tasks & cron", &reply, ok)
-        }
-        ka_agent_channels::commands::Outcome::Silent => {
-            result_page(runtime, "/tasks", "Tasks & cron", "scheduled", true)
-        }
-        ka_agent_channels::commands::Outcome::NotACommand => {
-            result_page(runtime, "/tasks", "Tasks & cron", "not a schedule", false)
-        }
+    let args = form_field(body, "args");
+    match ops::task_add(ctx, &kind, &args).await {
+        Ok(reply) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
     }
 }
 
 /// `POST /tasks/webhook`: the webhook form's own fields, through the same
 /// creation the `/watch webhook` command uses (so a prompt may carry
 /// anything, quotes and dashes included).
-pub fn tasks_webhook(
-    runtime: &Runtime,
-    who: &ka_agent_core::Principal,
-    body: &str,
-) -> crate::Response {
-    use ka_agent_runtime::trigger_ops::WebhookArgs;
+pub fn tasks_webhook(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let path = form_field(body, "path");
     let prompt = form_field(body, "prompt");
     let filter = form_field(body, "filter");
-    if path.trim().is_empty() || prompt.trim().is_empty() {
-        return result_page(
-            runtime,
-            "/tasks",
-            "Tasks & cron",
-            "the webhook needs a path and a prompt",
-            false,
-        );
+    let max_body = form_field(body, "max_body");
+    match ops::task_webhook(ctx, &path, &prompt, &filter, &max_body) {
+        Ok(reply) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
     }
-    let max_body_bytes = match form_field(body, "max_body").trim() {
-        "" => None,
-        n => match n
-            .parse::<u64>()
-            .ok()
-            .and_then(|kib| ka_agent_runtime::trigger_ops::body_cap_kib(Some(kib)).ok())
-        {
-            Some(cap) => cap,
-            None => {
-                return result_page(
-                    runtime,
-                    "/tasks",
-                    "Tasks & cron",
-                    "the size is a number of KiB (16 to 64)",
-                    false,
-                );
-            }
-        },
-    };
-    let reply = ka_agent_channels::commands::add_webhook_trigger(
-        runtime,
-        "web",
-        who,
-        &WebhookArgs {
-            hook_path: &path,
-            prompt: &prompt,
-            secret: None,
-            filter: Some(filter.trim()).filter(|f| !f.is_empty()),
-            max_body_bytes,
-            tools: Vec::new(),
-            preflight: false,
-        },
-    );
-    let ok = !reply.starts_with('!') && !reply.starts_with("usage:");
-    result_page(runtime, "/tasks", "Tasks & cron", &reply, ok)
 }
 
 /// `POST /tasks/trigger`: pause/resume/trigger/remove one trigger — the
 /// same `trigger_ops` `/watch` and `ka-agent watch` use.
-pub fn tasks_trigger(runtime: &Runtime, body: &str) -> crate::Response {
-    use ka_agent_runtime::trigger_ops;
+pub fn tasks_trigger(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
     let action = form_field(body, "action");
-    let task = match trigger_ops::resolve_for(runtime.store(), &id, ka_agent_core::OPERATOR_USER) {
-        Ok(t) => t,
-        Err(e) => return result_page(runtime, "/tasks", "Tasks & cron", &e, false),
-    };
-    let now = runtime.now_zoned();
-    let result = match action.as_str() {
-        "pause" => trigger_ops::pause(runtime.store(), &task).map(|()| "paused".to_string()),
-        "resume" => {
-            trigger_ops::resume(runtime.store(), &task, &now).map(|(what, next)| match next {
-                Some(ms) => {
-                    format!(
-                        "resumed — {what} {}",
-                        ka_agent_core::when::describe(ms, &now)
-                    )
-                }
-                None => format!("resumed — {what}"),
-            })
-        }
-        "trigger" => trigger_ops::fire_now(runtime.store(), &task)
-            .map(|()| "armed for the next tick".to_string()),
-        "remove" => trigger_ops::remove(runtime.store(), &task).map(|()| "removed".to_string()),
-        other => Err(format!("unknown action {other:?}")),
-    };
-    match result {
-        Ok(msg) => result_page(runtime, "/tasks", "Tasks & cron", &msg, true),
-        Err(e) => result_page(runtime, "/tasks", "Tasks & cron", &e, false),
+    match ops::task_trigger(ctx, &id, &action) {
+        Ok(msg) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &msg, true),
+        Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
+    }
+}
+
+/// `POST /tasks/calendar`: the router's `/calendar` (add/today).
+pub async fn tasks_calendar(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    match ops::task_calendar(ctx, &form_field(body, "args")).await {
+        Ok(reply) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
     }
 }
 
 /// `POST /tasks/cron`: pause/resume/trigger/remove one cron (same code as
 /// `ka-agent cron`).
-/// `POST /tasks/calendar`: the router's `/calendar` (add/today).
-pub async fn tasks_calendar(runtime: &Runtime, body: &str) -> crate::Response {
-    let args = form_field(body, "args").trim().to_string();
-    match ka_agent_channels::commands::route(runtime, "web", &format!("/calendar {args}")).await {
-        ka_agent_channels::commands::Outcome::Reply(reply) => {
-            let ok = !reply.starts_with('!') && !reply.starts_with("usage:");
-            result_page(runtime, "/tasks", "Tasks & cron", &reply, ok)
-        }
-        _ => result_page(
-            runtime,
-            "/tasks",
-            "Tasks & cron",
-            "not a calendar command",
-            false,
-        ),
+pub fn tasks_cron(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    match ops::task_cron(ctx, &form_field(body, "id"), &form_field(body, "action")) {
+        Ok(msg) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &msg, true),
+        Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
     }
 }
 
-pub fn tasks_cron(runtime: &Runtime, body: &str) -> crate::Response {
-    use ka_agent_runtime::cron_ops;
+pub fn tasks_cancel(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
-    let action = form_field(body, "action");
-    let task = match cron_ops::resolve(runtime.store(), &id) {
-        Ok(t) => t,
-        Err(e) => return result_page(runtime, "/tasks", "Tasks & cron", &e, false),
-    };
-    let result = match action.as_str() {
-        "pause" => cron_ops::pause(runtime.store(), &task).map(|()| "paused".to_string()),
-        "resume" => cron_ops::resume(runtime.store(), &task, &runtime.now_zoned()).map(|at| {
-            format!(
-                "resumed — next {}",
-                ka_agent_core::when::describe(at, &runtime.now_zoned())
-            )
-        }),
-        "trigger" => cron_ops::trigger(runtime.store(), &task)
-            .map(|()| "armed for the next tick".to_string()),
-        "remove" => cron_ops::remove(runtime.store(), &task).map(|()| "removed".to_string()),
-        other => Err(format!("unknown action {other:?}")),
-    };
-    match result {
-        Ok(msg) => result_page(runtime, "/tasks", "Tasks & cron", &msg, true),
-        Err(e) => result_page(runtime, "/tasks", "Tasks & cron", &e, false),
-    }
-}
-
-pub async fn tasks_cancel(runtime: &Runtime, body: &str) -> crate::Response {
-    let id = form_field(body, "id");
-    let outcome = match runtime.cancel_scheduled(&id) {
-        Ok(o) => o,
-        Err(e) => {
-            return nav_page(
-                runtime,
-                "/tasks",
-                "Error",
-                format!("<p>{}</p>", escape_html(&e.to_string())),
-            );
-        }
-    };
-    match outcome {
-        ka_agent_runtime::CancelOutcome::Cancelled(_) => Response::see_other("/tasks"),
-        ka_agent_runtime::CancelOutcome::NotFound => nav_page(
-            runtime,
+    match ops::task_cancel(ctx, &id) {
+        Ok(ka_agent_runtime::CancelOutcome::Cancelled(_)) => Response::see_other("/tasks"),
+        Ok(ka_agent_runtime::CancelOutcome::NotFound) => nav_page(
+            &ctx.runtime,
             "/tasks",
             "Tasks",
             format!("<p>no scheduled task matches {}</p>", escape_html(&id)),
         ),
-        ka_agent_runtime::CancelOutcome::Ambiguous(ids) => nav_page(
-            runtime,
-            "/tasks",
-            "Tasks",
-            format!(
-                "<p>ambiguous — matches: {}</p>",
-                escape_html(&ids.join(", "))
-            ),
-        ),
-    }
-}
-
-/// `POST /tasks/snooze`: move one reminder's next fire (`id` + `when` in
-/// the `/remind` grammar: `30m`, `18:30`, `tomorrow 9am`, …). Cron rows
-/// keep their own cadence.
-pub fn tasks_snooze(runtime: &Runtime, body: &str) -> crate::Response {
-    let id = form_field(body, "id");
-    let expr = form_field(body, "when");
-    let now = runtime.now_zoned();
-    let tokens: Vec<&str> = expr.split_whitespace().collect();
-    let Some(when) = ka_agent_core::when::parse_when(&tokens, &now) else {
-        return nav_page(
-            runtime,
-            "/tasks",
-            "Tasks",
-            format!(
-                "<p>could not read {} as a time — try 30m, 18:30 or tomorrow 9am</p>",
-                escape_html(&expr)
-            ),
-        );
-    };
-    match runtime.snooze_reminder(&id, when.at_ms) {
-        Ok(ka_agent_runtime::CancelOutcome::Cancelled(_)) => Response::see_other("/tasks"),
-        Ok(ka_agent_runtime::CancelOutcome::NotFound) => nav_page(
-            runtime,
-            "/tasks",
-            "Tasks",
-            format!("<p>no reminder matches {}</p>", escape_html(&id)),
-        ),
         Ok(ka_agent_runtime::CancelOutcome::Ambiguous(ids)) => nav_page(
-            runtime,
+            &ctx.runtime,
             "/tasks",
             "Tasks",
             format!(
@@ -3132,48 +2063,52 @@ pub fn tasks_snooze(runtime: &Runtime, body: &str) -> crate::Response {
             ),
         ),
         Err(e) => nav_page(
-            runtime,
+            &ctx.runtime,
             "/tasks",
             "Error",
-            format!("<p>{}</p>", escape_html(&e.to_string())),
+            format!("<p>{}</p>", escape_html(&e)),
+        ),
+    }
+}
+
+/// `POST /tasks/snooze`: move one reminder's next fire (`id` + `when` in
+/// the `/remind` grammar: `30m`, `18:30`, `tomorrow 9am`, …). Cron rows
+/// keep their own cadence.
+pub fn tasks_snooze(ctx: &ops::OpCtx, body: &str) -> crate::Response {
+    let id = form_field(body, "id");
+    match ops::task_snooze(ctx, &id, &form_field(body, "when")) {
+        Ok(ka_agent_runtime::CancelOutcome::Cancelled(_)) => Response::see_other("/tasks"),
+        Ok(ka_agent_runtime::CancelOutcome::NotFound) => nav_page(
+            &ctx.runtime,
+            "/tasks",
+            "Tasks",
+            format!("<p>no reminder matches {}</p>", escape_html(&id)),
+        ),
+        Ok(ka_agent_runtime::CancelOutcome::Ambiguous(ids)) => nav_page(
+            &ctx.runtime,
+            "/tasks",
+            "Tasks",
+            format!(
+                "<p>ambiguous — matches: {}</p>",
+                escape_html(&ids.join(", "))
+            ),
+        ),
+        Err(e) => nav_page(
+            &ctx.runtime,
+            "/tasks",
+            "Tasks",
+            format!("<p>{}</p>", escape_html(&e)),
         ),
     }
 }
 
 /// `GET /skills`: the library and which engine home has each skill — the
 /// admin's and every configured role's (`ka-agent skills list/enable --role`).
-pub fn skills(runtime: &Runtime) -> crate::Response {
-    let cfg = runtime.config();
-    let admin_home = runtime.engine_home();
-    let library = ka_agent_runtime::skills::Skills::new(&admin_home).available();
-    // One engine home per role (admin first).
-    let mut homes: Vec<(String, std::path::PathBuf)> =
-        vec![(ka_agent_core::ADMIN_ROLE.to_string(), admin_home.clone())];
-    for role in &cfg.roles {
-        homes.push((role.name.clone(), runtime.role_engine_home(&role.name)));
-    }
-    let enabled: Vec<std::collections::HashSet<String>> = homes
-        .iter()
-        .map(|(_, home)| {
-            ka_agent_runtime::skills::Skills::new(home)
-                .enabled()
-                .into_iter()
-                .map(|s| s.name)
-                .collect()
-        })
-        .collect();
-    let mut names: Vec<String> = library.iter().map(|s| s.name.clone()).collect();
-    for set in &enabled {
-        for n in set {
-            if !names.contains(n) {
-                names.push(n.clone());
-            }
-        }
-    }
-    names.sort();
-    if names.is_empty() {
+pub fn skills(ctx: &ops::OpCtx) -> crate::Response {
+    let view = ops::skills(ctx);
+    if view.rows.is_empty() {
         return nav_page_sub(
-            runtime,
+            &ctx.runtime,
             "/skills",
             "Skills",
             "Prompt-text capabilities provisioned into each engine home.",
@@ -3181,19 +2116,14 @@ pub fn skills(runtime: &Runtime) -> crate::Response {
         );
     }
     let mut head = String::from("<th>skill</th>");
-    for (role, _) in &homes {
+    for role in &view.roles {
         head.push_str(&format!("<th>{}</th>", escape_html(role)));
     }
     let mut rows = String::new();
-    for name in &names {
-        let desc = library
-            .iter()
-            .find(|s| &s.name == name)
-            .map(|s| s.description.clone())
-            .unwrap_or_default();
+    for row in &view.rows {
         let mut cells = String::new();
-        for (i, (role, _)) in homes.iter().enumerate() {
-            let on = enabled[i].contains(name);
+        for (i, role) in view.roles.iter().enumerate() {
+            let on = row.enabled.get(i).copied().unwrap_or(false);
             let (value, class) = if on { ("0", "sm danger") } else { ("1", "sm") };
             cells.push_str(&format!(
                 "<td><form method=post action=/skills/toggle>\
@@ -3201,29 +2131,29 @@ pub fn skills(runtime: &Runtime) -> crate::Response {
                  <input type=hidden name=role value=\"{}\">\
                  <input type=hidden name=enable value=\"{value}\">\
                  <button class=\"{class}\">{}</button></form></td>",
-                escape_html(name),
+                escape_html(&row.name),
                 escape_html(role),
                 if on { "enabled" } else { "—" }
             ));
         }
         rows.push_str(&format!(
             "<tr><td><b>{}</b>{}</td>{cells}</tr>",
-            escape_html(name),
-            if desc.is_empty() {
+            escape_html(&row.name),
+            if row.description.is_empty() {
                 String::new()
             } else {
-                format!("<div class=\"muted small\">{}</div>", escape_html(&desc))
+                format!(
+                    "<div class=\"muted small\">{}</div>",
+                    escape_html(&row.description)
+                )
             }
         ));
     }
-    let proposals = runtime
-        .store()
-        .pending_skill_candidates()
-        .unwrap_or_default();
-    let proposals_html = if proposals.is_empty() {
+    let proposals_html = if view.proposals.is_empty() {
         String::new()
     } else {
-        let rows: String = proposals
+        let rows: String = view
+            .proposals
             .iter()
             .map(|p| {
                 format!(
@@ -3241,7 +2171,7 @@ pub fn skills(runtime: &Runtime) -> crate::Response {
         )
     };
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/skills",
         "Skills",
         "Prompt-text capabilities. Each engine home has its own provisioning; a role sees only its own.",
@@ -3252,56 +2182,21 @@ pub fn skills(runtime: &Runtime) -> crate::Response {
     )
 }
 
-pub fn skills_toggle(runtime: &Runtime, body: &str) -> crate::Response {
+pub fn skills_toggle(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let name = form_field(body, "name");
     let role = form_field(body, "role");
-    let role = if role.is_empty() {
-        ka_agent_core::ADMIN_ROLE.to_string()
-    } else {
-        role
-    };
-    let cfg = runtime.config();
-    if role != ka_agent_core::ADMIN_ROLE && !cfg.roles.iter().any(|r| r.name == role) {
-        return result_page(runtime, "/skills", "Skills", "unknown role", false);
-    }
-    let home = if role == ka_agent_core::ADMIN_ROLE {
-        runtime.engine_home()
-    } else {
-        runtime.role_engine_home(&role)
-    };
     let enable = form_field(body, "enable") == "1";
-    let skills = ka_agent_runtime::skills::Skills::new(&home);
-    let result = if enable {
-        skills.enable(&name)
-    } else {
-        skills.disable(&name)
-    };
-    match result {
-        Ok(true) => result_page(
-            runtime,
-            "/skills",
-            "Skills",
-            &format!(
-                "{} {name} for role {role}",
-                if enable { "enabled" } else { "disabled" }
-            ),
-            true,
-        ),
-        Ok(false) => result_page(
-            runtime,
-            "/skills",
-            "Skills",
-            &format!("no skill {name:?} in the library"),
-            false,
-        ),
-        Err(e) => result_page(runtime, "/skills", "Skills", &e.to_string(), false),
+    match ops::skill_toggle(ctx, &name, &role, enable) {
+        Ok(reply) => result_page(&ctx.runtime, "/skills", "Skills", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/skills", "Skills", &e, false),
     }
 }
 
 /// `GET /contacts`: linked identities + strangers that messaged the bot.
 pub fn contacts(runtime: &Runtime, store: &Store) -> crate::Response {
-    let linked = store.list_identities().unwrap_or_default();
-    let linked_rows: Vec<String> = linked
+    let view = ops::contacts(runtime, store);
+    let linked_rows: Vec<String> = view
+        .linked
         .iter()
         .map(|r| {
             format!(
@@ -3313,15 +2208,15 @@ pub fn contacts(runtime: &Runtime, store: &Store) -> crate::Response {
             )
         })
         .collect();
-    let strangers = ka_agent_channels::pairing::unauthorized_contacts(store, 20);
-    let stranger_rows: Vec<String> = strangers
+    let stranger_rows: Vec<String> = view
+        .strangers
         .iter()
         .map(|c| {
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>ka-agent identity link {} {}</code></td></tr>",
                 escape_html(&c.channel),
                 escape_html(&c.address),
-                escape_html(&ka_agent_core::when::describe(c.last_ms, &runtime.now_zoned())),
+                escape_html(&c.last),
                 c.count,
                 escape_html(&c.channel),
                 escape_html(&c.address)
@@ -3358,13 +2253,12 @@ pub fn contacts(runtime: &Runtime, store: &Store) -> crate::Response {
 }
 
 /// `POST /memory/forget`: remove one accepted entry.
-pub async fn memory_forget(runtime: &Runtime, body: &str) -> crate::Response {
+pub fn memory_forget(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
-    let operator = ka_agent_core::Principal::operator();
-    match runtime.forget(&id, &operator) {
+    match ops::memory_forget(ctx, &id) {
         Ok(true) => Response::see_other("/memory"),
         Ok(false) => nav_page(
-            runtime,
+            &ctx.runtime,
             "/memory",
             "Memory",
             format!(
@@ -3374,36 +2268,24 @@ pub async fn memory_forget(runtime: &Runtime, body: &str) -> crate::Response {
             ),
         ),
         Err(e) => nav_page(
-            runtime,
+            &ctx.runtime,
             "/memory",
             "Error",
             format!(
                 "<p>forget not applied: {}</p><p><a href=\"/memory\">back</a></p>",
-                escape_html(&e.to_string())
+                escape_html(&e)
             ),
         ),
     }
 }
 
 /// The fetch path of the approval card buttons (chat.js).
-pub async fn approvals_decide_json(runtime: &Runtime, body: &str, source: &str) -> crate::Response {
+pub async fn approvals_decide_json(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
-    // A missing or unknown decision is refused: nothing here falls back to
-    // "deny" — a form that lost its button must not deny an approval.
-    let decision = match form_field(body, "decision").as_str() {
-        "y" => ApprovalDecision::Allow,
-        "n" => ApprovalDecision::Deny,
-        "session" => {
-            return match runtime.decide_for_session(&id, source).await {
-                Ok(()) => Response::json(serde_json::json!({"ok": true}).to_string()),
-                Err(e) => json_error(&e.to_string()),
-            };
-        }
-        other => return json_error(&format!("unknown decision {other:?} — use y, n or session")),
-    };
-    match runtime.decide(&id, decision, source).await {
+    let decision = form_field(body, "decision");
+    match ops::approval_decide(ctx, &id, &decision).await {
         Ok(()) => Response::json(serde_json::json!({"ok": true}).to_string()),
-        Err(e) => json_error(&e.to_string()),
+        Err(e) => json_error(&e),
     }
 }
 
@@ -3412,100 +2294,86 @@ pub fn history(
     query: Option<&str>,
     who: &ka_agent_core::Principal,
 ) -> crate::Response {
+    let view = ops::history_view(runtime, who, query);
     let form = "<form method=get action=/history class=formrow>\
          <input name=q placeholder='search turns…' style='flex:1'><button class=primary>search</button></form>";
-    let Some(q) = query.filter(|q| !q.is_empty()) else {
-        let now = runtime.now_zoned();
-        let turns = runtime.recent_turns(10, 0, who).unwrap_or_default();
-        let rows: String = turns
-            .iter()
-            .rev()
-            .map(|(t, answer)| {
-                let at = jiff::Timestamp::from_millisecond(t.created_ms)
-                    .map(|ts| ts.to_zoned(now.time_zone().clone()))
-                    .map(|ts| {
-                        format!(
-                            "{:02}-{:02} {:02}:{:02}",
-                            ts.month() as u8,
-                            ts.day(),
-                            ts.hour(),
-                            ts.minute()
-                        )
-                    })
-                    .unwrap_or_default();
-                let user: String = t.inbound_text.chars().take(90).collect();
-                let reply: String = answer.chars().take(90).collect();
-                format!(
-                    "<tr><td><a href=\"/history/show/{}\"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    escape_html(t.id.as_str()),
-                    escape_html(ka_agent_core::ids::short_id(t.id.as_str())),
-                    escape_html(&at),
-                    escape_html(&user),
-                    escape_html(&reply)
-                )
-            })
-            .collect();
-        let recent = if rows.is_empty() {
-            "<div class=\"empty\">no turns in this session yet</div>".to_string()
-        } else {
-            format!(
-                "<div class=\"tablewrap\"><table><tr><th>turn</th><th>when</th><th>question</th><th>answer</th></tr>{rows}</table></div>"
-            )
-        };
+    if let Some(e) = &view.error {
         return nav_page_sub(
             runtime,
             "/history",
             "History",
-            "Full-text search over past turns; open a hit for the stored question and answer.",
-            format!("{form}<h2>Recent turns</h2>{recent}"),
+            "",
+            format!("<p class=\"bad\">{}</p>", escape_html(e)),
         );
-    };
-    match runtime.history_search(q, 20, who) {
-        Ok(hits) if hits.is_empty() => {
+    }
+    if let Some(q) = &view.query {
+        if view.hits.is_empty() {
             let body = format!(
                 "{form}<p class=\"muted\">no results for {}</p>",
                 escape_html(q)
             );
-            nav_page_sub(
+            return nav_page_sub(
                 runtime,
                 "/history",
                 "History",
                 "Full-text search over past turns; open a hit for the stored question and answer.",
                 body,
-            )
+            );
         }
-        Ok(hits) => {
-            let rows: Vec<String> = hits
-                .iter()
-                .map(|h| {
-                    format!(
-                        "<tr><td><a href=\"/history/show/{}\"><code>{}</code></a></td><td>{}</td><td>{}</td></tr>",
-                        escape_html(&h.turn),
-                        escape_html(ka_agent_core::ids::short_id(&h.turn)),
-                        escape_html(&h.role),
-                        escape_html(&h.snippet)
-                    )
-                })
-                .collect();
-            nav_page_sub(
-                runtime,
-                "/history",
-                "History",
-                "Full-text search over past turns; open a hit for the stored question and answer.",
+        let rows: Vec<String> = view
+            .hits
+            .iter()
+            .map(|h| {
                 format!(
-                    "{form}<div class=\"tablewrap\"><table><tr><th>turn</th><th>role</th><th>snippet</th></tr>{}</table></div>",
-                    rows.join("")
-                ),
-            )
-        }
-        Err(e) => nav_page_sub(
+                    "<tr><td><a href=\"/history/show/{}\"><code>{}</code></a></td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&h.turn),
+                    escape_html(ka_agent_core::ids::short_id(&h.turn)),
+                    escape_html(&h.role),
+                    escape_html(&h.snippet)
+                )
+            })
+            .collect();
+        return nav_page_sub(
             runtime,
             "/history",
             "History",
-            "",
-            format!("<p class=\"bad\">{}</p>", escape_html(&e.to_string())),
-        ),
+            "Full-text search over past turns; open a hit for the stored question and answer.",
+            format!(
+                "{form}<div class=\"tablewrap\"><table><tr><th>turn</th><th>role</th><th>snippet</th></tr>{}</table></div>",
+                rows.join("")
+            ),
+        );
     }
+    let rows: String = view
+        .recent
+        .iter()
+        .map(|t| {
+            let user: String = t.question.chars().take(90).collect();
+            let reply: String = t.answer.chars().take(90).collect();
+            format!(
+                "<tr><td><a href=\"/history/show/{}\"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(&t.id),
+                escape_html(ka_agent_core::ids::short_id(&t.id)),
+                escape_html(&t.at),
+                escape_html(&user),
+                escape_html(&reply)
+            )
+        })
+        .collect();
+    let recent = if rows.is_empty() {
+        "<div class=\"empty\">no turns in this session yet</div>".to_string()
+    } else {
+        format!(
+            "<div class=\"tablewrap\"><table><tr><th>turn</th><th>when</th><th>question</th><th>answer</th></tr>{rows}</table></div>"
+        )
+    };
+    nav_page_sub(
+        runtime,
+        "/history",
+        "History",
+        "Full-text search over past turns; open a hit for the stored question and answer.",
+        format!("{form}<h2>Recent turns</h2>{recent}"),
+    )
 }
 
 pub fn history_show(
@@ -3514,86 +2382,86 @@ pub fn history_show(
     turn_id: &str,
     _who: &ka_agent_core::Principal,
 ) -> crate::Response {
-    let Some(turn) = store
-        .get_turn(&ka_agent_core::TurnId(turn_id.into()))
-        .ok()
-        .flatten()
-    else {
+    let Some(turn) = ops::history_show(store, turn_id) else {
         return Response::not_found();
     };
-    let chunks = store.chunks_for_turn(&turn.id).ok().unwrap_or_default();
-    let answer = chunks.iter().map(|c| c.text.as_str()).collect::<String>();
     let body = format!(
         "<p><b>inbound:</b></p><pre>{}</pre><p><b>answer:</b></p><pre>{}</pre>",
-        escape_html(&turn.inbound_text),
-        escape_html(&answer)
+        escape_html(&turn.inbound),
+        escape_html(&turn.answer)
     );
     nav_page(runtime, "/history", "Turn", body)
 }
 
-pub fn memory(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Response {
-    let Ok(report) = runtime.memory_report_for(&op()) else {
-        return nav_page(runtime, "/memory", "Memory", "<p>memory error</p>".into());
+pub fn memory(ctx: &ops::OpCtx) -> crate::Response {
+    let view = match ops::memory(ctx) {
+        Ok(v) => v,
+        Err(_) => {
+            return nav_page(
+                &ctx.runtime,
+                "/memory",
+                "Memory",
+                "<p>memory error</p>".into(),
+            );
+        }
     };
-    let files: Vec<String> = report
+    let files: Vec<String> = view
         .files
         .iter()
         .map(|f| format!("<li>{}: {} bytes</li>", escape_html(&f.name), f.bytes))
         .collect();
-    let entries = runtime
-        .memory_entries(who)
-        .map(|entries| {
-            if entries.is_empty() {
-                return "<p>no accepted entries</p>".to_string();
-            }
-            let rows: Vec<String> = entries
-                .iter()
-                .take(50)
-                .map(|e| {
-                    format!(
-                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-                         <td><form method=post action=/memory/forget>\
-                         <input type=hidden name=id value=\"{}\"><button>forget</button></form></td></tr>",
-                        escape_html(ka_agent_core::ids::short_id(&e.id)),
-                        escape_html(&e.file),
-                        escape_html(&e.text),
-                        escape_html(&e.source),
-                        escape_html(&e.id)
-                    )
-                })
-                .collect();
-            format!(
-                "<table><tr><th>id</th><th>file</th><th>text</th><th>source</th><th></th></tr>{}</table>",
-                rows.join("")
-            )
-        })
-        .unwrap_or_else(|e| format!("<p>entries error: {}</p>", escape_html(&e.to_string())));
-    let compiled = runtime
-        .memory_compiled_text(who)
-        .map(|text| format!("<pre>{}</pre>", escape_html(&text)))
-        .unwrap_or_else(|e| format!("<p>compile error: {}</p>", escape_html(&e.to_string())));
-    let candidates = render_candidates(runtime, who);
-    let log = runtime
-        .memory_log(10, who)
-        .map(|rows| {
-            if rows.is_empty() {
-                "<p class=\"muted\">no commits yet</p>".to_string()
-            } else {
-                let lines: String = rows
-                    .iter()
-                    .map(|(hash, subject, at)| {
-                        format!(
-                            "<li><code>{}</code> {} <span class=\"muted small\">{}</span></li>",
-                            escape_html(ka_agent_core::ids::short_id(hash)),
-                            escape_html(subject),
-                            escape_html(at)
-                        )
-                    })
-                    .collect();
-                format!("<ul>{lines}</ul>")
-            }
-        })
-        .unwrap_or_else(|e| format!("<p class=\"muted\">{}</p>", escape_html(&e.to_string())));
+    let entries = if let Some(e) = &view.entries_error {
+        format!("<p>entries error: {}</p>", escape_html(e))
+    } else if view.entries.is_empty() {
+        "<p>no accepted entries</p>".to_string()
+    } else {
+        let rows: Vec<String> = view
+            .entries
+            .iter()
+            .take(50)
+            .map(|e| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                     <td><form method=post action=/memory/forget>\
+                     <input type=hidden name=id value=\"{}\"><button>forget</button></form></td></tr>",
+                    escape_html(ka_agent_core::ids::short_id(&e.id)),
+                    escape_html(&e.file),
+                    escape_html(&e.text),
+                    escape_html(&e.source),
+                    escape_html(&e.id)
+                )
+            })
+            .collect();
+        format!(
+            "<table><tr><th>id</th><th>file</th><th>text</th><th>source</th><th></th></tr>{}</table>",
+            rows.join("")
+        )
+    };
+    let compiled = match (&view.compiled, &view.compiled_error) {
+        (Some(text), _) => format!("<pre>{}</pre>", escape_html(text)),
+        (None, Some(e)) => format!("<p>compile error: {}</p>", escape_html(e)),
+        (None, None) => String::new(),
+    };
+    let candidates = render_candidates(&view);
+    let log = if let Some(e) = &view.log_error {
+        format!("<p class=\"muted\">{}</p>", escape_html(e))
+    } else if view.log.is_empty() {
+        "<p class=\"muted\">no commits yet</p>".to_string()
+    } else {
+        let lines: String = view
+            .log
+            .iter()
+            .map(|c| {
+                format!(
+                    "<li><code>{}</code> {} <span class=\"muted small\">{}</span></li>",
+                    escape_html(ka_agent_core::ids::short_id(&c.hash)),
+                    escape_html(&c.subject),
+                    escape_html(&c.at)
+                )
+            })
+            .collect();
+        format!("<ul>{lines}</ul>")
+    };
     let body = format!(
         "<p>memory: {}B / {}B{}</p><ul>{}</ul>\
          <div class=\"grid2\">\
@@ -3613,13 +2481,13 @@ pub fn memory(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Respo
          <form method=post action=/memory/undo>\
          <button class=sm>undo the last commit</button></form>\
          <h2>compiled (injected)</h2>{compiled}",
-        report.total_bytes,
-        report.budget_bytes,
-        if report.truncated { " (truncated)" } else { "" },
+        view.total_bytes,
+        view.budget_bytes,
+        if view.truncated { " (truncated)" } else { "" },
         files.join("")
     );
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/memory",
         "Memory",
         "Durable facts per role: remember, review proposals, inspect the compiled MEMORY.md and undo a commit.",
@@ -3628,71 +2496,42 @@ pub fn memory(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Respo
 }
 
 /// `POST /memory/remember`: accept one fact now (facts.md + commit).
-pub fn memory_remember(
-    runtime: &Runtime,
-    body: &str,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
+pub fn memory_remember(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let text = form_field(body, "text");
-    if text.trim().is_empty() {
-        return result_page(
-            runtime,
-            "/memory",
-            "Memory",
-            "nothing to remember (empty text)",
-            false,
-        );
-    }
-    match runtime.remember(&text, "web", who) {
-        Ok(id) => result_page(
-            runtime,
-            "/memory",
-            "Memory",
-            &format!("remembered {id}"),
-            true,
-        ),
-        Err(e) => result_page(runtime, "/memory", "Memory", &e.to_string(), false),
+    match ops::memory_remember(ctx, &text) {
+        Ok(reply) => result_page(&ctx.runtime, "/memory", "Memory", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/memory", "Memory", &e, false),
     }
 }
 
 /// `POST /memory/undo`: revert the last memory commit.
-pub fn memory_undo(runtime: &Runtime, who: &ka_agent_core::Principal) -> crate::Response {
-    match runtime.memory_undo(who) {
-        Ok(subject) => result_page(
-            runtime,
-            "/memory",
-            "Memory",
-            &format!("reverted: {subject}"),
-            true,
-        ),
-        Err(e) => result_page(runtime, "/memory", "Memory", &e.to_string(), false),
+pub fn memory_undo(ctx: &ops::OpCtx) -> crate::Response {
+    match ops::memory_undo(ctx) {
+        Ok(reply) => result_page(&ctx.runtime, "/memory", "Memory", &reply, true),
+        Err(e) => result_page(&ctx.runtime, "/memory", "Memory", &e, false),
     }
 }
 
-pub fn memory_edit(
-    runtime: &Runtime,
-    body: &str,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
+pub fn memory_edit(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let text = form_field(body, "text");
     if text.trim().is_empty() {
         return Response::html(runtime_page(
-            runtime,
+            &ctx.runtime,
             "Memory",
             "<p>nothing to remember (empty text)</p><p><a href=\"/memory\">back</a></p>".into(),
         ));
     }
-    match runtime.propose_memory("web", &text, None, who) {
-        Ok(_id) => {
+    match ops::memory_propose(ctx, &text) {
+        Ok(()) => {
             // 303 so a refresh does not re-submit the form.
             let mut resp = Response::redirect("/memory");
             resp.status = 303;
             resp
         }
         Err(e) => Response::html(runtime_page(
-            runtime,
+            &ctx.runtime,
             "Error",
-            format!("<p>{}</p>", escape_html(&e.to_string())),
+            format!("<p>{}</p>", escape_html(&e)),
         )),
     }
 }
@@ -3702,29 +2541,17 @@ pub fn memory_edit(
 /// appends `- {text}` plus a provenance comment to facts.md
 /// (`MemoryStore::add`); the id/timestamp are generated on accept, so the
 /// preview marks them.
-fn render_candidates(runtime: &Runtime, who: &ka_agent_core::Principal) -> String {
-    let rows = runtime.pending_candidates_for(who).unwrap_or_default();
-    if rows.is_empty() {
+fn render_candidates(view: &ops::MemoryView) -> String {
+    if view.candidates.is_empty() {
         return "<h2>candidates</h2><p>none awaiting review</p>".into();
     }
-    let facts = runtime
-        .memory_facts_text(who)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let context: String = facts
-        .lines()
-        .rev()
-        .take(3)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|l| format!("  {l}\n"))
-        .collect::<String>()
+    let context: String = view
+        .facts_tail
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let cards: Vec<String> = rows
+    let cards: Vec<String> = view
+        .candidates
         .iter()
         .map(|c| {
             let diff = format!(
@@ -3740,7 +2567,7 @@ fn render_candidates(runtime: &Runtime, who: &ka_agent_core::Principal) -> Strin
                  <button name=decision value=n>Reject</button></form></div>",
                 escape_html(&c.source),
                 escape_html(&c.role),
-                escape_html(c.id.as_str())
+                escape_html(&c.id)
             )
         })
         .collect();
@@ -3748,28 +2575,10 @@ fn render_candidates(runtime: &Runtime, who: &ka_agent_core::Principal) -> Strin
 }
 
 /// `POST /memory/candidate`: apply a review decision.
-pub fn memory_candidate(
-    runtime: &Runtime,
-    body: &str,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
+pub fn memory_candidate(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
-    let applied = match form_field(body, "decision").as_str() {
-        "y" => runtime.accept_candidate(&id, who),
-        "n" => runtime.reject_candidate(&id, who),
-        other => {
-            return Response::html(runtime_page(
-                runtime,
-                "Memory",
-                format!(
-                    "<p>unknown decision {}: nothing was changed — use accept or reject</p>\
-                     <p><a href=\"/memory\">back</a></p>",
-                    escape_html(other)
-                ),
-            ));
-        }
-    };
-    match applied {
+    let decision = form_field(body, "decision");
+    match ops::memory_candidate(ctx, &id, &decision) {
         // Ok(false): unknown or already-settled candidate — say so instead of
         // silently reporting success.
         Ok(true) => {
@@ -3778,7 +2587,7 @@ pub fn memory_candidate(
             resp
         }
         Ok(false) => Response::html(runtime_page(
-            runtime,
+            &ctx.runtime,
             "Memory",
             format!(
                 "<p>no pending candidate {}: it may already be settled</p>\
@@ -3786,12 +2595,20 @@ pub fn memory_candidate(
                 escape_html(&id)
             ),
         )),
+        Err(e) if e.starts_with("unknown decision") => Response::html(runtime_page(
+            &ctx.runtime,
+            "Memory",
+            format!(
+                "<p>{}</p><p><a href=\"/memory\">back</a></p>",
+                escape_html(&e)
+            ),
+        )),
         Err(e) => Response::html(runtime_page(
-            runtime,
+            &ctx.runtime,
             "Memory",
             format!(
                 "<p>decision not applied: {}</p><p><a href=\"/memory\">back</a></p>",
-                escape_html(&e.to_string())
+                escape_html(&e)
             ),
         )),
     }
@@ -3810,11 +2627,7 @@ fn form_field(body: &str, name: &str) -> String {
     String::new()
 }
 
-fn approval_card_html(
-    runtime: &Runtime,
-    card: &ka_agent_runtime::ApprovalCard,
-    escalated: bool,
-) -> String {
+fn approval_card_html(card: &ops::ApprovalCardView) -> String {
     let q = escape_html(&card.question);
     let d = card
         .detail
@@ -3824,8 +2637,7 @@ fn approval_card_html(
             format!("<pre>{escaped}</pre>")
         })
         .unwrap_or_default();
-    let expires = ka_agent_core::fmt_interval(card.expires_at_ms - ka_agent_core::now_ms());
-    let _ = runtime;
+    let expires = ka_agent_core::fmt_interval(card.expires_in_ms);
     format!(
         "<div class='card'><p>{q}</p>{d}<p class='small muted'>{tag} · expires in {expires}</p>\
          <form method=post action=/approvals/decide>\
@@ -3833,49 +2645,24 @@ fn approval_card_html(
          <button class=primary name=decision value=y>Allow</button>\
          <button name=decision value=n>Deny</button>\
          <button name=decision value=session>Allow for this session</button></form></div>",
-        tag = if escalated {
+        tag = if card.escalated {
             "escalated to the admin"
         } else {
             "yours to decide"
         },
-        id = escape_html(&card.approval_id),
+        id = escape_html(&card.id),
     )
 }
 
-pub fn approvals(
-    runtime: &Runtime,
-    _store: &Store,
-    who: &ka_agent_core::Principal,
-) -> crate::Response {
-    let mut cards: Vec<String> = runtime
-        .pending_approval_cards(who)
-        .unwrap_or_default()
-        .iter()
-        .map(|c| approval_card_html(runtime, c, false))
-        .collect();
-    if who.is_admin() {
-        for card in runtime.escalated_cards(50).unwrap_or_default() {
-            cards.push(approval_card_html(runtime, &card, true));
-        }
-        let own: Vec<String> = runtime
-            .cards_for_user(&who.username)
-            .unwrap_or_default()
-            .iter()
-            .map(|c| approval_card_html(runtime, c, false))
-            .collect();
-        for c in own {
-            if !cards.iter().any(|existing| existing == &c) {
-                cards.push(c);
-            }
-        }
-    }
+pub fn approvals(ctx: &ops::OpCtx) -> crate::Response {
+    let cards = ops::approvals(ctx);
     let body = if cards.is_empty() {
         "<div class=\"empty\">nothing waiting — no engine is blocked on an ask</div>".to_string()
     } else {
-        cards.join("")
+        cards.iter().map(approval_card_html).collect()
     };
     nav_page_sub(
-        runtime,
+        &ctx.runtime,
         "/approvals",
         "Approvals",
         "Cards the engine is blocked on. Within your own grants you decide your own actions; anything shared, over quota or on your role's escalate list goes to the admin (D9).",
@@ -3883,43 +2670,34 @@ pub fn approvals(
     )
 }
 
-pub async fn approvals_decide(runtime: &Runtime, body: &str, source: &str) -> crate::Response {
+pub async fn approvals_decide(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let id = form_field(body, "id");
-    if form_field(body, "decision") == "session" {
-        return match runtime.decide_for_session(&id, source).await {
-            Ok(()) => Response::see_other("/approvals"),
-            Err(e) => result_page(runtime, "/approvals", "Approvals", &e.to_string(), false),
-        };
-    }
-    let decision = match form_field(body, "decision").as_str() {
-        "y" => ApprovalDecision::Allow,
-        "n" => ApprovalDecision::Deny,
-        other => {
-            return result_page(
-                runtime,
-                "/approvals",
-                "Approvals",
-                &format!("unknown decision {other:?} — nothing was changed; use allow or deny"),
-                false,
-            );
+    let decision = form_field(body, "decision");
+    match ops::approval_decide(ctx, &id, &decision).await {
+        Ok(()) => {
+            if decision == "session" {
+                Response::see_other("/approvals")
+            } else {
+                Response::redirect("/approvals")
+            }
         }
-    };
-    match runtime.decide(&id, decision, source).await {
-        Ok(()) => Response::redirect("/approvals"),
+        Err(e) if e.starts_with("unknown decision") => {
+            result_page(&ctx.runtime, "/approvals", "Approvals", &e, false)
+        }
         Err(e) => Response::html(runtime_page(
-            runtime,
+            &ctx.runtime,
             "Approvals",
             format!(
                 "<p>decision not applied: {}</p><p><a href=\"/approvals\">back</a></p>",
-                escape_html(&e.to_string())
+                escape_html(&e)
             ),
         )),
     }
 }
 
 pub fn audit(runtime: &Runtime, store: &Store) -> crate::Response {
-    let records = store.recent_audit(50).unwrap_or_default();
-    if records.is_empty() {
+    let rows = ops::audit(runtime, store);
+    if rows.is_empty() {
         return nav_page_sub(
             runtime,
             "/audit",
@@ -3928,26 +2706,13 @@ pub fn audit(runtime: &Runtime, store: &Store) -> crate::Response {
             "<p>no audit records</p>".into(),
         );
     }
-    let rows: Vec<String> = records
+    let html: Vec<String> = rows
         .iter()
         .map(|r| {
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                r.seq,
-                {
-                    let now = runtime.now_zoned();
-                    let at = jiff::Timestamp::from_millisecond(r.at_ms)
-                        .map(|t| t.to_zoned(now.time_zone().clone()))
-                        .unwrap_or_else(|_| now.clone());
-                    format!(
-                        "{:04}-{:02}-{:02} {:02}:{:02}",
-                        at.year(),
-                        at.month() as u8,
-                        at.day(),
-                        at.hour(),
-                        at.minute()
-                    )
-                },
+                escape_html(&r.seq),
+                escape_html(&r.at),
                 escape_html(&r.actor),
                 escape_html(&r.username),
                 escape_html(&r.role),
@@ -3958,7 +2723,7 @@ pub fn audit(runtime: &Runtime, store: &Store) -> crate::Response {
         .collect();
     let body = format!(
         "<div class=\"tablewrap\"><table><tr><th>seq</th><th>at</th><th>actor</th><th>user</th><th>role</th><th>action</th><th>subject</th></tr>{}</table></div>",
-        rows.join("")
+        html.join("")
     );
     nav_page_sub(
         runtime,
@@ -3970,27 +2735,27 @@ pub fn audit(runtime: &Runtime, store: &Store) -> crate::Response {
 }
 
 pub fn intents(runtime: &Runtime, store: &Store) -> crate::Response {
-    let intents = store.recent_intents(20).unwrap_or_default();
-    let rows: Vec<String> = intents
+    let rows = ops::intents(store);
+    let html: Vec<String> = rows
         .iter()
         .map(|i| {
             format!(
-                "<tr><td>{}</td><td>{}</td><td>{:?}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 escape_html(&i.id),
                 escape_html(&i.tool),
-                i.status,
-                escape_html(i.summary.as_deref().unwrap_or(""))
+                escape_html(&i.status),
+                escape_html(&i.summary)
             )
         })
         .collect();
-    let body = if intents.is_empty() {
+    let body = if rows.is_empty() {
         "<div class=\"empty\">no external-write intents yet — a tool that acts outside the \
          workspace records each attempt here</div>"
             .to_string()
     } else {
         format!(
             "<table><tr><th>id</th><th>tool</th><th>status</th><th>summary</th></tr>{}</table>",
-            rows.join("")
+            html.join("")
         )
     };
     nav_page_sub(
@@ -4005,115 +2770,65 @@ pub fn intents(runtime: &Runtime, store: &Store) -> crate::Response {
 /// `GET /usage`: spend per day, model **and user**, CSS bars, today against
 /// the budget. `?format=csv` downloads the same rows.
 pub fn usage(runtime: &Runtime, store: &Store, format: Option<&str>) -> crate::Response {
-    let cfg = runtime.config();
-    let since = jiff::Timestamp::now()
-        .checked_sub(jiff::Span::new().days(30))
-        .map(|t| t.as_millisecond())
-        .unwrap_or(0);
-    let rows = store.usage_rows_with_user(since).unwrap_or_default();
-    // Bucket by local day, user and model (a turn lands on the day it
-    // started).
-    let tz = runtime.now_zoned().time_zone().clone();
-    let mut buckets: Vec<(String, String, String, u64, u64, f64)> = Vec::new();
-    for (at_ms, cost, tokens, model, user) in rows {
-        let day = jiff::Timestamp::from_millisecond(at_ms)
-            .map(|t| t.to_zoned(tz.clone()).strftime("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-        let model = model.unwrap_or_else(|| "(not recorded)".into());
-        match buckets
-            .iter_mut()
-            .find(|b| b.0 == day && b.1 == user && b.2 == model)
-        {
-            Some(b) => {
-                b.3 += 1;
-                b.4 += tokens;
-                b.5 += cost;
-            }
-            None => buckets.push((day, user, model, 1, tokens, cost)),
-        }
-    }
-    buckets.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    let view = ops::usage(runtime, store);
     if format == Some("csv") {
-        let mut out = String::from("day,user,model,turns,tokens,cost_usd\n");
-        for (day, user, model, turns, tokens, cost) in &buckets {
-            out.push_str(&format!(
-                "{day},{},\"{}\",{turns},{tokens},{cost:.6}\n",
-                csv_field(user),
-                model.replace('"', "\"\"")
-            ));
-        }
-        let mut r = Response::base(200, "text/csv; charset=utf-8", out);
+        let mut r = Response::base(200, "text/csv; charset=utf-8", ops::usage_csv(&view));
         r.extra_headers.push((
             "Content-Disposition",
             "attachment; filename=\"ka-agent-usage.csv\"".to_string(),
         ));
         return r;
     }
-    let max = buckets
+    let max = view
+        .rows
         .iter()
-        .map(|b| b.5)
+        .map(|b| b.cost)
         .fold(0.0_f64, f64::max)
         .max(0.01);
-    let cap = cfg.budgets.daily_usd;
-    let rows_html: String = buckets
+    let cap = view.cap_daily_usd;
+    let rows_html: String = view
+        .rows
         .iter()
         .rev()
-        .map(|(day, user, model, turns, tokens, cost)| {
-            let pct = (cost / max * 100.0).clamp(1.0, 100.0);
-            let over = cap.is_some_and(|c| *cost > c);
+        .map(|b| {
+            let pct = (b.cost / max * 100.0).clamp(1.0, 100.0);
+            let over = cap.is_some_and(|c| b.cost > c);
             format!(
-                "<tr><td>{day}</td><td><code>{}</code></td><td><code>{}</code></td><td>{turns}</td><td>{tokens}</td>\
+                "<tr><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td>\
                  <td><span class='bar{}' style='width:{}em'></span> <span class='{}'>${:.4}</span></td></tr>",
-                escape_html(user),
-                escape_html(model),
+                escape_html(&b.day),
+                escape_html(&b.user),
+                escape_html(&b.model),
+                b.turns,
+                b.tokens,
                 if over { " over" } else { "" },
                 (pct / 4.0) as u32,
                 if over { "bad" } else { "" },
-                cost
+                b.cost
             )
         })
         .collect();
-    let mut per_user: Vec<(String, f64, u64)> = Vec::new();
-    for (_, user, _, _, tokens, cost) in &buckets {
-        match per_user.iter_mut().find(|u| &u.0 == user) {
-            Some(u) => {
-                u.1 += cost;
-                u.2 += tokens;
-            }
-            None => per_user.push((user.clone(), *cost, *tokens)),
-        }
-    }
-    per_user.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let user_rows: String = per_user
+    let user_rows: String = view
+        .users
         .iter()
-        .map(|(user, cost, tokens)| {
-            let quota = store
-                .get_user(user)
-                .ok()
-                .flatten()
-                .and_then(|u| u.quota_daily_usd)
+        .map(|u| {
+            let quota = u
+                .quota_daily_usd
                 .map(|q| format!("${q:.2}/day"))
                 .unwrap_or_else(|| "role/profile budget".into());
             format!(
-                "<tr><td><code>{}</code></td><td>{tokens}</td><td>${cost:.4}</td><td>{quota}</td></tr>",
-                escape_html(user)
+                "<tr><td><code>{}</code></td><td>{}</td><td>${:.4}</td><td>{quota}</td></tr>",
+                escape_html(&u.user),
+                u.tokens,
+                u.cost
             )
         })
         .collect();
-    let today_key = jiff::Timestamp::now()
-        .to_zoned(tz.clone())
-        .strftime("%Y-%m-%d")
-        .to_string();
-    let today = buckets
-        .iter()
-        .filter(|b| b.0 == today_key)
-        .map(|b| b.5)
-        .sum::<f64>();
     let budget_note = match cap {
-        Some(c) => format!("${today:.4} of ${c:.2} today"),
-        None => format!("${today:.4} today (no profile cap set)"),
+        Some(c) => format!("${:.4} of ${c:.2} today", view.today_cost),
+        None => format!("${:.4} today (no profile cap set)", view.today_cost),
     };
-    let table = if buckets.is_empty() {
+    let table = if view.rows.is_empty() {
         "<div class=\"empty\">no usage in the last 30 days</div>".to_string()
     } else {
         format!(
@@ -4133,85 +2848,10 @@ pub fn usage(runtime: &Runtime, store: &Store, format: Option<&str>) -> crate::R
     )
 }
 
-/// One CSV field, quoted when it contains a comma or a quote.
-fn csv_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
-}
-
-/// A list field's items: a comma-separated list, optionally wrapped in
-/// `[ ]` with per-item quotes.
-fn list_values(v: &str) -> Vec<String> {
-    let inner = v
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(v);
-    inner
-        .split(',')
-        .map(str::trim)
-        .map(|s| s.trim_matches(|c| c == '"' || c == '\'').trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Render one submitted value as TOML, refusing anything the registry's
-/// declared kind does not allow. The error names the key; the caller writes
-/// nothing at all when any key is refused.
-fn render_setting(spec: &ka_agent_core::config_keys::KeySpec, v: &str) -> Result<String, String> {
-    use ka_agent_core::config_keys::Kind;
-    let refuse = |msg: String| -> Result<String, String> { Err(format!("{}: {msg}", spec.path)) };
-    match spec.kind {
-        Kind::Bool => match v {
-            "true" | "false" => Ok(v.to_string()),
-            _ => refuse("must be true or false".into()),
-        },
-        Kind::Int { min, max } => match v.parse::<i64>() {
-            Ok(n) if (min..=max).contains(&n) => Ok(n.to_string()),
-            _ => refuse(format!("must be an integer in {min}..={max}")),
-        },
-        Kind::Float { min } => match v.parse::<f64>() {
-            Ok(n) if n.is_finite() && n >= min => Ok(n.to_string()),
-            _ => refuse(format!("must be a number >= {min}")),
-        },
-        Kind::Enum(options) => {
-            if options.contains(&v) {
-                Ok(format!("{v:?}"))
-            } else {
-                refuse(format!("must be one of: {}", options.join(", ")))
-            }
-        }
-        // Model selectors go through the same catalog check the CLI uses.
-        Kind::Str => match spec.path {
-            "model" | "background_model" => ka_agent_port::catalog::validate_selector(v)
-                .map(|info| format!("{:?}", info.id))
-                .map_err(|e| format!("{}: {e}", spec.path)),
-            _ => Ok(format!("{v:?}")),
-        },
-        Kind::List => {
-            let mut items = Vec::new();
-            for item in list_values(v) {
-                if spec.path == "fallback" {
-                    let id = ka_agent_port::catalog::validate_selector(&item)
-                        .map_err(|e| format!("{}: {e}", spec.path))?;
-                    items.push(format!("{:?}", id.id));
-                } else {
-                    items.push(format!("{item:?}"));
-                }
-            }
-            Ok(format!("[{}]", items.join(", ")))
-        }
-        Kind::Table => Ok(v.to_string()),
-    }
-}
-
 /// The status page with a flash paragraph under its heading (the POST answer:
 /// a redirect would drop the message).
-fn status_with_flash(runtime: &Runtime, flash: &str) -> crate::Response {
-    let mut page = status(runtime, &op());
+fn status_with_flash(ctx: &ops::OpCtx, flash: &str) -> crate::Response {
+    let mut page = status(ctx);
     if let Some(body_start) = page.body.find("<h1>Status</h1>") {
         let at = body_start + "<h1>Status</h1>".len();
         page.body.insert_str(at, flash);
@@ -4222,93 +2862,53 @@ fn status_with_flash(runtime: &Runtime, flash: &str) -> crate::Response {
 /// `POST /settings`: validate every submitted value against the registry
 /// kind, then format-preserving writes and a live apply. Keys that would
 /// need a restart are not offered here.
-pub async fn settings_apply(runtime: &Runtime, body: &str) -> crate::Response {
+pub async fn settings_apply(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     use std::fmt::Write as _;
-    let Some(path) = runtime.config_path() else {
-        return Response::see_other("/status");
-    };
-    // A page rendered before the file last changed would write every other
-    // key back to its stale value: it is refused, and nothing is written.
     let stamp = crate::url_decode(&form_field_url(body, "config_stamp").replace('+', " "));
-    if !stamp.trim().is_empty() && stamp.trim() != config_stamp(&path) {
-        return status_with_flash(
-            runtime,
-            "<p class='bad'>the config changed since this page was loaded — nothing was written; \
-             reload the page and apply your change again</p>",
-        );
-    }
-    use ka_agent_core::config_keys::{KEYS, KeySpec};
-    let mut pending: Vec<(&'static KeySpec, String)> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    for spec in KEYS.iter().filter(|k| k.web) {
+    let mut values: Vec<(String, String)> = Vec::new();
+    for spec in ka_agent_core::config_keys::KEYS.iter().filter(|k| k.web) {
         let field = spec.path.replace('.', "_");
         let raw = form_field_url(body, &field);
         if raw.trim().is_empty() {
             continue;
         }
-        let v = crate::url_decode(&raw.replace('+', " ")).trim().to_string();
-        match render_setting(spec, &v) {
-            Ok(rendered) => pending.push((spec, rendered)),
-            Err(e) => errors.push(e),
-        }
-    }
-    // Validate the whole form before writing anything: one refused key must
-    // not leave the rest of the submission half-persisted.
-    if !errors.is_empty() {
-        let flash = format!(
-            "<p class='bad'>refused, nothing was written: {}</p>",
-            escape_html(&errors.join("; "))
-        );
-        return status_with_flash(runtime, &flash);
-    }
-    let mut applied: Vec<String> = Vec::new();
-    for (spec, rendered) in &pending {
-        // A field sent back with the value it already has is not a change:
-        // it is neither written nor reported as saved.
-        let unchanged = ka_agent_core::config_file::get(&path, spec.path)
-            .ok()
-            .flatten()
-            .is_some_and(|current| ka_agent_core::config_file::same_value(&current, rendered));
-        if unchanged {
-            continue;
-        }
-        match ka_agent_core::config_file::set(&path, spec.path, rendered) {
-            Ok(_) => applied.push(format!("{} = {rendered}", spec.path)),
-            Err(e) => errors.push(format!("{}: {e}", spec.path)),
-        }
+        values.push((
+            spec.path.to_string(),
+            crate::url_decode(&raw.replace('+', " ")).trim().to_string(),
+        ));
     }
     let mut flash = String::new();
-    if applied.is_empty() && errors.is_empty() {
-        flash = "<p class='muted'>nothing to save — no value changed</p>".into();
-    }
-    if !applied.is_empty() {
-        match ka_agent_core::DaemonConfig::load(&path) {
-            Ok(cfg) => {
-                let report = runtime.reload_config(cfg, false).await;
-                let restart = report.restart_required;
+    match ops::config_set(&ctx.runtime, &values, &stamp).await {
+        Err(e) => {
+            let _ = write!(flash, "<p class='bad'>{}</p>", escape_html(&e));
+        }
+        Ok(saved) => {
+            if saved.unchanged {
+                flash.push_str("<p class='muted'>nothing to save — no value changed</p>");
+            }
+            if !saved.applied.is_empty() {
                 let _ = write!(
                     flash,
                     "<p class='muted'>saved: {}{}</p>",
-                    escape_html(&applied.join(", ")),
-                    if restart.is_empty() {
+                    escape_html(&saved.applied.join(", ")),
+                    if saved.restart_required.is_empty() {
                         String::new()
                     } else {
                         format!(
                             " — restart needed for: {} — run `ka-agent restart`",
-                            escape_html(&restart.join(", "))
+                            escape_html(&saved.restart_required.join(", "))
                         )
                     }
                 );
             }
-            Err(e) => errors.push(format!("reload: {e}")),
+            if !saved.errors.is_empty() {
+                let _ = write!(
+                    flash,
+                    "<p class='bad'>{}</p>",
+                    escape_html(&saved.errors.join("; "))
+                );
+            }
         }
     }
-    if !errors.is_empty() {
-        let _ = write!(
-            flash,
-            "<p class='bad'>{}</p>",
-            escape_html(&errors.join("; "))
-        );
-    }
-    status_with_flash(runtime, &flash)
+    status_with_flash(ctx, &flash)
 }

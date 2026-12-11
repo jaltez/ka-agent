@@ -113,9 +113,9 @@ requires a valid session cookie — or, for `/v1/*`, an app token.
 | GET | `/` | chat: a shell the script fills — the last 20 turns from `history` (a first-visit hint when there are none), SSE live updates, Markdown rendered; `#log` carries the viewer's `data-source` (`web:<user>`) and a streamed event lands only in the pages of that source — or in every page when it carries none — so two tabs signed in as different users never show each other's reply; the composer carries a `🕶` button that starts a private conversation (`/new private`) |
 | GET | `/static/chat.js` | the chat script (same-origin, CSP-gated, `no-store`) |
 | GET | `/static/ui.js` | the UI script: theme preference (system/light/dark via `localStorage` + `data-theme`), loaded on every page |
-| POST | `/op` | one operator operation as JSON, for the panel's script (`admin-socket.md`, Operations; requires the `X-Ka-Agent: 1` header): every session asks for its own `status`, `say` and `history` — the chat page is made of them — and an admin session adds `command`; the request and the reply are exactly as the local endpoint speaks them, with the session's user and source (`web:<user>`) standing in for the operator; every other name is `404`, a body over 64 KiB `413`, a body that is not JSON `400` |
+| POST | `/op` | one operator operation as JSON, for the panel's script (`admin-socket.md`, Operations; requires the `X-Ka-Agent: 1` header): every session asks for its own `status`, `say` and `history` - the chat page is made of them - and an admin session adds `command`, the accounts set (`users`, `groups`, `user_*`, `group_*`), the resources set (`knowledge`, `kb_*`, `agents`, `agent_*`), the configuration set (`config`, `config_set`), the status and model set (`status_view`, `model`, `model_set`, `model_mode`, `model_effort`, `persona_set`) and the live set (`queue`, `queue_*`, `tasks`, `task_*`, `approvals`, `approval_decide`, `memory`, `memory_*`, `keys`, `keys_*`, `mcp_*`, `extensions`, `logs`, `skills`, `skill_toggle`, `tools_disable`, `grants`, `grant_*`, `profiles`, `role_*`, `identity_*`) - the `/users`, `/groups`, `/kb`, `/agents`, `/config`, `/status`, `/models`, `/queue`, `/tasks`, `/approvals`, `/memory`, `/keys`, `/extensions`, `/logs`, `/skills`, `/profiles` and `/grants` pages render from or save through the same operations; the request and the reply are exactly as the local endpoint speaks them, with the session's user and source (`web:<user>`) standing in for the operator; every other name is `404`, a body over 64 KiB `413`, a body that is not JSON `400` |
 | GET | `/v1/whoami` | `{"ok","user","role","source"}` for the token's caller (`app:<user>`) — what a program asks first; `401 {"error"}` when the token is unknown, revoked or its account disabled |
-| POST | `/v1/op` | the same operations as `/op`, for an app token (`Authorization: Bearer ka_…`): `status`, `say`, `history`, and `command` when the account is an admin; the reply is the local endpoint's own JSON; no `X-Ka-Agent` header (a token is no ambient credential); same body caps |
+| POST | `/v1/op` | the same operations as `/op`, for an app token (`Authorization: Bearer ka_...`): the chat three (`status`, `say`, `history`) for every token, and the admin sets (accounts: `command`, `users`, `groups`, `user_*`, `group_*`; resources: `knowledge`, `kb_*`, `agents`, `agent_*`; configuration: `config`, `config_set`; status and models: `status_view`, `model`, `model_set`, `model_mode`, `model_effort`, `persona_set`; live: `queue`, `queue_*`, `tasks`, `task_*`, `approvals`, `approval_decide`, `memory`, `memory_*`, `keys`, `keys_*`, `mcp_*`, `extensions`, `logs`, `skills`, `skill_toggle`, `tools_disable`, `grants`, `grant_*`, `profiles`, `role_*`, `identity_*`) when the account is an admin; the reply is the local endpoint's own JSON; no `X-Ka-Agent` header (a token is no ambient credential); same body caps |
 | GET | `/v1/events` | the SSE stream for an app token: the same frames, `id:`/`Last-Event-ID` resume and role filter as `/events`; the token is re-checked before each non-delta event (at most once a second) and each keepalive, and the stream closes when it no longer resolves |
 | GET | `/events` | the SSE stream (one `data:` frame per sequenced bus envelope; `id:` carries the `seq` so a reconnect with `Last-Event-ID` replays exactly the gap the daemon still holds; a seq from before a daemon restart, or one older than that, yields one `(missed events)` notice instead, since seqs never repeat across starts — the rule is in `admin-socket.md`, Resuming; a session that ends, or an account disabled or demoted, stops the stream at its next non-delta event, ≤ 25 s) |
 | POST | `/api/notify` | `{"text"}` → a notice on every surface. **Bearer-only**: `Authorization: Bearer <web.api_token>`; `404` while no token is configured, `401` for a wrong one; 16 KiB bodies, 30 req/min |
@@ -322,6 +322,62 @@ engine no longer holds.
   operator's turn, and revoking under an open stream closes it.
 - The installable panel (`web_e2e.rs`): the manifest and icon are public,
   same-origin and name no external asset; every page links the manifest.
+- The accounts surface on the protocol (`web_e2e.rs`,
+  `an_admin_token_administers_accounts`): an admin token saves a group,
+  invites into it, edits quota and membership, disables and enables,
+  resets the password, exports and purges, and deletes the group; the
+  panel shows the result; a member's session asks none of it.
+- Knowledge and shared agents on the protocol (`web_e2e.rs`,
+  `an_admin_token_manages_knowledge_and_agents`): a token creates a KB,
+  replaces its access, puts and removes a document, creates an agent
+  shared with a group, reads the agent list, saves the definition and
+  deletes the agent; both panel pages show the same rows.
+- The configuration on the protocol (`web_e2e.rs`,
+  `an_admin_token_reads_and_writes_config`): a token reads the registry
+  view (type with bounds, apply timing, current value, stamp), writes a
+  budget, gets `unchanged` for the same value, writes nothing for a
+  refused value, a stale stamp or an unknown key, and the panel's
+  `/config` shows the value.
+- The status and models on the protocol (`web_e2e.rs`,
+  `an_admin_token_reads_status_and_switches_the_model`): a token reads
+  `status_view` (report, role, tools, channels, stderr tail) and `model`
+  (modes with descriptions, efforts, key state, providers, groups,
+  persona), switches the mode and the effort and sees both in the next
+  read, sets a catalog model and sees the provider marked current, writes
+  a persona and puts it back, and a selector the catalog does not know is
+  refused; the panel's `/status` and `/models` show the same values.
+- The live surfaces on the protocol (`web_e2e.rs`,
+  `an_admin_token_works_the_queue_tasks_and_approvals`): a token reads the
+  queue (empty), clears it, removes an unknown id; creates a reminder
+  through the chat's own parser, sees it in `tasks`, snoozes it, cancels
+  it and sees it gone; reads `approvals` (empty) and gets a refusal for an
+  unknown ask and an unknown decision; the panel's `/queue`, `/tasks` and
+  `/approvals` render.
+- Memory on the protocol (`web_e2e.rs`,
+  `an_admin_token_reads_and_writes_memory`): a token remembers a fact and
+  sees it accepted (and compiled), proposes one and sees it in the review
+  inbox, gets a refusal for an unknown decision, rejects the proposal,
+  forgets the accepted entry and sees it gone, then undoes the last commit
+  and sees it back; the panel's `/memory` shows the same.
+- Credentials and extensions on the protocol (`web_e2e.rs`,
+  `an_admin_token_manages_credentials_and_extensions`): a token reads
+  `keys` (names only), writes and removes a secret, writes a provider key,
+  gets refusals for a bad name; adds and removes an MCP server and sees it
+  in `extensions`; reads `logs` and `skills`; gets a refusal for an unknown
+  skill role; writes the `tools.disable` baseline and clears it; the
+  panel's `/keys`, `/extensions`, `/logs` and `/skills` render.
+- Grants, roles and identities on the protocol (`web_e2e.rs`,
+  `an_admin_token_manages_grants_roles_and_identities`): a token adds and
+  removes a scope grant; reads the blank role draft; creates a role, sees
+  it in `profiles`, reads it back, gets a refusal for a rename, links an
+  identity, changes its role, unlinks it, gets refusals for an unknown
+  role and a `web:` identity, and deletes the role; the panel's
+  `/profiles` and `/grants` render.
+- The panel never reaches past the operations (`crates/ka-agent-web/tests/
+  http_units.rs`, `pages_make_no_direct_runtime_or_store_calls`): a source
+  scan of `pages.rs` and `pages_accounts.rs` finds no `runtime.` / `store.`
+  access outside comments and the test fixtures — page data and actions go
+  through `ka_agent_channels::ops`, and the transports hand in an `OpCtx`.
 
 An approval decision only lands when the live engine still has the ask
 pending (`Runtime::decide` → `UnknownApproval` otherwise); the e2e test

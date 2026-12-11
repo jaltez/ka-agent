@@ -3704,3 +3704,1148 @@ fn the_panel_is_installable_and_names_no_external_asset() {
     daemon.child.wait().ok();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The accounts surface on the protocol: an admin token does everything the
+/// `/users` and `/groups` pages do, and the panel reads the same operations.
+#[test]
+fn an_admin_token_administers_accounts() {
+    let root = temp_root("token-accounts");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+    let op = |body: &str| -> serde_json::Value {
+        let resp = request_bearer(port, "POST", "/v1/op", &secret, body);
+        assert_eq!(resp.status, 200, "{body}: {}", resp.body);
+        serde_json::from_str(&resp.body).unwrap_or_else(|e| panic!("{e}: {}", resp.body))
+    };
+
+    // A group, then an invite into it.
+    let v = op(r#"{"op":"groups"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert_eq!(v["groups"], serde_json::json!([]), "{v}");
+    let v = op(
+        r#"{"op":"group_save","name":"dev","models_allow":["anthropic/*"],"models_default":"","members":[]}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = op(r#"{"op":"groups"}"#);
+    assert_eq!(v["groups"][0]["name"], serde_json::json!("dev"), "{v}");
+    assert_eq!(
+        v["groups"][0]["models_allow"],
+        serde_json::json!(["anthropic/*"]),
+        "{v}"
+    );
+
+    let v = op(r#"{"op":"user_invite","role":"member","groups":["dev"]}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let code = v["invite"]["code"].as_str().expect("the invite code");
+    assert_eq!(v["invite"]["role"], serde_json::json!("member"), "{v}");
+    assert_eq!(v["invite"]["groups"], serde_json::json!(["dev"]), "{v}");
+    let redeemed = redeem(port, code, "ana", "longpassword");
+    assert_eq!(redeemed.status, 303, "{}", redeemed.body);
+
+    // The report the page renders from.
+    let v = op(r#"{"op":"users"}"#);
+    let users = v["report"]["users"].as_array().expect("users");
+    let ana = users
+        .iter()
+        .find(|u| u["username"] == "ana")
+        .unwrap_or_else(|| panic!("ana in {v}"));
+    assert_eq!(ana["role"], serde_json::json!("member"), "{ana}");
+    assert_eq!(ana["groups"], serde_json::json!(["dev"]), "{ana}");
+    assert_eq!(ana["disabled"], serde_json::json!(false), "{ana}");
+    assert_eq!(ana["password"], serde_json::json!(true), "{ana}");
+    assert!(
+        v["report"]["invites"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["used"] == serde_json::json!(true))),
+        "{v}"
+    );
+
+    // Quota and membership through the same operation the page posts to.
+    let v = op(r#"{"op":"user_edit","username":"ana","role":"","quota":"2.5","groups":["dev"]}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = op(r#"{"op":"users"}"#);
+    let ana = v["report"]["users"]
+        .as_array()
+        .and_then(|u| u.iter().find(|u| u["username"] == "ana"))
+        .expect("ana");
+    assert_eq!(ana["quota_daily_usd"], serde_json::json!(2.5), "{ana}");
+
+    // Disable, enable; the account's own session follows.
+    let ana_cookie = redeemed.cookie();
+    let v = op(r#"{"op":"user_disable","username":"ana"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(
+        v["note"].as_str().is_some_and(|n| n.contains("disabled")),
+        "{v}"
+    );
+    assert_eq!(request(port, "GET", "/", Some(&ana_cookie), "").status, 401);
+    let v = op(r#"{"op":"user_enable","username":"ana"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(
+        v["note"].as_str().is_some_and(|n| n.contains("enabled")),
+        "{v}"
+    );
+
+    // A reset code: the old password is gone, the code reopens the account.
+    let v = op(r#"{"op":"user_reset","username":"ana"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let reset = v["invite"]["code"].as_str().expect("the reset code");
+    let old = request_h(
+        port,
+        "POST",
+        "/login",
+        None,
+        "username=ana&password=longpassword",
+        &[("X-Ka-Agent", "1")],
+    );
+    assert_eq!(old.status, 200, "the old password must not sign in");
+    let fresh = redeem(port, reset, "ana", "newpassword");
+    assert_eq!(fresh.status, 303, "{}", fresh.body);
+
+    // Export, purge (with the typed confirmation), and a missing group.
+    // A fresh account gets its data tree on first use; the test stands in
+    // for that use, so the export has something to archive.
+    std::fs::create_dir_all(daemon.data.join("users/ana")).unwrap();
+    let v = op(r#"{"op":"user_export","username":"ana"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(v["path"].as_str().is_some_and(|p| p.contains("ana")), "{v}");
+    let v = op(r#"{"op":"user_purge","username":"ana","confirm":"nope"}"#);
+    assert_eq!(
+        v["error"],
+        serde_json::json!("type the username to confirm"),
+        "{v}"
+    );
+    let v = op(r#"{"op":"user_purge","username":"ana","confirm":"ana"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = op(r#"{"op":"group_delete","name":"dev"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = op(r#"{"op":"group_delete","name":"dev"}"#);
+    assert_eq!(v["error"], serde_json::json!("no group named dev"), "{v}");
+
+    // A member's session asks none of it; the panel shows what the token did.
+    let member = fresh.cookie();
+    assert_eq!(
+        request_h(
+            port,
+            "POST",
+            "/op",
+            Some(&member),
+            r#"{"op":"users"}"#,
+            &[("X-Ka-Agent", "1")]
+        )
+        .status,
+        404
+    );
+    let page = request(port, "GET", "/users", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("ana"), "{}", page.body);
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One `/v1/op` call with an admin token, asserted and parsed.
+fn bearer_op(port: u16, secret: &str, body: &str) -> serde_json::Value {
+    let resp = request_bearer(port, "POST", "/v1/op", secret, body);
+    assert_eq!(resp.status, 200, "{body}: {}", resp.body);
+    serde_json::from_str(&resp.body).unwrap_or_else(|e| panic!("{e}: {}", resp.body))
+}
+
+/// Knowledge and shared agents on the protocol: an admin token does what the
+/// `/kb` and `/agents` pages do, and both pages show the same rows.
+#[test]
+fn an_admin_token_manages_knowledge_and_agents() {
+    let root = temp_root("token-kb");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // The sharing group must exist before a KB names it.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"group_save","name":"dev","models_allow":[],"models_default":"","members":[]}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"kb_create","name":"handbook","display_name":"Team handbook","groups":["dev"]}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r##"{"op":"kb_put","kb":"handbook","path":"plan/q3.md","title":"Q3 plan","content":"# Q3\nplan text"}"##,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+
+    // What the knowledge page renders from.
+    let v = bearer_op(port, &secret, r#"{"op":"knowledge"}"#);
+    let kb = v["kbs"]
+        .as_array()
+        .and_then(|k| k.iter().find(|k| k["name"] == "handbook"))
+        .unwrap_or_else(|| panic!("handbook in {v}"));
+    assert_eq!(
+        kb["display_name"],
+        serde_json::json!("Team handbook"),
+        "{kb}"
+    );
+    assert_eq!(kb["owner"], serde_json::json!("operator"), "{kb}");
+    assert_eq!(kb["access"], serde_json::json!(["dev"]), "{kb}");
+    assert_eq!(
+        kb["docs"][0]["path"],
+        serde_json::json!("plan/q3.md"),
+        "{kb}"
+    );
+    assert_eq!(kb["docs"][0]["title"], serde_json::json!("Q3 plan"), "{kb}");
+    assert_eq!(kb["docs"][0]["source"], serde_json::json!("upload"), "{kb}");
+    let page = request(port, "GET", "/kb", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("handbook"), "{}", page.body);
+    assert!(page.body.contains("plan/q3.md"), "{}", page.body);
+
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"kb_access","kb":"handbook","groups":["dev","ops"]}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"knowledge"}"#);
+    assert_eq!(
+        v["kbs"][0]["access"],
+        serde_json::json!(["dev", "ops"]),
+        "{v}"
+    );
+
+    // A shared agent: created, read, edited, deleted.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"agent_create","name":"reviewer","persona":"You review.","model":"","skills":["review"],"kbs":["handbook"],"group":"dev"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"agents"}"#);
+    let agent = v["agents"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["name"] == "reviewer"))
+        .unwrap_or_else(|| panic!("reviewer in {v}"));
+    assert_eq!(agent["level"], serde_json::json!("owner"), "{agent}");
+    assert_eq!(
+        agent["grants"],
+        serde_json::json!(["dev=viewer"]),
+        "{agent}"
+    );
+    assert_eq!(agent["can_edit"], serde_json::json!(true), "{agent}");
+    assert_eq!(agent["can_delete"], serde_json::json!(true), "{agent}");
+    let page = request(port, "GET", "/agents", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("reviewer"), "{}", page.body);
+
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"agent_save","name":"reviewer","persona":"You review carefully.","model":"","skills":["review"],"kbs":[]}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"agents"}"#);
+    assert_eq!(
+        v["agents"][0]["persona"],
+        serde_json::json!("You review carefully."),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"agent_delete","name":"reviewer"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"agent_delete","name":"reviewer"}"#);
+    assert_eq!(
+        v["error"],
+        serde_json::json!("only an owner can delete an agent"),
+        "{v}"
+    );
+
+    // Documents and the KB itself.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"kb_remove","kb":"handbook","path":"plan/q3.md"}"#,
+    );
+    assert_eq!(v["removed"], serde_json::json!("doc"), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"kb_remove","kb":"handbook"}"#);
+    assert_eq!(v["removed"], serde_json::json!("kb"), "{v}");
+    // The errors keep the page's wording.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"kb_create","name":"Bad Name","groups":[]}"#,
+    );
+    assert_eq!(
+        v["error"],
+        serde_json::json!("kb name: lowercase word"),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"kb_put","kb":"handbook","path":"","content":"x"}"#,
+    );
+    assert_eq!(
+        v["error"],
+        serde_json::json!("a document needs a path"),
+        "{v}"
+    );
+
+    // A member's session asks none of it.
+    let code = mint_invite(&daemon, "member");
+    let redeemed = redeem(port, &code, "ana", "longpassword");
+    assert_eq!(redeemed.status, 303, "{}", redeemed.body);
+    let ana = redeemed.cookie();
+    assert_eq!(
+        request_h(
+            port,
+            "POST",
+            "/op",
+            Some(&ana),
+            r#"{"op":"knowledge"}"#,
+            &[("X-Ka-Agent", "1")]
+        )
+        .status,
+        404
+    );
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The configuration on the protocol: an admin token reads the registry
+/// view and saves validated values, and the panel shows the same file.
+#[test]
+fn an_admin_token_reads_and_writes_config() {
+    let root = temp_root("token-config");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // The view the pages render from: every registered key, the raw file,
+    // and the stamp a save must carry.
+    let v = bearer_op(port, &secret, r#"{"op":"config"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let cfg = &v["config"];
+    let stamp = cfg["stamp"].as_str().expect("the stamp").to_string();
+    let keys = cfg["keys"].as_array().expect("keys");
+    let budget = keys
+        .iter()
+        .find(|k| k["path"] == "budgets.daily_usd")
+        .unwrap_or_else(|| panic!("the budget key in {v}"));
+    assert_eq!(
+        budget["kind"],
+        serde_json::json!({"kind": "float", "min": 0.0}),
+        "{budget}"
+    );
+    assert_eq!(budget["web"], serde_json::json!(true), "{budget}");
+    assert_eq!(budget["current"], serde_json::json!("—"), "{budget}");
+    assert!(
+        cfg["raw"].as_str().is_some_and(|r| r.contains("mode")),
+        "{cfg}"
+    );
+
+    // A save through the token: validated, written, reloaded, reported.
+    let set = serde_json::json!({
+        "op": "config_set",
+        "stamp": stamp,
+        "values": {"budgets.daily_usd": 1.5},
+    });
+    let v = bearer_op(port, &secret, &set.to_string());
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["saved"]["applied"],
+        serde_json::json!(["budgets.daily_usd = 1.5"]),
+        "{v}"
+    );
+    assert_eq!(v["saved"]["unchanged"], serde_json::json!(false), "{v}");
+    let current = |v: &serde_json::Value| {
+        v["config"]["keys"]
+            .as_array()
+            .and_then(|k| k.iter().find(|k| k["path"] == "budgets.daily_usd"))
+            .map(|k| k["current"].clone())
+    };
+    let v = bearer_op(port, &secret, r#"{"op":"config"}"#);
+    assert_eq!(current(&v), Some(serde_json::json!("1.5")), "{v}");
+
+    // Sending the same value back is not a change.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"config_set","values":{"budgets.daily_usd":"1.5"}}"#,
+    );
+    assert_eq!(v["saved"]["unchanged"], serde_json::json!(true), "{v}");
+
+    // A refused value writes nothing; a stale stamp writes nothing either.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"config_set","values":{"budgets.daily_usd":"nope"}}"#,
+    );
+    assert_eq!(
+        v["error"],
+        serde_json::json!("refused, nothing was written: budgets.daily_usd: must be a number >= 0"),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"config_set","stamp":"stale","values":{"budgets.daily_usd":"2"}}"#,
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the config changed since this page was loaded")),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"config_set","values":{"nope":"x"}}"#,
+    );
+    assert_eq!(
+        v["error"],
+        serde_json::json!("refused, nothing was written: nope: not an editable key"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"config"}"#);
+    assert_eq!(current(&v), Some(serde_json::json!("1.5")), "{v}");
+
+    // The panel's own config page renders the same file.
+    let page = request(port, "GET", "/config", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("budgets.daily_usd"), "{}", page.body);
+
+    // A member's session asks none of it.
+    let code = mint_invite(&daemon, "member");
+    let redeemed = redeem(port, &code, "ana", "longpassword");
+    let ana = redeemed.cookie();
+    assert_eq!(
+        request_h(
+            port,
+            "POST",
+            "/op",
+            Some(&ana),
+            r#"{"op":"config"}"#,
+            &[("X-Ka-Agent", "1")]
+        )
+        .status,
+        404
+    );
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The status and model surfaces a token reaches: the report the `/status`
+/// page renders from, the registry view of `/models`, and the switches.
+#[test]
+fn an_admin_token_reads_status_and_switches_the_model() {
+    let root = temp_root("token-models");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // The status view: the report plus the cards' extras.
+    let v = bearer_op(port, &secret, r#"{"op":"status_view"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let st = &v["status"];
+    assert!(st["report"]["status"].is_string(), "{v}");
+    assert!(st["role"].is_string(), "{v}");
+    assert!(st["tools"].as_u64().is_some(), "{v}");
+    assert!(st["channels"].is_array(), "{v}");
+    assert!(st["worker_stderr"].is_array(), "{v}");
+    assert!(st["model"].is_null() || st["model"].is_string(), "{v}");
+
+    // The models view: what the page's pickers and catalog render from.
+    let v = bearer_op(port, &secret, r#"{"op":"model"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let m = &v["model"];
+    let modes = m["modes"].as_array().expect("the mode choices");
+    assert!(modes.iter().any(|m| m["name"] == "readonly"), "{v}");
+    assert!(modes.iter().all(|m| m["description"].is_string()), "{v}");
+    assert!(
+        m["efforts"].as_array().is_some_and(|a| !a.is_empty()),
+        "{v}"
+    );
+    assert!(m["key"]["state"].is_string(), "{v}");
+    assert!(m["providers"].is_array(), "{v}");
+    assert!(m["groups"].is_array(), "{v}");
+    let persona = m["persona"].as_str().expect("the persona").to_string();
+
+    // Switches apply to the session and show in the next read.
+    let v = bearer_op(port, &secret, r#"{"op":"model_mode","mode":"readonly"}"#);
+    assert_eq!(v["mode"], serde_json::json!("readonly"), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"status_view"}"#);
+    assert_eq!(
+        v["status"]["report"]["mode"],
+        serde_json::json!("readonly"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"model_mode","mode":"allow"}"#);
+    assert!(v["mode"].is_string(), "{v}");
+
+    let v = bearer_op(port, &secret, r#"{"op":"model_effort","level":"low"}"#);
+    assert!(
+        v["ok"] == serde_json::json!(true) && v["reply"].is_string(),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"model_effort","level":""}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+
+    // A model from the catalog switches the session and the config; a
+    // selector the catalog does not know is refused.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"model_set","selector":"anthropic/claude-sonnet-5"}"#,
+    );
+    assert_eq!(
+        v["id"],
+        serde_json::json!("anthropic/claude-sonnet-5"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"model"}"#);
+    assert_eq!(
+        v["model"]["model"],
+        serde_json::json!("anthropic/claude-sonnet-5"),
+        "{v}"
+    );
+    assert!(
+        v["model"]["providers"].as_array().is_some_and(|ps| ps
+            .iter()
+            .any(|p| { p["name"] == "anthropic" && p["current"] == serde_json::json!(true) })),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"model_set","selector":"nope/nope"}"#,
+    );
+    assert!(v["error"].is_string(), "{v}");
+
+    // The persona round-trips and goes back.
+    let v = bearer_op(
+        port,
+        &secret,
+        r##"{"op":"persona_set","text":"# Token Bot\nBe exact."}"##,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"model"}"#);
+    assert!(
+        v["model"]["persona"]
+            .as_str()
+            .is_some_and(|p| p.contains("Token Bot")),
+        "{v}"
+    );
+    let restore = serde_json::json!({"op": "persona_set", "text": persona});
+    let v = bearer_op(port, &secret, &restore.to_string());
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+
+    // The panel's pages render the same values.
+    let page = request(port, "GET", "/status", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("role / tools"), "{}", page.body);
+    let page = request(port, "GET", "/models", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("Provider catalog"), "{}", page.body);
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The live operator surfaces a token reaches: the queue, scheduled tasks
+/// and approval cards.
+#[test]
+fn an_admin_token_works_the_queue_tasks_and_approvals() {
+    let root = temp_root("token-live");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // The queue starts empty; clearing and removing are no-ops.
+    let v = bearer_op(port, &secret, r#"{"op":"queue"}"#);
+    assert!(v["queue"].as_array().is_some_and(|q| q.is_empty()), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"queue_clear"}"#);
+    assert_eq!(v["cleared"], serde_json::json!(0), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"queue_remove","id":"nope"}"#);
+    assert_eq!(v["removed"], serde_json::json!(false), "{v}");
+
+    // A reminder through the chat's own parser, then snoozed and cancelled.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"task_add","kind":"reminder","args":"30m call the bank"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"tasks"}"#);
+    let row = v["tasks"]
+        .as_array()
+        .and_then(|tasks| {
+            tasks.iter().find(|t| {
+                t["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("call the bank"))
+            })
+        })
+        .unwrap_or_else(|| panic!("the reminder in {v}"));
+    assert_eq!(row["kind"], serde_json::json!("reminder"), "{v}");
+    assert_eq!(row["paused"], serde_json::json!(false), "{v}");
+    let id = row["id"].as_str().expect("the reminder id").to_string();
+
+    let snooze = serde_json::json!({"op": "task_snooze", "id": id, "when": "10m"});
+    let v = bearer_op(port, &secret, &snooze.to_string());
+    assert_eq!(v["outcome"], serde_json::json!("cancelled"), "{v}");
+    let cancel = serde_json::json!({"op": "task_cancel", "id": id});
+    let v = bearer_op(port, &secret, &cancel.to_string());
+    assert_eq!(v["outcome"], serde_json::json!("cancelled"), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"tasks"}"#);
+    assert!(
+        v["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().all(|t| t["id"] != serde_json::json!(id))),
+        "{v}"
+    );
+
+    // No engine is blocked; an unknown ask and an unknown decision are
+    // refused — nothing defaults to a denial.
+    let v = bearer_op(port, &secret, r#"{"op":"approvals"}"#);
+    assert!(
+        v["approvals"].as_array().is_some_and(|a| a.is_empty()),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"approval_decide","id":"nope","decision":"y"}"#,
+    );
+    assert!(v["error"].is_string(), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"approval_decide","id":"nope","decision":"maybe"}"#,
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("use y, n or session")),
+        "{v}"
+    );
+
+    // The panel's pages render the same tables.
+    let page = request(port, "GET", "/tasks", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("Scheduled"), "{}", page.body);
+    for path in ["/queue", "/approvals"] {
+        let page = request(port, "GET", path, Some(&cookie), "");
+        assert_eq!(page.status, 200, "{path}: {}", page.body);
+    }
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The memory surfaces a token reaches: accept, propose, review, forget and
+/// undo, all against the same store the panel shows.
+#[test]
+fn an_admin_token_reads_and_writes_memory() {
+    let root = temp_root("token-memory");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    let v = bearer_op(port, &secret, r#"{"op":"memory"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(
+        v["memory"]["entries"]
+            .as_array()
+            .is_some_and(|e| e.is_empty()),
+        "{v}"
+    );
+
+    // Accept one fact now; it is listed and compiled.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"memory_remember","text":"the token remembers this fact"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(
+        v["reply"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("remembered ")),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"memory"}"#);
+    let entry = v["memory"]["entries"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|e| e["text"] == serde_json::json!("the token remembers this fact"))
+        })
+        .unwrap_or_else(|| panic!("the accepted entry in {v}"));
+    let entry_id = entry["id"].as_str().expect("the entry id").to_string();
+    assert!(
+        v["memory"]["compiled"]
+            .as_str()
+            .is_some_and(|c| c.contains("the token remembers this fact")),
+        "{v}"
+    );
+
+    // Propose one: it lands in the review inbox, not in the entries.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"memory_propose","text":"the token proposes this fact"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"memory"}"#);
+    let candidate = v["memory"]["candidates"]
+        .as_array()
+        .and_then(|c| {
+            c.iter()
+                .find(|c| c["text"] == serde_json::json!("the token proposes this fact"))
+        })
+        .unwrap_or_else(|| panic!("the candidate in {v}"));
+    let candidate_id = candidate["id"]
+        .as_str()
+        .expect("the candidate id")
+        .to_string();
+
+    // An unknown decision changes nothing; a rejection settles it.
+    let bad =
+        serde_json::json!({"op": "memory_candidate", "id": candidate_id, "decision": "maybe"});
+    let v = bearer_op(port, &secret, &bad.to_string());
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("nothing was changed")),
+        "{v}"
+    );
+    let reject = serde_json::json!({"op": "memory_candidate", "id": candidate_id, "decision": "n"});
+    let v = bearer_op(port, &secret, &reject.to_string());
+    assert_eq!(v["applied"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"memory"}"#);
+    assert!(
+        v["memory"]["candidates"]
+            .as_array()
+            .is_some_and(|c| c.is_empty()),
+        "{v}"
+    );
+
+    // Forgetting removes the entry; undoing the commit brings it back.
+    let forget = serde_json::json!({"op": "memory_forget", "id": entry_id});
+    let v = bearer_op(port, &secret, &forget.to_string());
+    assert_eq!(v["removed"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"memory"}"#);
+    assert!(
+        v["memory"]["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.is_empty()),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"memory_undo"}"#);
+    assert!(
+        v["reply"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("reverted: ")),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"memory"}"#);
+    assert!(
+        v["memory"]["entries"]
+            .as_array()
+            .is_some_and(|entries| entries
+                .iter()
+                .any(|e| e["text"] == serde_json::json!("the token remembers this fact"))),
+        "{v}"
+    );
+
+    // The panel's page renders the same entries.
+    let page = request(port, "GET", "/memory", Some(&cookie), "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains("the token remembers this fact"),
+        "{}",
+        page.body
+    );
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The credentials and extension surfaces a token reaches: provider keys and
+/// secrets (names only), MCP servers, the log tail and the skill library.
+#[test]
+fn an_admin_token_manages_credentials_and_extensions() {
+    let root = temp_root("token-ext");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // Names only: no value ever comes back.
+    let v = bearer_op(port, &secret, r#"{"op":"keys"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(v["keys"]["providers"].is_array(), "{v}");
+    assert!(v["keys"]["secrets"].is_array(), "{v}");
+    assert!(v["keys"]["model_key"]["state"].is_string(), "{v}");
+
+    // A secret round-trips; bad names are refused.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"keys_secret","name":"token-secret","value":"s3cret"}"#,
+    );
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("secret token-secret set (0600)"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"keys"}"#);
+    assert!(
+        v["keys"]["secrets"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|n| n == "token-secret")),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"keys_secret_rm","name":"token-secret"}"#,
+    );
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("secret token-secret removed"),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"keys_secret","name":"..","value":"x"}"#,
+    );
+    assert_eq!(v["error"], serde_json::json!("bad secret name"), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"keys_provider","name":"bad-name","value":"x"}"#,
+    );
+    assert_eq!(
+        v["error"],
+        serde_json::json!("bad key name (A-Z, 0-9, _)"),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"keys_provider","name":"TOKEN_TEST_KEY","value":"abc"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"keys"}"#);
+    assert!(
+        v["keys"]["providers"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|n| n == "TOKEN_TEST_KEY")),
+        "{v}"
+    );
+
+    // An MCP server round-trips through the config.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"mcp_add","name":"token-mcp","kind":"stdio","command":"cat","env":"K=V"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"extensions"}"#);
+    assert!(
+        v["extensions"]["mcp"].as_array().is_some_and(|m| m
+            .iter()
+            .any(|m| m["name"] == "token-mcp" && m["transport"] == "stdio")),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"mcp_rm","name":"token-mcp"}"#);
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("MCP server token-mcp removed"),
+        "{v}"
+    );
+
+    // The log tail and the skill library.
+    let v = bearer_op(port, &secret, r#"{"op":"logs"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(
+        v["logs"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("daemon.log")),
+        "{v}"
+    );
+    assert!(v["logs"]["tail"].is_string(), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"skills"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert_eq!(v["skills"]["roles"][0], serde_json::json!("admin"), "{v}");
+    assert!(v["skills"]["rows"].is_array(), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"skill_toggle","name":"nope","role":"ghost","enable":"1"}"#,
+    );
+    assert_eq!(v["error"], serde_json::json!("unknown role"), "{v}");
+
+    // The baseline writes and clears through the config.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"tools_disable","specs":"web,debug"}"#,
+    );
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("tools.disable has 2 spec(s)"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"tools_disable","specs":""}"#);
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("tools.disable has 0 spec(s)"),
+        "{v}"
+    );
+
+    // The panel's pages render the same tables.
+    for (path, marker) in [
+        ("/keys", "Keys &amp; secrets"),
+        ("/extensions", "MCP servers"),
+        ("/logs", "line(s)"),
+        ("/skills", "Skills"),
+    ] {
+        let page = request(port, "GET", path, Some(&cookie), "");
+        assert_eq!(page.status, 200, "{path}: {}", page.body);
+        assert!(page.body.contains(marker), "{path}: {}", page.body);
+    }
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The authority surfaces a token reaches: scope grants, config roles and
+/// linked identities.
+#[test]
+fn an_admin_token_manages_grants_roles_and_identities() {
+    let root = temp_root("token-auth");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // A grant round-trips.
+    let v = bearer_op(port, &secret, r#"{"op":"grants"}"#);
+    assert!(v["grants"].as_array().is_some_and(|g| g.is_empty()), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"grant_add","scope":"http:get:example.com"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"grants"}"#);
+    assert_eq!(
+        v["grants"],
+        serde_json::json!(["http:get:example.com"]),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"grant_rm","scope":"http:get:example.com"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"grants"}"#);
+    assert!(v["grants"].as_array().is_some_and(|g| g.is_empty()), "{v}");
+
+    // A blank draft, then a role created from it.
+    let v = bearer_op(port, &secret, r#"{"op":"role_edit"}"#);
+    assert_eq!(v["role"]["editing"], serde_json::json!(false), "{v}");
+    assert!(
+        v["role"]["modes"].as_array().is_some_and(|m| !m.is_empty()),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"role_save","name":"tokenrole","mode":"readonly","allow":"read","commands":"status"}"#,
+    );
+    assert!(
+        v["reply"]
+            .as_str()
+            .is_some_and(|r| r.contains("role tokenrole saved")),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"profiles"}"#);
+    let role = v["profiles"]["roles"]
+        .as_array()
+        .and_then(|roles| roles.iter().find(|r| r["name"] == "tokenrole"))
+        .unwrap_or_else(|| panic!("the role in {v}"));
+    assert_eq!(role["mode"], serde_json::json!("readonly"), "{v}");
+    assert_eq!(role["allow"], serde_json::json!(["read"]), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"role_edit","name":"tokenrole"}"#);
+    assert_eq!(v["role"]["editing"], serde_json::json!(true), "{v}");
+    assert_eq!(v["role"]["allow"], serde_json::json!(["read"]), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"role_save","original":"tokenrole","name":"tokenrole2"}"#,
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("renaming a role is not supported")),
+        "{v}"
+    );
+
+    // An identity links, changes role and unlinks; bad targets are refused.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"identity_link","channel":"telegram","address":"12345","role":"member"}"#,
+    );
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("linked telegram:12345 as role member"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"profiles"}"#);
+    assert!(
+        v["profiles"]["identities"].as_array().is_some_and(|ids| ids
+            .iter()
+            .any(|i| i["channel"] == "telegram" && i["address"] == "12345")),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"identity_role","channel":"telegram","address":"12345","role":"admin"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"identity_link","channel":"telegram","address":"999","role":"ghost"}"#,
+    );
+    assert_eq!(
+        v["error"],
+        serde_json::json!("role is not defined in the config"),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"identity_unlink","channel":"web","address":"operator"}"#,
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("panel login")),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"identity_unlink","channel":"telegram","address":"12345"}"#,
+    );
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("unlinked telegram:12345"),
+        "{v}"
+    );
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"identity_unlink","channel":"telegram","address":"12345"}"#,
+    );
+    assert_eq!(v["error"], serde_json::json!("no such identity"), "{v}");
+
+    // The role deletes once nothing references it.
+    let v = bearer_op(port, &secret, r#"{"op":"role_delete","name":"tokenrole"}"#);
+    assert_eq!(
+        v["reply"],
+        serde_json::json!("role tokenrole deleted"),
+        "{v}"
+    );
+    let v = bearer_op(port, &secret, r#"{"op":"profiles"}"#);
+    assert!(
+        v["profiles"]["roles"]
+            .as_array()
+            .is_some_and(|roles| roles.iter().all(|r| r["name"] != "tokenrole")),
+        "{v}"
+    );
+
+    // The panel's pages render the same tables.
+    for (path, marker) in [
+        ("/profiles", "linked identities"),
+        ("/grants", "scope grants"),
+    ] {
+        let page = request(port, "GET", path, Some(&cookie), "");
+        assert_eq!(page.status, 200, "{path}: {}", page.body);
+        assert!(page.body.contains(marker), "{path}: {}", page.body);
+    }
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}

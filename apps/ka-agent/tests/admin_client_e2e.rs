@@ -239,6 +239,16 @@ fn a_client_that_is_not_ka_agent_attaches_speaks_and_resumes() {
         said["reply"].as_str().is_some_and(|r| r.contains("queue")),
         "a router command answers here too: {said}"
     );
+    // The accounts operations answer here too: one dispatcher, every
+    // transport.
+    let accounts = request(&daemon, &json!({"op": "users"}));
+    assert_eq!(accounts["ok"], true, "{accounts}");
+    assert!(
+        accounts["report"]["users"]
+            .as_array()
+            .is_some_and(|u| !u.is_empty()),
+        "{accounts}"
+    );
     assert_eq!(
         request(&daemon, &json!({"op": "no such op"})),
         json!({"error": "unknown op"})

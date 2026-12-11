@@ -1017,7 +1017,6 @@ async fn route(
         return Response::forbidden("missing X-Ka-Agent header");
     }
     let role = principal.role.clone();
-    let source = principal.source.clone();
     if req.path == "/logout" {
         if req.method != "POST" {
             return Response::not_found();
@@ -1059,167 +1058,133 @@ async fn route(
         };
     }
     let who = principal.as_core();
+    // The pages act through the same operations a client reaches at
+    // `/v1/op`: one context for the request, carrying the session's user
+    // and source.
+    let page = page_ctx(runtime, store, bus, &principal);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => pages::chat_page_user(runtime, &who),
-        ("GET", "/status") => pages::status(runtime, &who),
-        ("GET", "/users") => {
-            pages_accounts::users(runtime, store, req.query.get("msg").map(String::as_str))
-        }
-        ("POST", "/users/save") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_save(runtime, store, &req.body)
-        }
-        ("POST", "/users/invite") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_invite(store, &req.body)
-        }
-        ("POST", "/users/disable") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_state(store, &req.body, true)
-        }
-        ("POST", "/users/enable") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_state(store, &req.body, false)
-        }
-        ("POST", "/users/reset") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_reset(store, &req.body)
-        }
-        ("POST", "/users/export") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_export(runtime, &req.body)
-        }
-        ("POST", "/users/purge") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::users_purge(runtime, &req.body)
-        }
-        ("GET", "/agents") => pages_accounts::agents(store, &who),
-        ("POST", "/agents/create") => pages_accounts::agents_create(store, &req.body, &who),
-        ("POST", "/agents/save") => pages_accounts::agents_save(store, &req.body, &who),
-        ("POST", "/agents/rm") => pages_accounts::agents_rm(store, &req.body, &who),
-        ("GET", "/groups") => pages_accounts::groups(store),
-        ("POST", "/groups/save") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::groups_save(store, &req.body)
-        }
-        ("POST", "/groups/delete") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::groups_delete(store, &req.body)
-        }
-        ("GET", "/kb") => pages_accounts::kb_page(runtime, store),
-        ("POST", "/kb/create") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::kb_create(store, &req.body, &who)
-        }
-        ("POST", "/kb/access") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::kb_access(store, &req.body)
-        }
-        ("POST", "/kb/rm") => {
-            let _body = String::from_utf8_lossy(&req.body).into_owned();
-            pages_accounts::kb_rm(store, &req.body)
-        }
+        ("GET", "/status") => pages::status(&page),
+        ("GET", "/users") => pages_accounts::users(&page, req.query.get("msg").map(String::as_str)),
+        ("POST", "/users/save") => pages_accounts::users_save(&page, &req.body),
+        ("POST", "/users/invite") => pages_accounts::users_invite(&page, &req.body),
+        ("POST", "/users/disable") => pages_accounts::users_state(&page, &req.body, true),
+        ("POST", "/users/enable") => pages_accounts::users_state(&page, &req.body, false),
+        ("POST", "/users/reset") => pages_accounts::users_reset(&page, &req.body),
+        ("POST", "/users/export") => pages_accounts::users_export(&page, &req.body),
+        ("POST", "/users/purge") => pages_accounts::users_purge(&page, &req.body),
+        ("GET", "/agents") => pages_accounts::agents(&page),
+        ("POST", "/agents/create") => pages_accounts::agents_create(&page, &req.body),
+        ("POST", "/agents/save") => pages_accounts::agents_save(&page, &req.body),
+        ("POST", "/agents/rm") => pages_accounts::agents_rm(&page, &req.body),
+        ("GET", "/groups") => pages_accounts::groups(&page),
+        ("POST", "/groups/save") => pages_accounts::groups_save(&page, &req.body),
+        ("POST", "/groups/delete") => pages_accounts::groups_delete(&page, &req.body),
+        ("GET", "/kb") => pages_accounts::kb_page(&page),
+        ("POST", "/kb/create") => pages_accounts::kb_create(&page, &req.body),
+        ("POST", "/kb/access") => pages_accounts::kb_access(&page, &req.body),
+        ("POST", "/kb/rm") => pages_accounts::kb_rm(&page, &req.body),
         ("POST", p) if p.starts_with("/kb/") && p.ends_with("/docs") => {
             let name = p
                 .trim_start_matches("/kb/")
                 .trim_end_matches("/docs")
                 .to_string();
             pages_accounts::kb_upload(
-                store,
+                &page,
                 &url_decode(&name),
                 &req.body,
                 req.headers_get("x-ka-filename"),
                 req.headers_get("x-ka-title"),
             )
         }
-        ("GET", "/profiles") => pages::profiles(runtime, store),
-        ("GET", "/roles/new") => pages::role_edit(runtime, None),
+        ("GET", "/profiles") => pages::profiles(&page),
+        ("GET", "/roles/new") => pages::role_edit(&page, None),
         ("GET", p) if p.starts_with("/roles/edit/") => {
             let name = p.strip_prefix("/roles/edit/").unwrap_or("");
-            pages::role_edit(runtime, Some(&url_decode(name)))
+            pages::role_edit(&page, Some(&url_decode(name)))
         }
         ("POST", "/roles/save") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::role_save(runtime, &body).await
+            pages::role_save(&page, &body).await
         }
         ("POST", "/roles/delete") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::role_delete(runtime, &body).await
+            pages::role_delete(&page, &body).await
         }
         ("POST", "/tools/disable") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::tools_disable(runtime, &body).await
+            pages::tools_disable(&page, &body).await
         }
-        ("GET", "/models") => pages::models(runtime),
+        ("GET", "/models") => pages::models(&page),
         ("POST", "/models/set") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::models_set(runtime, &body).await
+            pages::models_set(&page, &body).await
         }
         ("POST", "/models/mode") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::models_mode(runtime, &body).await
+            pages::models_mode(&page, &body).await
         }
         ("POST", "/models/effort") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::models_effort(runtime, &body).await
+            pages::models_effort(&page, &body).await
         }
         ("POST", "/persona") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::persona_set(runtime, &body)
+            pages::persona_set(&page, &body)
         }
         ("GET", "/config") => pages::config_page(runtime),
-        ("GET", "/queue") => pages::queue(runtime, &who),
+        ("GET", "/queue") => pages::queue(&page),
         ("POST", "/queue/remove") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::queue_remove(runtime, &body, &who)
+            pages::queue_remove(&page, &body)
         }
-        ("POST", "/queue/clear") => pages::queue_clear(runtime, &who),
-        ("GET", "/grants") => pages::grants(runtime),
+        ("POST", "/queue/clear") => pages::queue_clear(&page),
+        ("GET", "/grants") => pages::grants(&page),
         ("POST", "/grants/add") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::grants_add(runtime, &body)
+            pages::grants_add(&page, &body)
         }
         ("POST", "/grants/rm") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::grants_rm(runtime, &body)
+            pages::grants_rm(&page, &body)
         }
-        ("GET", "/keys") => pages::keys(runtime),
+        ("GET", "/keys") => pages::keys(&page),
         ("POST", "/keys/provider") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::keys_provider(runtime, &body)
+            pages::keys_provider(&page, &body)
         }
         ("POST", "/keys/secret") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::keys_secret(runtime, &body)
+            pages::keys_secret(&page, &body)
         }
-        ("GET", "/extensions") => pages::extensions(runtime),
+        ("GET", "/extensions") => pages::extensions(&page),
         ("POST", "/mcp/add") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::mcp_add(runtime, &body).await
+            pages::mcp_add(&page, &body).await
         }
         ("POST", "/mcp/rm") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::mcp_rm(runtime, &body).await
+            pages::mcp_rm(&page, &body).await
         }
         ("GET", "/doctor") => pages::doctor(runtime).await,
         ("POST", "/backup") => pages::backup_now(runtime).await,
         ("POST", "/doctor/fix") => pages::doctor_fix(runtime).await,
         ("POST", "/keys/secret/rm") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::keys_secret_rm(runtime, &body)
+            pages::keys_secret_rm(&page, &body)
         }
-        ("GET", "/logs") => pages::logs(runtime),
+        ("GET", "/logs") => pages::logs(&page),
         ("POST", "/identities/link") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::identity_link(runtime, &body)
+            pages::identity_link(&page, &body)
         }
         ("POST", "/identities/unlink") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::identity_unlink(runtime, &body)
+            pages::identity_unlink(&page, &body)
         }
         ("POST", "/identities/role") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::identity_role(runtime, store, &body)
+            pages::identity_role(&page, &body)
         }
         ("POST", "/profiles/create") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
@@ -1238,46 +1203,46 @@ async fn route(
         }
         ("POST", "/settings") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::settings_apply(runtime, &body).await
+            pages::settings_apply(&page, &body).await
         }
-        ("GET", "/tasks") => pages::tasks(runtime, &who),
+        ("GET", "/tasks") => pages::tasks(&page),
         ("POST", "/tasks/add") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::tasks_add(runtime, &body).await
+            pages::tasks_add(&page, &body).await
         }
         ("POST", "/tasks/calendar") => {
             let body = String::from_utf8_lossy(&req.body).into_owned();
-            pages::tasks_calendar(runtime, &body).await
+            pages::tasks_calendar(&page, &body).await
         }
         ("POST", "/tasks/cron") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::tasks_cron(runtime, &body)
+            pages::tasks_cron(&page, &body)
         }
         ("POST", "/tasks/cancel") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::tasks_cancel(runtime, &body).await
+            pages::tasks_cancel(&page, &body)
         }
         ("POST", "/tasks/snooze") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::tasks_snooze(runtime, &body)
+            pages::tasks_snooze(&page, &body)
         }
         ("POST", "/tasks/webhook") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::tasks_webhook(runtime, &who, &body)
+            pages::tasks_webhook(&page, &body)
         }
         ("POST", "/tasks/trigger") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::tasks_trigger(runtime, &body)
+            pages::tasks_trigger(&page, &body)
         }
-        ("GET", "/skills") => pages::skills(runtime),
+        ("GET", "/skills") => pages::skills(&page),
         ("POST", "/skills/toggle") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::skills_toggle(runtime, &body)
+            pages::skills_toggle(&page, &body)
         }
         ("GET", "/contacts") => pages::contacts(runtime, store),
         ("POST", "/memory/forget") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::memory_forget(runtime, &body).await
+            pages::memory_forget(&page, &body)
         }
         ("GET", "/history") => {
             pages::history(runtime, req.query.get("q").map(String::as_str), &who)
@@ -1286,30 +1251,30 @@ async fn route(
             let turn_id = p.strip_prefix("/history/show/").unwrap_or("");
             pages::history_show(runtime, store, turn_id, &who)
         }
-        ("GET", "/memory") => pages::memory(runtime, &who),
+        ("GET", "/memory") => pages::memory(&page),
         ("POST", "/memory/remember") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::memory_remember(runtime, &body, &who)
+            pages::memory_remember(&page, &body)
         }
-        ("POST", "/memory/undo") => pages::memory_undo(runtime, &who),
+        ("POST", "/memory/undo") => pages::memory_undo(&page),
         ("POST", "/memory/edit") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::memory_edit(runtime, &body, &who)
+            pages::memory_edit(&page, &body)
         }
         ("POST", "/memory/candidate") => {
             let body = String::from_utf8_lossy(&req.body);
-            pages::memory_candidate(runtime, &body, &who)
+            pages::memory_candidate(&page, &body)
         }
-        ("GET", "/approvals") => pages::approvals(runtime, store, &who),
+        ("GET", "/approvals") => pages::approvals(&page),
         ("POST", "/approvals/decide") => {
             let body = String::from_utf8_lossy(&req.body);
             let wants_json = req
                 .headers_get("accept")
                 .is_some_and(|a| a.contains("application/json"));
             if wants_json {
-                pages::approvals_decide_json(runtime, &body, &source).await
+                pages::approvals_decide_json(&page, &body).await
             } else {
-                pages::approvals_decide(runtime, &body, &source).await
+                pages::approvals_decide(&page, &body).await
             }
         }
         ("GET", "/audit") => pages::audit(runtime, store),
@@ -1610,6 +1575,21 @@ async fn api_route(
     Response::base(200, "application/json", reply.to_string())
 }
 
+/// The operation context a transport acts through: the session's user and
+/// source (`web:<user>`), the runtime it reads, the store it writes and the
+/// bus its actions may reach. The panel's pages run the same
+/// `ka_agent_channels::ops` functions a client reaches at `/v1/op`.
+fn page_ctx(
+    runtime: &Runtime,
+    store: &Arc<Store>,
+    bus: &Arc<EventBus>,
+    principal: &Principal,
+) -> ka_agent_channels::ops::OpCtx {
+    ka_agent_channels::ops::OpCtx::new(runtime.clone(), Arc::clone(store), Arc::clone(bus))
+        .with_source(principal.source.clone())
+        .with_actor(principal.as_core())
+}
+
 /// `POST /op`: one operator operation (`docs/contract/admin-socket.md`),
 /// with the request and reply JSON the local endpoint speaks. The route sits
 /// behind the session and `X-Ka-Agent`. Every session asks for its own
@@ -1626,7 +1606,77 @@ async fn op_route(
     /// What a chat-only session may ask.
     const CHAT: &[&str] = &["status", "say", "history"];
     /// What an admin session asks on top.
-    const ADMIN: &[&str] = &["command"];
+    const ADMIN: &[&str] = &[
+        "command",
+        "users",
+        "groups",
+        "user_invite",
+        "user_edit",
+        "user_disable",
+        "user_enable",
+        "user_reset",
+        "user_export",
+        "user_purge",
+        "group_save",
+        "group_delete",
+        "knowledge",
+        "kb_create",
+        "kb_access",
+        "kb_remove",
+        "kb_put",
+        "agents",
+        "agent_create",
+        "agent_save",
+        "agent_delete",
+        "config",
+        "config_set",
+        "status_view",
+        "model",
+        "model_set",
+        "model_mode",
+        "model_effort",
+        "persona_set",
+        "queue",
+        "queue_remove",
+        "queue_clear",
+        "tasks",
+        "task_add",
+        "task_webhook",
+        "task_trigger",
+        "task_cron",
+        "task_cancel",
+        "task_snooze",
+        "task_calendar",
+        "approvals",
+        "approval_decide",
+        "memory",
+        "memory_remember",
+        "memory_undo",
+        "memory_propose",
+        "memory_forget",
+        "memory_candidate",
+        "keys",
+        "keys_provider",
+        "keys_secret",
+        "keys_secret_rm",
+        "mcp_add",
+        "mcp_rm",
+        "extensions",
+        "logs",
+        "skills",
+        "skill_toggle",
+        "tools_disable",
+        "grants",
+        "grant_add",
+        "grant_rm",
+        "profiles",
+        "role_edit",
+        "role_save",
+        "role_delete",
+        "identity_link",
+        "identity_unlink",
+        "identity_role",
+    ];
     if req.body.len() > 64 * 1024 {
         return api_json(413, "body over 64 KiB");
     }
@@ -1639,10 +1689,7 @@ async fn op_route(
     if !served {
         return api_json(404, "unknown op");
     }
-    let ctx =
-        ka_agent_channels::ops::OpCtx::new(runtime.clone(), Arc::clone(store), Arc::clone(bus))
-            .with_source(principal.source.clone())
-            .with_actor(principal.as_core());
+    let ctx = page_ctx(runtime, store, bus, principal);
     let reply = ka_agent_channels::ops::run(&ctx, &op).await;
     Response::base(200, "application/json", reply.to_string())
 }
