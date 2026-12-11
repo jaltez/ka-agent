@@ -12,6 +12,7 @@ mod config_cli;
 mod cron_cli;
 mod daemon;
 mod dashboard;
+mod desktop;
 mod doctor;
 mod grant;
 mod guard;
@@ -450,6 +451,12 @@ fn main() -> std::process::ExitCode {
         Command::Dashboard { config, no_open } => {
             dashboard::dashboard(config_path(&config), no_open)
         }
+        Command::Desktop {
+            config,
+            url,
+            browser,
+            print,
+        } => desktop::desktop(config_path(&config), url, browser, print),
         Command::Doctor {
             config,
             online,

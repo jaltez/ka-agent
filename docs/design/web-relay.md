@@ -39,8 +39,12 @@ Three ways in, one protocol:
 
 - **One operation set.** `ka_agent_channels::ops` is the only implementation:
   the local endpoint, the panel's `/op` and a program's `/v1/op` run the same
-  `status`, `say`, `history` and — for an admin — `command`.
-  `admin-socket.md` is the contract.
+  operations — the chat three (`status`, `say`, `history`) for every session,
+  and, for an admin, the accounts and resources sets, config, models,
+  queue/tasks/approvals, memory, keys/extensions/skills, grants/roles/
+  identities and the read views (`history_view`, `usage`, `audit`,
+  `intents`, `contacts`, `badges`). `admin-socket.md` is the contract; the
+  panel's pages render from the same functions.
 - **Identity is the account** (ADR-0004). The cookie and the token resolve to
   the same `users` row, and the role is re-derived per request, so a demotion
   applies to the next call. A session speaks as `web:<user>`; a token as

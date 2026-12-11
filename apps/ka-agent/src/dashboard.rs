@@ -17,12 +17,32 @@ fn fail(msg: &str) -> std::process::ExitCode {
 /// The daemon is the source of truth: it publishes `web.url` when the UI
 /// bound, so no config read is needed here.
 pub fn dashboard(config: PathBuf, no_open: bool) -> std::process::ExitCode {
+    let link = match login_link(&config) {
+        Ok(link) => link,
+        Err(msg) => return fail(&msg),
+    };
+    println!("open: {link}");
+    if no_open {
+        return std::process::ExitCode::SUCCESS;
+    }
+    if !open_browser(&link) {
+        println!(
+            "(couldn't launch a browser — paste the URL above; on WSL set BROWSER or use wslview)"
+        );
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+/// Resolve the one-shot login link the panel accepts, with one text per
+/// reason it cannot be minted. Shared with `desktop`, so the app window
+/// and the browser tab open the same URL from the same state.
+pub(crate) fn login_link(config: &std::path::Path) -> Result<String, String> {
     let paths = Paths::new(Paths::default_root());
     if !admin::is_running(&paths) {
-        return fail("start Ka Agent first: ka-agent service install (or ka-agent run)");
+        return Err("start Ka Agent first: ka-agent service install (or ka-agent run)".into());
     }
     let Ok(store) = ka_agent_store::Store::open(&paths.state_db()) else {
-        return fail("cannot open the state store");
+        return Err("cannot open the state store".into());
     };
     let url = match store.meta_get("web.url").ok().flatten() {
         Some(u) if !u.is_empty() => u,
@@ -30,39 +50,25 @@ pub fn dashboard(config: PathBuf, no_open: bool) -> std::process::ExitCode {
             // The daemon only publishes `web.url` when the listener bound:
             // with web enabled in the config, a missing URL means the
             // bind failed (port busy), not that the UI is off.
-            let enabled = DaemonConfig::load(&config)
+            let enabled = DaemonConfig::load(config)
                 .map(|c| c.web.enabled)
                 .unwrap_or(true);
             return if enabled {
-                fail(
+                Err(
                     "the web UI failed to start (port busy?) — try `ka-agent config set web.port <n>`, \
-                     then `ka-agent restart`; details: `ka-agent logs`",
+                     then `ka-agent restart`; details: `ka-agent logs`"
+                        .into(),
                 )
             } else {
-                fail("the web UI is off — ka-agent config set web.enabled true")
+                Err("the web UI is off — ka-agent config set web.enabled true".into())
             };
         }
     };
-    match ka_agent_web::issue_auth_url_at(&store, &url_base(&url)) {
-        Ok(link) => {
-            println!("open: {link}");
-            if no_open {
-                return std::process::ExitCode::SUCCESS;
-            }
-            let opened = open_browser(&link);
-            if !opened {
-                println!(
-                    "(couldn't launch a browser — paste the URL above; on WSL set BROWSER or use wslview)"
-                );
-            }
-            std::process::ExitCode::SUCCESS
-        }
-        Err(e) => fail(&e.to_string()),
-    }
+    ka_agent_web::issue_auth_url_at(&store, &url_base(&url)).map_err(|e| e.to_string())
 }
 
 /// `scheme://authority` of a published URL (path/query dropped).
-fn url_base(url: &str) -> String {
+pub(crate) fn url_base(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
             let authority = rest.split('/').next().unwrap_or(rest);
@@ -75,7 +81,7 @@ fn url_base(url: &str) -> String {
 /// Launch `url` in the operator's browser. Returns whether a launcher was
 /// started; every child writes to /dev/null, so a broken helper (WSL's
 /// `wslview` shims, a headless `xdg-open`) cannot spam the terminal.
-fn open_browser(url: &str) -> bool {
+pub(crate) fn open_browser(url: &str) -> bool {
     // The standard escape hatch wins: BROWSER may carry arguments
     // (`firefox --new-tab`, an absolute path, a wrapper).
     if let Ok(browser) = std::env::var("BROWSER") {
@@ -141,7 +147,7 @@ fn launcher_candidates(url: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// WSL exposes the kernel string `microsoft` (or sets WSL_DISTRO_NAME).
-fn is_wsl() -> bool {
+pub(crate) fn is_wsl() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some()
         || std::fs::read_to_string("/proc/version")
             .map(|v| v.to_ascii_lowercase().contains("microsoft"))
@@ -151,7 +157,7 @@ fn is_wsl() -> bool {
 /// Spawn one launcher with every stream detached. An absolute path must
 /// exist (a missing `/mnt/c/...` is common off-Windows); a bare name is
 /// resolved through PATH by the OS.
-fn try_spawn(bin: &str, args: &[&str]) -> bool {
+pub(crate) fn try_spawn(bin: &str, args: &[&str]) -> bool {
     let p = std::path::Path::new(bin);
     if p.is_absolute() && !p.exists() {
         return false;

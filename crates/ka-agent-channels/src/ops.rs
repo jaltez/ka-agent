@@ -485,6 +485,30 @@ pub async fn run(ctx: &OpCtx, req: &Value) -> Value {
             Ok(()) => json!({"ok": true}),
             Err(e) => json!({"error": e}),
         },
+        // The panel's read views, for a client that renders them without
+        // the HTML (the `/history`, `/usage`, `/audit`, `/intents` and
+        // `/contacts` pages).
+        "history_view" => json!({
+            "ok": true,
+            "history": history_view(&ctx.runtime, &ctx.actor, req.get("q").and_then(|v| v.as_str())),
+        }),
+        "usage" => json!({"ok": true, "usage": usage(&ctx.runtime, &ctx.store)}),
+        "audit" => json!({"ok": true, "audit": audit(&ctx.runtime, &ctx.store)}),
+        "intents" => json!({"ok": true, "intents": intents(&ctx.store)}),
+        "contacts" => json!({"ok": true, "contacts": contacts(&ctx.runtime, &ctx.store)}),
+        // Live sidebar badges: absolute counts, so a client that also
+        // applies the event deltas cannot double-count.
+        "badges" => {
+            let chrome = chrome(&ctx.runtime);
+            json!({
+                "ok": true,
+                "badges": {
+                    "approvals": chrome.approvals,
+                    "review": chrome.review,
+                    "queued": chrome.queued,
+                },
+            })
+        }
         "tool_list" => tool_list(ctx, text("user")).await,
         "tool_call" => {
             let args = req.get("args").cloned().unwrap_or(Value::Null);

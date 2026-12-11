@@ -302,7 +302,8 @@ fn nav_page_sub(
             "<div class=\"layout\"><aside><div class=\"brand\">Ka Agent<span class=\"who\">{who}</span></div>\
              <button class=\"ghost themebtn\" id=\"theme-toggle\" type=\"button\">theme: system</button>\
              <form method=post action=/logout><button class=\"ghost\" type=\"submit\">sign out</button></form>{nav}</aside>\
-             <main><div class=\"pagehead\"><div><h1>{title}</h1>{sub}</div></div>{body}</main></div>"
+             <main><div class=\"pagehead\"><div><h1>{title}</h1>{sub}</div></div>{body}\
+             <script src=\"/static/admin.js\" defer></script></main></div>"
         ),
     ))
 }

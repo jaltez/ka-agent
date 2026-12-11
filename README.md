@@ -432,6 +432,7 @@ config):
 
 ```sh
 ka-agent dashboard            # prints + opens a one-shot login URL (10 min TTL)
+ka-agent desktop              # opens the panel as a desktop window (Chromium-family `--app` mode; `--print` shows the command)
 ```
 
 Chat with the agent live (streaming over SSE, tool/plan cards, file

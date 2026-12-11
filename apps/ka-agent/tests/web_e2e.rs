@@ -4849,3 +4849,87 @@ fn an_admin_token_manages_grants_roles_and_identities() {
     daemon.child.wait().ok();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The panel's read views a token reaches: history (recent or searched),
+/// usage, audit, intents, contacts and the live badge counts.
+#[test]
+fn an_admin_token_reads_the_panel_views() {
+    let root = temp_root("token-views");
+    let port = free_port();
+    let mut daemon = spawn_daemon_extra(
+        &root,
+        port,
+        "[[role]]\nname = \"member\"\nmode = \"readonly\"\nallow = [\"read\"]\n",
+    );
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+    let (_, secret) = mint_token(&daemon, "operator", "admin");
+
+    // An audited action, so `/audit` has a row to prove.
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"keys_secret","name":"viewsecret","value":"x"}"#,
+    );
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    let v = bearer_op(port, &secret, r#"{"op":"audit"}"#);
+    let row = v["audit"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["subject"] == "viewsecret"))
+        .unwrap_or_else(|| panic!("the audit row in {v}"));
+    assert_eq!(row["action"], serde_json::json!("secret.set"), "{v}");
+    assert!(row["seq"].is_string() && row["at"].is_string(), "{v}");
+
+    let v = bearer_op(port, &secret, r#"{"op":"usage"}"#);
+    assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+    assert!(
+        v["usage"]["rows"].is_array() && v["usage"]["users"].is_array(),
+        "{v}"
+    );
+    assert!(v["usage"]["today"].is_string(), "{v}");
+
+    let v = bearer_op(port, &secret, r#"{"op":"intents"}"#);
+    assert!(v["intents"].is_array(), "{v}");
+
+    let v = bearer_op(port, &secret, r#"{"op":"contacts"}"#);
+    assert!(
+        v["contacts"]["linked"].is_array() && v["contacts"]["strangers"].is_array(),
+        "{v}"
+    );
+
+    // No query: the recent turns; a query: the hits.
+    let v = bearer_op(port, &secret, r#"{"op":"history_view"}"#);
+    assert_eq!(v["history"]["query"], serde_json::Value::Null, "{v}");
+    assert!(v["history"]["recent"].is_array(), "{v}");
+    let v = bearer_op(
+        port,
+        &secret,
+        r#"{"op":"history_view","q":"nothing-matches"}"#,
+    );
+    assert_eq!(
+        v["history"]["query"],
+        serde_json::json!("nothing-matches"),
+        "{v}"
+    );
+    assert!(
+        v["history"]["hits"]
+            .as_array()
+            .is_some_and(|h| h.is_empty()),
+        "{v}"
+    );
+
+    let v = bearer_op(port, &secret, r#"{"op":"badges"}"#);
+    assert!(v["badges"]["approvals"].is_number(), "{v}");
+    assert!(v["badges"]["review"].is_number(), "{v}");
+    assert!(v["badges"]["queued"].is_number(), "{v}");
+
+    // The panel's read pages render the same data.
+    for path in ["/usage", "/audit", "/intents", "/contacts", "/history"] {
+        let page = request(port, "GET", path, Some(&cookie), "");
+        assert_eq!(page.status, 200, "{path}: {}", page.body);
+    }
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}

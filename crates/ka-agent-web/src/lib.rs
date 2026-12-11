@@ -915,6 +915,18 @@ async fn route(
             .push(("Cache-Control", "no-store".to_string()));
         return r;
     }
+    if req.path == "/static/admin.js" {
+        // The operator's pages only: badges and list refresh from the
+        // same event stream the chat reads.
+        let mut r = Response::base(
+            200,
+            "application/javascript",
+            include_str!("admin.js").to_string(),
+        );
+        r.extra_headers
+            .push(("Cache-Control", "no-store".to_string()));
+        return r;
+    }
     if req.path == "/manifest.webmanifest" {
         let mut r = Response::base(200, "application/manifest+json", MANIFEST.to_string());
         r.extra_headers
@@ -1676,6 +1688,12 @@ async fn op_route(
         "identity_link",
         "identity_unlink",
         "identity_role",
+        "history_view",
+        "usage",
+        "audit",
+        "intents",
+        "contacts",
+        "badges",
     ];
     if req.body.len() > 64 * 1024 {
         return api_json(413, "body over 64 KiB");

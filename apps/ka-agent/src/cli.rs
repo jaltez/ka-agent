@@ -311,6 +311,20 @@ pub(crate) enum Command {
         #[arg(long)]
         no_open: bool,
     },
+    /// Open the web panel in its own app window (no browser chrome).
+    Desktop {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Open this URL as-is instead of resolving the one-shot login link.
+        #[arg(long)]
+        url: Option<String>,
+        /// Browser program to launch in `--app` mode.
+        #[arg(long, value_name = "PROGRAM")]
+        browser: Option<String>,
+        /// Print the command line and exit without launching anything.
+        #[arg(long)]
+        print: bool,
+    },
     /// Check everything and say how to fix what isn't right.
     Doctor {
         #[arg(short, long)]

@@ -95,6 +95,12 @@ it stays open as a stream.
 | identity_link | `{"op":"identity_link","channel":"telegram","address":"12345","role":"member"}` | `{"ok":true,"reply":"linked telegram:12345 as role member"}`; `{"error":"role is not defined in the config"}`; `{"error":"... was already linked ..."}` |
 | identity_unlink | `{"op":"identity_unlink","channel":"telegram","address":"12345"}` - a `web:` identity is refused (it is an account's login) | `{"ok":true,"reply":"unlinked telegram:12345"}`; `{"error":"no such identity"}` |
 | identity_role | `{"op":"identity_role","channel":"telegram","address":"12345","role":"admin"}` | `{"ok":true}`; `{"error":"role \"...\" is not defined — add it to the config first"}` |
+| history_view | `{"op":"history_view","q":"deploy"}` - the `/history` page's view: the last turns when `q` is absent or empty, full-text hits otherwise | `{"ok":true,"history":{"query":null,"recent":[{"id","at","question","answer"}],"hits":[],"error":null}}` |
+| usage | `{"op":"usage"}` - the `/usage` page's data: the last 30 days bucketed by local day, user and model, the per-user totals and the profile cap | `{"ok":true,"usage":{"rows":[{"day","user","model","turns","tokens","cost"}],"users":[{"user","tokens","cost","quota_daily_usd"}],"cap_daily_usd":null,"today":"2026-12-11","today_cost":0.12}}` |
+| audit | `{"op":"audit"}` - the most recent audit records, newest first | `{"ok":true,"audit":[{"seq","at","actor","username","role","action","subject"}]}` |
+| intents | `{"op":"intents"}` - the most recent external-write intents | `{"ok":true,"intents":[{"id","tool","status","summary"}]}` |
+| contacts | `{"op":"contacts"}` - the linked channel identities and the recent strangers | `{"ok":true,"contacts":{"linked":[{"channel","address","role","via"}],"strangers":[{"channel","address","last","count"}]}}` |
+| badges | `{"op":"badges"}` - the live sidebar counts the admin pages show | `{"ok":true,"badges":{"approvals":1,"review":0,"queued":0}}` |
 | say | `{"op":"say","text":"…"}` — one line as typed on a chat, submitted as the context's source (`web:<user>` at the panel's `POST /op`): a router command answers this client, anything else is the model's to answer | `{"ok":true,"reply":"…"}` for a command (`""` when it is silent); `{"ok":true}` once the model has the message; `{"error":"say needs a text"}` for an empty line, `{"error":"…"}` when the turn could not start |
 | history | `{"op":"history","limit":20}` — the actor's last turns, oldest first: what a chat shows on arrival (`limit` defaults to 20, 100 at most) | `{"ok":true,"turns":[{"id","inbound","answer","created_ms","stop"}]}` |
 | notify | `{"op":"notify","text":"…"}` — a notice on every surface, no model turn (`ka-agent notify`) | `{"ok":true}`; `{"error":"notify needs a text"}` |
@@ -138,7 +144,12 @@ functions. The `/profiles`, `/roles/*`, `/identities/*` and `/grants`
 pages render from `ops::profiles`, `ops::role_edit` and `ops::grants` and
 act through `ops::role_save`, `ops::role_delete`, `ops::identity_link`,
 `ops::identity_unlink`, `ops::identity_role`, `ops::grant_add` and
-`ops::grant_rm`. The pages keep only the markup.
+`ops::grant_rm`. The `/history`, `/usage`, `/audit`, `/intents` and
+`/contacts` pages render from the same view functions as the
+`history_view`, `usage`, `audit`, `intents` and `contacts` operations.
+`doctor` and `backup` stay local: they run the installed binary, so they
+are not operations a remote client can trigger. The pages keep only the
+markup.
 
 ## Resuming
 
