@@ -306,14 +306,16 @@ fn turn_finished_hook_receives_the_envelope() {
     chat.expect("hooked", Duration::from_secs(60));
     chat.expect("turn done", Duration::from_secs(10));
     // The hook runs out of band; a loaded runner may starve the task for a
-    // while (a sibling test slept past 60s on a 2-core runner).
+    // while. Poll the content: the shell creates the redirect target before
+    // `cat` writes the envelope, so existence alone races the write.
+    let mut body = String::new();
     for _ in 0..900 {
-        if out.exists() {
+        body = std::fs::read_to_string(&out).unwrap_or_default();
+        if body.contains("\"ev\":\"turn_finished\"") {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let body = std::fs::read_to_string(&out).unwrap_or_default();
     if !body.contains("\"ev\":\"turn_finished\"") {
         let log = std::fs::read_to_string(root.join("chat.stderr")).unwrap_or_default();
         panic!(
