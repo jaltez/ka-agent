@@ -48,7 +48,7 @@ jobs:
         shell: bash
         run: |
           for T in ${{ matrix.targets }}; do
-            cargo build --release -p ka-agent --target "$T"
+            cargo build --release -p ka-agent --target "$T" --locked
             if [ "${{ matrix.zip }}" = "true" ]; then
               ( cd "target/$T/release" && 7z a -tzip "$GITHUB_WORKSPACE/ka-agent-$T.zip" ka-agent.exe >/dev/null )
               sha256sum "ka-agent-$T.zip" | tee "ka-agent-$T.zip.sha256"

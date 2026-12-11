@@ -18,7 +18,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Ka dependency boundary gate
         run: ./scripts/check-ka-deps.sh
@@ -31,9 +31,9 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --version
       - name: Build (the example plugin binary the tests install)
-        run: cargo build --workspace --quiet
+        run: cargo build --workspace --locked --quiet
       - name: Tests
-        run: cargo test --workspace --quiet
+        run: cargo test --workspace --locked --quiet
 
   ci-macos:
     runs-on: macos-14
@@ -48,14 +48,14 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Ka dependency boundary gate
         run: ./scripts/check-ka-deps.sh
 
       # bubblewrap is Linux-only: plugin e2e and /proc probes are gated out.
       - name: Tests
-        run: cargo test --workspace --quiet
+        run: cargo test --workspace --locked --quiet
 
   # Windows (plan 4.x): the whole workspace builds — the admin transport is
   # a named pipe there, the worker tree dies with taskkill /T, the service
@@ -75,6 +75,6 @@ jobs:
       # Library and binary targets only: the integration tests drive Unix
       # paths, signals and the admin socket, and stay on the Unix jobs.
       - name: Clippy
-        run: cargo clippy --workspace --lib --bins --target x86_64-pc-windows-msvc -- -D warnings
+        run: cargo clippy --workspace --lib --bins --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Build the binary for Windows
-        run: cargo build --release -p ka-agent --target x86_64-pc-windows-msvc
+        run: cargo build --release -p ka-agent --target x86_64-pc-windows-msvc --locked
