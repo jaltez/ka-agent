@@ -429,11 +429,11 @@ pub static KEYS: &[KeySpec] = &[
     },
     KeySpec {
         path: "ka.posture",
-        kind: Kind::Enum(&["standard", "minimal"]),
+        kind: Kind::Enum(&["standard", "minimal", "local"]),
         default: "unset (standard)",
         apply: Apply::Worker,
         web: true,
-        doc: "engine posture: standard (default) or minimal (core hands, meter, context hand, overflow-only compact)",
+        doc: "engine posture: standard (default), minimal (core hands, meter, context hand, overflow-only compact) or local (six coding hands, compact prompt, serial tools — for small local models)",
     },
     KeySpec {
         path: "ka.model_meter",

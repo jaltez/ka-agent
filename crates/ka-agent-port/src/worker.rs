@@ -885,6 +885,34 @@ mod tests {
         assert!(!hands.iter().any(|s| s == "tool:tool_search"));
     }
 
+    /// `posture = "local"` (ka 0.14: the six coding hands for 8B–32B
+    /// local models) narrows like `minimal` — no `mcp` in its allowlist
+    /// unless discovery is eager/lazy — and defaults discovery to `cli`:
+    /// the overlay keeps the `kagent` bridge alive there too.
+    #[test]
+    fn local_posture_keeps_the_bridge_admitted_too() {
+        let mut local = ka_engine::Config::parse_layer("posture = \"local\"\n", "test").unwrap();
+        assert!(local.effective_mcp_cli());
+        enforce_mcp_discovery(&mut local);
+        assert_eq!(
+            local.effective_mcp_discovery(),
+            ka_engine::config::McpDiscovery::Eager
+        );
+        assert!(
+            local.effective_features_allow().iter().any(|s| s == "mcp"),
+            "local posture keeps mcp hands admitted once discovery is eager"
+        );
+        // An operator's explicit `discovery = "cli"` is overridden the same way.
+        let mut forced = ka_engine::Config::parse_layer(
+            "posture = \"local\"\n[tools.mcp]\ndiscovery = \"cli\"\n",
+            "test",
+        )
+        .unwrap();
+        assert!(forced.effective_mcp_cli());
+        enforce_mcp_discovery(&mut forced);
+        assert!(!forced.effective_mcp_cli());
+    }
+
     /// Under `posture = "minimal"` (or an explicit `discovery = "cli"`),
     /// the worker overlay pins `eager`/`lazy` so the in-process `kagent`
     /// MCP bridge spawns and stays admitted by the posture allowlist.

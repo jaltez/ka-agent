@@ -245,7 +245,7 @@
         },
         "model_edit": {
           "default": null,
-          "description": "Expose the engine's append-only `context` hand (`inspect` / `drop` /\n`replace`, tool-pair safe, user messages untouched, automatic\nrollback on provider rejection). Unset follows the posture (`false`\nin `standard`, `true` in `minimal`).",
+          "description": "Expose the engine's append-only `context` hand (`inspect` / `drop` /\n`replace`, tool-pair safe, user messages untouched, automatic\nrollback on provider rejection). Unset follows the posture (`true`\nin `minimal`, `false` in `standard` and `local` — `local` does not\noffer the hand at all).",
           "type": [
             "boolean",
             "null"
@@ -253,7 +253,7 @@
         },
         "model_meter": {
           "default": null,
-          "description": "Append a wire-only one-line resource meter (`[ka] step N | ctx …`)\nto model-facing step boundaries (never persisted into the strand).\nUnset follows the posture (`false` in `standard`, `true` in `minimal`).",
+          "description": "Append a wire-only one-line resource meter (`[ka] step N | ctx …`)\nto model-facing step boundaries (never persisted into the strand).\nUnset follows the posture (`false` in `standard`, `true` in\n`minimal` and `local`).",
           "type": [
             "boolean",
             "null"
@@ -261,7 +261,7 @@
         },
         "posture": {
           "default": null,
-          "description": "Engine scaffolding posture: `standard` (default) or `minimal` (lean\ncore hands, wire-only resource meter, append-only `context` hand,\noverflow-only compaction, zero auto-pokes). Unset keeps `standard`\n(or what `engine_layer` sets).",
+          "description": "Engine scaffolding posture: `standard` (default), `minimal` (lean\ncore hands, wire-only resource meter, append-only `context` hand,\noverflow-only compaction, zero auto-pokes) or `local` (ka 0.14: the\nsix coding hands, compact system prompt, serial tool calls, 75%\nauto-compaction — for 8B–32B local models). Unset keeps `standard`\n(or what `engine_layer` sets).",
           "type": [
             "string",
             "null"

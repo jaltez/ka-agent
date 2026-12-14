@@ -306,11 +306,14 @@ pub fn doctor(
         match &cfg.search {
             Some(s) if has(&s.key_env()) => {
                 rep.ok(format!("web search {} (key set)", s.provider));
-                if cfg.ka.posture.as_deref() == Some("minimal") {
-                    rep.warn(
-                        "ka.posture = \"minimal\" narrows tools to core hands + MCP, hiding \
+                // Both narrow postures hide `web_search` with every other
+                // hand outside their core list.
+                if matches!(cfg.ka.posture.as_deref(), Some("minimal" | "local")) {
+                    rep.warn(&format!(
+                        "ka.posture = \"{}\" narrows tools to core hands + MCP, hiding \
                          web_search unless `[features] allow` in ka.engine_layer lists it",
-                    );
+                        cfg.ka.posture.as_deref().unwrap_or_default()
+                    ));
                 }
             }
             Some(s) => rep.fail(format!(

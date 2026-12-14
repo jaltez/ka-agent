@@ -85,19 +85,23 @@ pub struct Ka {
     /// Optional ka engine layer (ka's own strict `ka.toml` format), validated
     /// with `Config::parse_layer` by the worker.
     pub engine_layer: Option<PathBuf>,
-    /// Engine scaffolding posture: `standard` (default) or `minimal` (lean
+    /// Engine scaffolding posture: `standard` (default), `minimal` (lean
     /// core hands, wire-only resource meter, append-only `context` hand,
-    /// overflow-only compaction, zero auto-pokes). Unset keeps `standard`
+    /// overflow-only compaction, zero auto-pokes) or `local` (ka 0.14: the
+    /// six coding hands, compact system prompt, serial tool calls, 75%
+    /// auto-compaction — for 8B–32B local models). Unset keeps `standard`
     /// (or what `engine_layer` sets).
     pub posture: Option<String>,
     /// Append a wire-only one-line resource meter (`[ka] step N | ctx …`)
     /// to model-facing step boundaries (never persisted into the strand).
-    /// Unset follows the posture (`false` in `standard`, `true` in `minimal`).
+    /// Unset follows the posture (`false` in `standard`, `true` in
+    /// `minimal` and `local`).
     pub model_meter: Option<bool>,
     /// Expose the engine's append-only `context` hand (`inspect` / `drop` /
     /// `replace`, tool-pair safe, user messages untouched, automatic
-    /// rollback on provider rejection). Unset follows the posture (`false`
-    /// in `standard`, `true` in `minimal`).
+    /// rollback on provider rejection). Unset follows the posture (`true`
+    /// in `minimal`, `false` in `standard` and `local` — `local` does not
+    /// offer the hand at all).
     pub model_edit: Option<bool>,
     /// Engine `/undo` snapshot backend: `files` (per-file `edit`/`write`
     /// journal, default) or `git` (private-repo whole-tree snapshots per
@@ -1216,10 +1220,10 @@ impl DaemonConfig {
             return Err(Error::Validate(unknown_mode(&self.mode)));
         }
         if let Some(posture) = &self.ka.posture
-            && !matches!(posture.as_str(), "standard" | "minimal")
+            && !matches!(posture.as_str(), "standard" | "minimal" | "local")
         {
             return Err(Error::Validate(format!(
-                "unknown ka.posture {posture:?} (standard | minimal)"
+                "unknown ka.posture {posture:?} (standard | minimal | local)"
             )));
         }
         if let Some(snapshots) = &self.ka.snapshots
@@ -2700,7 +2704,7 @@ digest_time = "07:30"
     fn ka_engine_knobs_are_validated() {
         let mut cfg = DaemonConfig::default();
         assert!(cfg.validate().is_ok());
-        for ok in ["standard", "minimal"] {
+        for ok in ["standard", "minimal", "local"] {
             cfg.ka.posture = Some(ok.into());
             assert!(cfg.validate().is_ok(), "{ok}");
         }
