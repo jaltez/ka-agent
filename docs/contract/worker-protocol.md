@@ -62,9 +62,13 @@ Field notes:
 - Security overlay (always applied after the layer, always wins): `mode`
   from `Open.mode` (else `ask`); `[tools.bash] background_after_ms = 0`;
   `[features] disable` gains `tool:remember`, `tool:cron`, `tool:monitor`,
-  `tool:team`, `tool:checkpoint` and `tool:generate_image` (an entry the
-  layer already carries is not repeated); the `__guard` hooks; the
-  `kagent` MCP bridge (`mcp-bridge.md`). A `[permissions] profile`
+  `tool:jobs`, `tool:team`, `tool:checkpoint`, `tool:generate_image` and
+  `tool:external_agent` (an entry the layer already carries is not
+  repeated); the `__guard` hooks, which cover `bash`, `write`, `edit`,
+  `read`, `grep` and `code_map`; the `kagent` MCP bridge
+  (`mcp-bridge.md`). The layer is merged with
+  `Config::overlay_checked`, so a config that is valid per layer but not
+  merged refuses the open. A `[permissions] profile`
   activation in the layer refuses the open at composition time
   (`ka-agent-port/src/engine_layer.rs`).
 

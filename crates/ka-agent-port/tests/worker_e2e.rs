@@ -559,7 +559,8 @@ async fn policy_reassert_after_replay() {
 }
 
 /// 8. The security overlay on a real engine: the inventory carries
-///    `tool_search` and none of the hands the worker disables.
+///    `tool_search` and none of the hands the worker disables — not even
+///    ka 0.14's `external_agent` when the engine layer configures one.
 #[tokio::test]
 async fn inventory_lists_tool_search_and_none_of_the_disabled_hands() {
     let env = Env::new("inventory");
@@ -581,6 +582,7 @@ async fn inventory_lists_tool_search_and_none_of_the_disabled_hands() {
         "checkpoint",
         "remember",
         "generate_image",
+        "external_agent",
     ] {
         assert!(
             !tools.iter().any(|t| t == hand),
@@ -591,6 +593,29 @@ async fn inventory_lists_tool_search_and_none_of_the_disabled_hands() {
     for hand in ["read", "write", "bash", "todo"] {
         assert!(tools.iter().any(|t| t == hand), "{hand}: {tools:?}");
     }
+    // ka 0.14's structural map rides the standard posture. It stays on:
+    // it reads the workspace under the same `__guard` check as `read`.
+    assert!(tools.iter().any(|t| t == "code_map"), "{tools:?}");
+    session.close().await.unwrap();
+
+    // A configured ACP agent does not bring its hand back: the overlay
+    // wins over the engine layer.
+    let scenario = env.scenario("scen2", r#"{"steps":[{"text":"hi"}]}"#);
+    let mut req = env.open(StrandSelector::New, None, None, Some(scenario));
+    req.engine_layer_toml =
+        Some("[[external_agents]]\nname = \"helper\"\ncommand = \"some-acp-agent\"\n".to_string());
+    let (session, mut rx) = open_session(req).await;
+    let events = collect_until(&mut rx, |e| matches!(e, PortEvent::Inventory { .. })).await;
+    let Some(PortEvent::Inventory { tools }) = events
+        .iter()
+        .find(|e| matches!(e, PortEvent::Inventory { .. }))
+    else {
+        unreachable!()
+    };
+    assert!(
+        !tools.iter().any(|t| t == "external_agent"),
+        "a configured external agent stays off: {tools:?}"
+    );
     session.close().await.unwrap();
 }
 

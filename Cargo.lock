@@ -2285,8 +2285,8 @@ dependencies = [
 
 [[package]]
 name = "ka-dialect"
-version = "0.13.0"
-source = "git+https://github.com/jaltez/ka-harness.git?rev=82ec40d#82ec40d54a4fbb9bd6c1a8f3bcea81e6b7971d63"
+version = "0.14.1"
+source = "git+https://github.com/jaltez/ka-harness.git?rev=99cd108#99cd108307b5377bc98358d43118680667123bfe"
 dependencies = [
  "futures-util",
  "ka-protocol",
@@ -2300,8 +2300,8 @@ dependencies = [
 
 [[package]]
 name = "ka-engine"
-version = "0.13.0"
-source = "git+https://github.com/jaltez/ka-harness.git?rev=82ec40d#82ec40d54a4fbb9bd6c1a8f3bcea81e6b7971d63"
+version = "0.14.1"
+source = "git+https://github.com/jaltez/ka-harness.git?rev=99cd108#99cd108307b5377bc98358d43118680667123bfe"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -2329,8 +2329,8 @@ dependencies = [
 
 [[package]]
 name = "ka-protocol"
-version = "0.13.0"
-source = "git+https://github.com/jaltez/ka-harness.git?rev=82ec40d#82ec40d54a4fbb9bd6c1a8f3bcea81e6b7971d63"
+version = "0.14.1"
+source = "git+https://github.com/jaltez/ka-harness.git?rev=99cd108#99cd108307b5377bc98358d43118680667123bfe"
 dependencies = [
  "schemars",
  "serde",
@@ -2339,8 +2339,8 @@ dependencies = [
 
 [[package]]
 name = "ka-sandbox"
-version = "0.13.0"
-source = "git+https://github.com/jaltez/ka-harness.git?rev=82ec40d#82ec40d54a4fbb9bd6c1a8f3bcea81e6b7971d63"
+version = "0.14.1"
+source = "git+https://github.com/jaltez/ka-harness.git?rev=99cd108#99cd108307b5377bc98358d43118680667123bfe"
 dependencies = [
  "landlock",
  "serde",
@@ -2349,8 +2349,8 @@ dependencies = [
 
 [[package]]
 name = "ka-strand"
-version = "0.13.0"
-source = "git+https://github.com/jaltez/ka-harness.git?rev=82ec40d#82ec40d54a4fbb9bd6c1a8f3bcea81e6b7971d63"
+version = "0.14.1"
+source = "git+https://github.com/jaltez/ka-harness.git?rev=99cd108#99cd108307b5377bc98358d43118680667123bfe"
 dependencies = [
  "ka-protocol",
  "serde",

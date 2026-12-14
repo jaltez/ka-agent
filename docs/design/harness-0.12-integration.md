@@ -1,7 +1,8 @@
-# ka-harness integration — pin `247e99e` (v0.7.0+) → v0.13.0 line
+# ka-harness integration — pin `247e99e` (v0.7.0+) → v0.14.1 line
 
-Status: 2026-12-09 (originally written 2026-11-27 for v0.12.2 `f41ecf9`;
-updated for the v0.13.0 `82ec40d` round below). Everything marked
+Status: 2026-12-14 (originally written 2026-11-27 for v0.12.2 `f41ecf9`;
+updated for the v0.13.0 `82ec40d` and v0.14.1 `99cd108` rounds below).
+Everything marked
 "landed" is in the working tree and verified against the current pin.
 Inventory of what the 94 commits between the pin and
 ka-harness `3a1c031` (v0.12.1) mean for Ka Agent, plus the decisions taken
@@ -35,7 +36,7 @@ binary or `ka-term`, unreachable without spawning it.
 | # | Question | Decision |
 |---|---|---|
 | 1 | `__guard` is a `pre_tool_use` hook and nested voices ran no hooks | Fix in ka-harness: child voices inherit the parent's posture. Landed in `3db0550` (v0.12.2): tool-call hooks and `[[rules]]` reach pathfinder, delegate, `/tan`, team members and `code`-routed calls. |
-| 2 | New hands at the re-pin | Only `tool_search` stays on; `cron`, `monitor`, `team`, `checkpoint`, `generate_image` are disabled with `tool:<name>` in the worker overlay. |
+| 2 | New hands at the re-pin | Only `tool_search` stays on; `cron`, `monitor`, `team`, `checkpoint`, `generate_image` are disabled with `tool:<name>` in the worker overlay (v0.13.0: `jobs`; v0.14.1: `external_agent`, while `code_map` goes through `__guard`). |
 | 3 | `` !`cmd` `` lines in a `SKILL.md` run `sh -c` at skill load | Reject the skill with a clear error at provisioning, import and proposal-accept; never attach one already present in an engine home. |
 | 4 | Several engine features are inert without `[roles] fast` (`auto_review` was a silent no-op before the re-pin) | Compose `[roles] fast` from `background_model` when it is set; `doctor` says so when it is not. With a fast role present `approvals.auto_review` is now live. |
 | 5 | Asks from unattended turns (cron, briefing, triggers) park a card for the TTL | Additive `Command::Prompt` field `prompt_policy: Option<"ask"\|"deny">` for that cycle only, added on the ka-harness side by the other session in a release after v0.12.2 (it is not in `f41ecf9`); the daemon then sends `deny` for scheduled sources. Until then unattended asks keep the card and the TTL. |
@@ -149,6 +150,70 @@ the models.dev registry replacement (blocked upstream, decision 6);
   and `doctor` surfaces it on missing provider keys.
 - `ka-agent-web` adopts WCAG-verified Essence Light and Essence Dark
   palette tokens aligned with `ka-harness` (`dbef719` / `f34185c`).
+
+## Landed in the v0.14.1 (`82ec40d` → `99cd108`) round (2026-12-14)
+
+Read at `99cd108` (v0.14.1, 30 commits past v0.13.0): four scouts by
+domain with `path:line` evidence, the decisions below re-read directly,
+and the bump measured first — `cargo check --workspace --all-targets`
+and the whole suite on the bare re-pin, before any decision was taken.
+
+- Re-pin the five `ka-*` crates and `KA_PIN` to `99cd108` (`v0.14.1`).
+  Four literals gained ka 0.14's fields (`Rule` and `Hook`:
+  `incident`, `expires_after_model`; `McpServerConfig.protocol_mode`;
+  `Event::ContextBreakdown.model_window`); nothing else broke and the
+  suite was green on the bare bump. Picked up with no code here: the
+  two-phase tool-intent WAL (a reopened crashed strand names its
+  interrupted tool in a note, and the prompt is persisted before the
+  first tool runs), per-model tool dialects with edit-repair notes,
+  hash-anchored line edits (`[tools.read] line_hashes`, on by default),
+  the prompt-cache firewall, profile-driven bash output compaction, MCP
+  2026-07-28 stateless transport, the unified-patch parser fix, redacted
+  `CallOutput` excerpts and the widened sensitive-read list.
+- `Config::overlay_checked` replaces `overlay` in `open_engine`:
+  `parse_layer` validates each layer alone, so a cross-layer inversion
+  passed both and broke the merge that actually runs.
+- `[sandbox] protect_git_internals` (ka 0.14, on by default) is turned
+  off on Landlock. bwrap, firejail and Seatbelt enforce it; Landlock's
+  rules only grant, so there the engine refuses every sandboxed shell
+  call in a git repository — every Linux host without bubblewrap, in
+  every repository, which is ka-agent's default `sandbox = "auto"`. The
+  composed layer sets `protect_git_internals = false` (the exit the
+  engine's own error names) whenever the detected backend is Landlock
+  and the operator set nothing; an explicit value wins, and `doctor`
+  reports the gap with bubblewrap as the fix. Contract:
+  `apps/ka-agent/tests/sandbox_landlock_e2e.rs` (the real `__worker`
+  under a `PATH` without bwrap: the composed layer runs, the engine's
+  default is refused naming the flag).
+- `external_agent` joins `OVERLAY_DISABLED_HANDS`. ka 0.14's ACP
+  delegate registers only when an operator configures
+  `[[external_agents]]`; it would then run a second agent whose tool
+  calls are not ka's — no `__guard`, no approval card per call, no
+  checkpoint before a write. The overlay wins over the layer (contract:
+  `worker_e2e.rs`, test 8).
+- `code_map` (ka 0.14, standard posture) stays on and takes the
+  `__guard` read check: the hook covers it, and a map of a protected
+  path — the cwd when it names none — is refused.
+- `ka.posture` accepts `local` (the six coding hands, a compact system
+  prompt, serial tool calls, 75% auto-compaction: ka's posture for
+  8B–32B local models). It narrows like `minimal`, so the same
+  `McpDiscovery::Cli` override keeps the `kagent` bridge admitted.
+- Left as it is:
+  - `[classifier]` (`soft_deny` / `hard_deny`): inert until a domain is
+    named. Its `clearance` domain turns reviewable asks into allows no
+    approval surface sees — the operator's call to make in
+    `engine_layer`, as with `[[rules]] allow`, not ka-agent's default.
+  - `[spec] contract` and `Command::Contract`: an operator can pin a
+    contract for their sessions from `engine_layer` today. A contract
+    per ka-agent task or plan (paths a cron run may touch) is a feature
+    of ka-agent's own, not a re-pin item.
+  - The OpenTelemetry `gen_ai` exporter, `ka board`, the `/diff` dock,
+    change receipts, `ka audit`, the `/calls` ledger, session hopping
+    and skill evals live in the `ka` binary and its TUI, not in the
+    linked crates.
+  - `max_active_tokens` is an engine-layer key;
+    `ContextBreakdown.window` already reports the capped window, and
+    `model_window` is not carried across the worker protocol.
 
 ## B. Modernize / retire
 

@@ -627,6 +627,21 @@ pub fn doctor(
         }
         _ => rep.warn("bubblewrap missing — plugins cannot run; install bubblewrap"),
     }
+    // The engine's shell sandbox. ka 0.14 protects `.git/hooks` and
+    // `.git/config` on every backend but Landlock, whose rules only
+    // grant; there the engine would refuse every shell call in a git
+    // repository, so Ka Agent turns the protection off instead. Said
+    // here, or the gap is invisible until someone plants a hook.
+    #[cfg(target_os = "linux")]
+    if cfg.as_ref().is_some_and(|c| c.sandbox != "off")
+        && ka_sandbox::detect_tool() == Some(ka_sandbox::Tool::Landlock)
+    {
+        rep.warn(
+            "sandbox backend is landlock: bash can still write .git/hooks and .git/config \
+             (ka-agent leaves protect_git_internals off so the shell works in git \
+             repositories) — install bubblewrap to close it",
+        );
+    }
     #[cfg(not(target_os = "linux"))]
     rep.info("plugins need Linux");
     // Windows prerequisites (plan 4.6): the service is a Task Scheduler

@@ -32,6 +32,21 @@ pub fn compose(
     compose_for_role(cfg, None, user_layer, resolve_secret, &|_| true)
 }
 
+/// ka 0.14 protects `.git/hooks` and `.git/config` on every sandbox
+/// backend by default (`[sandbox] protect_git_internals`). Landlock's
+/// rules only grant, so there the engine refuses every sandboxed shell
+/// call in a git repository instead ("landlock cannot enforce
+/// protect_git_internals") — which would stop bash on any Linux host
+/// without bubblewrap. Ka Agent takes the other exit the engine names:
+/// on Landlock the flag is off, bash keeps working as before ka 0.14,
+/// and `doctor` reports the gap. An operator's explicit value wins.
+fn landlock_git_carve_out(sandbox: &mut toml::Table, backend: Option<ka_sandbox::Tool>) {
+    if backend == Some(ka_sandbox::Tool::Landlock) && !sandbox.contains_key("protect_git_internals")
+    {
+        sandbox.insert("protect_git_internals".into(), false.into());
+    }
+}
+
 /// Whether the layer Ka Agent composes for the operator carries a fast
 /// role (`[roles] fast`): the operator's own row in `user_layer`, or the
 /// one composed from `background_model`. The engine runs its chores on
@@ -114,9 +129,10 @@ pub fn compose_for_role(
     model_allowed: &dyn Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
     let disable = disable_specs(cfg, role)?;
+    let backend = ka_sandbox::detect_tool();
     let detected = match cfg.sandbox.as_str() {
         "fs" => true,
-        "auto" => ka_sandbox::detect_tool().is_some(),
+        "auto" => backend.is_some(),
         _ => false,
     };
     // The pinned engine (ka `crates/ka-engine/src/voice.rs`, the
@@ -438,6 +454,7 @@ pub fn compose_for_role(
     // inside them must not compute an extra sandbox-grant ask.
     if sandbox_on && let Some(sandbox) = doc.get_mut("sandbox").and_then(toml::Value::as_table_mut)
     {
+        landlock_git_carve_out(sandbox, backend);
         let list = sandbox
             .entry("allow_write".to_string())
             .or_insert_with(|| toml::Value::Array(Vec::new()));
@@ -1085,6 +1102,29 @@ mod step25_tests {
             ..Default::default()
         };
         assert!(compose(&cfg, None, &no_secret).unwrap().is_none());
+    }
+
+    #[test]
+    fn landlock_loses_the_git_protection_it_cannot_enforce() {
+        let mut own = toml::Table::new();
+        own.insert("mode".into(), "fs".into());
+        landlock_git_carve_out(&mut own, Some(ka_sandbox::Tool::Landlock));
+        assert_eq!(own["protect_git_internals"].as_bool(), Some(false));
+        // Every other backend enforces it: nothing is written.
+        for backend in [
+            ka_sandbox::Tool::Bubblewrap,
+            ka_sandbox::Tool::Firejail,
+            ka_sandbox::Tool::Seatbelt,
+        ] {
+            let mut table = toml::Table::new();
+            landlock_git_carve_out(&mut table, Some(backend));
+            assert!(!table.contains_key("protect_git_internals"), "{backend:?}");
+        }
+        // An operator's explicit choice stands.
+        let mut explicit = toml::Table::new();
+        explicit.insert("protect_git_internals".into(), true.into());
+        landlock_git_carve_out(&mut explicit, Some(ka_sandbox::Tool::Landlock));
+        assert_eq!(explicit["protect_git_internals"].as_bool(), Some(true));
     }
 
     #[test]

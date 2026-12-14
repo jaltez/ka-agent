@@ -74,7 +74,8 @@ fn inside(path: &Path, list: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// The path argument of a file tool (`grep` may omit it: then `cwd`).
+/// The path argument of a file tool (`grep`, `glob` and `code_map` may
+/// omit it: then `cwd`).
 fn target_path(tool: &str, args: &Value, cwd: &Path) -> Option<PathBuf> {
     let raw = args
         .get("path")
@@ -83,8 +84,9 @@ fn target_path(tool: &str, args: &Value, cwd: &Path) -> Option<PathBuf> {
         .map(str::to_string);
     let raw = match raw {
         Some(r) => r,
-        // grep/glob legitimately search the whole cwd; glob never writes
-        None if tool == "grep" || tool == "glob" => cwd.display().to_string(),
+        // grep/glob/code_map legitimately cover the whole cwd; glob never
+        // writes
+        None if matches!(tool, "grep" | "glob" | "code_map") => cwd.display().to_string(),
         None => return None,
     };
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
@@ -364,7 +366,7 @@ pub fn run() -> std::process::ExitCode {
     let resolved = resolve(&target);
     let list = match tool {
         "write" | "edit" => protected("KA_AGENT_GUARD_WRITE"),
-        "read" | "grep" => protected("KA_AGENT_GUARD_READ"),
+        "read" | "grep" | "code_map" => protected("KA_AGENT_GUARD_READ"),
         _ => return std::process::ExitCode::SUCCESS,
     };
     if let Some(hit) = inside(&resolved, &list) {
@@ -451,6 +453,22 @@ mod tests {
             inside(&resolve(&inside_dir), &[ws.join("secrets")]).is_some(),
             "a cwd search inside a protected dir is refused"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn code_map_takes_the_read_check_and_defaults_to_the_cwd() {
+        let ws = std::env::temp_dir().join(format!("ka-guard-map-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("secrets")).unwrap();
+        // ka 0.14's structural map reads the workspace like `read`/`grep`.
+        let named =
+            target_path("code_map", &serde_json::json!({"path": "secrets"}), &ws).expect("path");
+        assert!(
+            inside(&resolve(&named), &[ws.join("secrets")]).is_some(),
+            "a map of a protected dir is refused"
+        );
+        let bare = target_path("code_map", &serde_json::json!({}), &ws).expect("cwd");
+        assert_eq!(bare, ws, "no path: the cwd is the target");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

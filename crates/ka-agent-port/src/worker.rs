@@ -332,6 +332,10 @@ fn mode_word(mode: Mode) -> &'static str {
 /// - `checkpoint`: duplicates the shadow-git net under `/rewind`
 ///   (`[checkpoint]`); a second restore authority is one too many.
 /// - `generate_image`: a paid API without a grant model.
+/// - `external_agent` (ka 0.14): a configured ACP agent runs its own
+///   tools inside one sandboxed process, where none of this overlay's
+///   guarantees apply — no `__guard`, no approval card per call, no
+///   checkpoint before a write. Off until it gets a design of its own.
 ///
 /// - `jobs`: bash auto-backgrounding is forced off (`background_after_ms = 0`),
 ///   so background job handles have no place in a daemon-driven session.
@@ -345,6 +349,7 @@ const OVERLAY_DISABLED_HANDS: &[&str] = &[
     "tool:team",
     "tool:checkpoint",
     "tool:generate_image",
+    "tool:external_agent",
 ];
 
 /// The per-open overlay inputs (kept together: the engine config chain is
@@ -377,7 +382,12 @@ async fn open_engine(
     if let Some(text) = &engine_layer_toml {
         let layer = ka_engine::Config::parse_layer(text, "ka-agent-engine-layer")
             .map_err(|e| format!("engine layer: {e}"))?;
-        cfg.overlay(layer);
+        // `parse_layer` validates each layer alone: a cross-layer
+        // inversion (ka 0.14 added this for the classifier thresholds)
+        // passes both layers and breaks the merge. The merged config is
+        // the one that runs, so it is the one that must validate.
+        cfg.overlay_checked(layer)
+            .map_err(|e| format!("engine layer: {e}"))?;
     }
     let requested_mode = match mode.as_deref() {
         None => None,
@@ -413,6 +423,10 @@ async fn open_engine(
                 tool: name.clone(),
                 pattern: None,
                 verdict: ka_engine::config::Verdict::Allow,
+                // No ratchet metadata: the overlay's standing rules are not
+                // model workarounds (`ka audit` reads these two).
+                incident: None,
+                expires_after_model: None,
             },
         );
     }
@@ -426,7 +440,9 @@ async fn open_engine(
         || std::env::var_os("KA_AGENT_GUARD_GRANTS").is_some())
         && let Ok(exe) = std::env::current_exe()
     {
-        for tool in ["bash", "write", "edit", "read", "grep"] {
+        // `code_map` (ka 0.14) reads the workspace like `read`/`grep`: it
+        // takes the same path check, cwd included when it names none.
+        for tool in ["bash", "write", "edit", "read", "grep", "code_map"] {
             cfg.hooks.push(ka_engine::config::Hook {
                 event: ka_engine::config::HookEvent::PreToolUse,
                 tool: Some(tool.to_string()),
@@ -437,6 +453,8 @@ async fn open_engine(
                 timeout_secs: Some(30),
                 async_: None,
                 url: None,
+                incident: None,
+                expires_after_model: None,
             });
         }
     }
@@ -498,6 +516,8 @@ async fn open_engine(
                 oauth_scopes: Vec::new(),
                 bearer_token_env: None,
                 headers_helper: None,
+                // `auto`: the bridge speaks stdio, where the mode is moot.
+                protocol_mode: None,
             });
         }
     }

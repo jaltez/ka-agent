@@ -34,12 +34,16 @@ pub use strand::{StrandGc, export_html, gc_strands};
 pub use worker::{WorkerRun, run_worker, spill_path};
 
 /// The ka-harness content this build is pinned to (`Cargo.toml`):
-/// `v0.13.0` rev `82ec40d` — everything of v0.12.2 plus `posture =
-/// "minimal"`, the append-only `context` hand (`[context] model_edit`),
-/// wire-only model meter (`[context] model_meter`), private-repo git
-/// snapshots (`[snapshots] mode = "git"`), provider safety-classifier
-/// refusal detection, self-healing history repair, empty-reply retry,
-/// bash `description`, and hardened MCP/undo/sandbox paths.
+/// `v0.14.1` rev `99cd108` — everything of v0.13.0 (`posture = "minimal"`,
+/// the append-only `context` hand, model meter, private-repo git
+/// snapshots, refusal detection, history repair) plus the two-phase
+/// tool-intent WAL (a crashed turn names its interrupted tool on
+/// reopen), per-model tool dialects with edit-repair telemetry,
+/// hash-anchored line edits, the prompt-cache firewall, bash output
+/// compaction, MCP 2026-07-28 stateless transport, `.git` internals
+/// protection, and hardened sensitive reads, patch parsing and secret
+/// redaction. What Ka Agent does with the rest is recorded in
+/// `docs/design/harness-0.12-integration.md`.
 /// `doctor` reports it and backups record it;
 /// `scripts/check-ka-deps.sh` verifies it matches the manifest.
-pub const KA_PIN: &str = "82ec40d";
+pub const KA_PIN: &str = "99cd108";

@@ -25,24 +25,29 @@ repository = "https://github.com/jaltez/ka-agent"
 [workspace.dependencies]
 # Ka engine crates, pinned to the exact released version (SEED.md §3.4:
 # exact pin, upgraded deliberately with the contract suite green).
-# v0.13.0 (82ec40d): everything of v0.12.2 (f41ecf9) plus minimal
-# posture (`posture = "minimal"`), the append-only `context` hand
-# (`[context] model_edit`), wire-only model meter (`[context]
-# model_meter`), private-repo whole-tree git snapshots (`[snapshots]
-# mode = "git"` and `gc_abandoned_stores`), provider safety-classifier
-# refusal detection across all three wires, self-healing history repair,
-# empty-reply retry, bash `description`, and MCP/undo/sandbox hardening
-# (`wire_prefix` matching, per-voice session slots, `UndoOutcome`). The
-# hands disabled by the worker's security overlay stay off
-# (`docs/design/harness-0.12-integration.md`, decision 2), and the
-# worker never runs `McpDiscovery::Cli` so the `kagent` bridge stays
-# live under `minimal` posture too. All from one source so the
+# v0.14.1 (99cd108): everything of v0.13.0 (82ec40d — minimal posture,
+# the append-only `context` hand, model meter, private-repo git
+# snapshots, refusal detection, history repair) plus the two-phase
+# tool-intent WAL (a reopened crashed strand names its interrupted
+# tool), per-model tool dialects with edit-repair telemetry,
+# hash-anchored line edits, the prompt-cache firewall, profile-driven
+# bash output compaction, MCP 2026-07-28 stateless transport, `.git`
+# internals protection, and hardened sensitive reads, patch parsing and
+# secret redaction. Ka Agent's decisions on the rest are in
+# `docs/design/harness-0.12-integration.md`: the layer is applied with
+# `Config::overlay_checked`; `external_agent` joins the hands the
+# worker's security overlay disables (decision 2) while `code_map` goes
+# through `__guard`; on Landlock `protect_git_internals` is turned off
+# (the engine would refuse every shell call in a git repository) and
+# `doctor` reports it; `posture = "local"` joins `ka.posture`. The
+# worker never runs `McpDiscovery::Cli`, so the `kagent` bridge stays
+# live under `minimal` and `local` too. All from one source so the
 # dialect/strand types crossing into ka-engine stay unified.
-ka-protocol = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
-ka-engine = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
-ka-dialect = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
-ka-strand = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
-ka-sandbox = { git = "https://github.com/jaltez/ka-harness.git", rev = "82ec40d" }
+ka-protocol = { git = "https://github.com/jaltez/ka-harness.git", rev = "99cd108" }
+ka-engine = { git = "https://github.com/jaltez/ka-harness.git", rev = "99cd108" }
+ka-dialect = { git = "https://github.com/jaltez/ka-harness.git", rev = "99cd108" }
+ka-strand = { git = "https://github.com/jaltez/ka-harness.git", rev = "99cd108" }
+ka-sandbox = { git = "https://github.com/jaltez/ka-harness.git", rev = "99cd108" }
 
 ka-agent-core = { path = "crates/ka-agent-core" }
 ka-agent-port = { path = "crates/ka-agent-port" }

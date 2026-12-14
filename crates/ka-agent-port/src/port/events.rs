@@ -227,7 +227,15 @@ pub(crate) fn map_ka_event(
             tokens: usage.input + usage.output + usage.cache_read + usage.cache_write,
         },
         E::Idle => PortEvent::Idle,
-        E::ContextBreakdown { parts, window } => PortEvent::ContextBreakdown {
+        // `window` is the effective window the parts are measured against.
+        // `model_window` (the model's uncapped native window) is set only
+        // under `[context] max_active_tokens`, and adds nothing to the
+        // used/free split.
+        E::ContextBreakdown {
+            parts,
+            window,
+            model_window: _,
+        } => PortEvent::ContextBreakdown {
             parts: parts
                 .into_iter()
                 .map(|part| (part.name, part.tokens))
@@ -589,6 +597,7 @@ mod tests {
                         },
                     ],
                     window: 200_000,
+                    model_window: None,
                 },
                 None,
                 None
@@ -608,6 +617,7 @@ mod tests {
                 Event::ContextBreakdown {
                     parts: Vec::new(),
                     window: 0,
+                    model_window: None,
                 },
                 None,
                 None
