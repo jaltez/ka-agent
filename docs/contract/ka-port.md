@@ -48,6 +48,7 @@ to what they send over the worker protocol (`worker-protocol.md`):
 | `session_diff` | `session_diff` | The session's cumulative file diff (`/diff`): every file the session mutated, its pre-mutation original against the disk. Read-only. The answer is `SessionDiff`, then `idle` (§3). |
 | `context_breakdown` | `context_breakdown` | The context-usage breakdown (`/context`). The answer is `ContextBreakdown`, then `idle` (§3). |
 | `side_question` | `side_question` | Ask the engine's fast role (`[roles] fast`) a side question (`/btw`): tools off, the transcript and the context untouched, one provider call on the fast model. The answer is `SideAnswer`, then `idle` (§3). |
+| `load_contract(path)` / `clear_contract()` | `contract` | Load a task contract from a file the runtime wrote (`action:"load"`), or clear it (`action:"off"`) — ka's `/contract`. The answer is a `contract · …` note, then `idle`; the runtime consumes it before it sends the next prompt (`cron-and-refs.md`, "Task contracts"). |
 | `close` | session drop | Close the engine and release the strand. |
 
 ## 2. Allowed command subset and the trust invariant
@@ -55,7 +56,11 @@ to what they send over the worker protocol (`worker-protocol.md`):
 **[Requirement]** Ka Agent forwards only these Ka `Command`s: `prompt`,
 `answer`, `abort`, `set_mode`, `set_model`, `set_name`, `set_effort`,
 `steer`, `undo_file`, `compact`, `session_diff`, `context_breakdown`,
-`side_question` (the last three since the v0.12.2 pin).
+`side_question` (the last three since the v0.12.2 pin) and `contract`
+(since v0.14.1). `contract` takes a path like `shell` takes a command, and
+the same construction holds: the port has no operation that carries an
+operator-supplied path — the runtime writes the contract file under its
+own data root and names that.
 
 Everything else in Ka's `Command` enum is engine-internal or local-only, and
 **is NEVER forwarded**:
@@ -104,6 +109,7 @@ gap G12); durable grants live in Ka Agent's own rules layer instead.
 | `note` starting `btw: ` | `SideAnswer{text}` | The answer to `side_question`, the fast role's text with the marker removed. |
 | `note` starting `session diff: ` | `SessionDiff{summary}` | The answer to `session_diff`: `no changes`, or `N file(s), X +/- lines — full: spill://<id>`, a blank line, an 8k-capped excerpt. The full diff is the spill file: `ka_agent_port::spill_path(state_dir, pointer)` resolves the pointer under the worker's `XDG_STATE_HOME` (`<state>/ka/spills/<id>`, where ka parks spills). |
 | `note` starting `idle recap: ` | `Recap{text}` | An idle recap (`recap.idle_minutes`): what the fast role made of the session after the quiet interval; also recorded on the strand as `x.ka.recap`. |
+| `note` starting `contract · ` or `contract error` | `Note(text)`, consumed by the runtime | The answer to a contract command (ka 0.14): `runtime/contract.rs` hands it to the turn waiting for it and it never reaches a surface. |
 | `error` | `EngineError{class, retryable, message}` | See §7. A worker `Fatal` arrives as `EngineError{class: "fatal"}`. |
 | `idle` | `Idle` | **Prompt-cycle boundary**; see §4. |
 | `presence`, `shell_output`, `tasks`, `task_detail`, `debug_roster` | — (dropped) | Surface-specific. |

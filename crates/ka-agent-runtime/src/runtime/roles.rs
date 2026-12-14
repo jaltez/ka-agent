@@ -637,7 +637,7 @@ impl Runtime {
                 self.persist_session_status(&username, &sid, SessionStatus::Idle);
                 continue;
             }
-            if !drain_queue(&self.sh, &who, &st).await {
+            if !drain_queue(&self.sh, &who, &st, false).await {
                 let mut g = st.lock();
                 if g.session.status == SessionStatus::Running {
                     g.session.transition(SessionStatus::Idle).ok();

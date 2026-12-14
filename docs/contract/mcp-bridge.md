@@ -44,7 +44,7 @@ daemon).
 | `kagent__notes_read` | read | Read a note file of the turn role (truncated at 8 KB). |
 | `kagent__scout` | spawn | Run one read-only research child on a single question (`scout{question}`). The child opens a fresh strand in the caller user's partition, runs in `readonly` mode with the role's toolset ∩ `read, glob, grep, web_search, web_fetch` (empty stays an empty allowlist, never "everything"), sees the question plus a context line and no parent transcript, and dies with the call. Its answer returns under `--- scout summary (read-only child, non-authoritative — verify before acting) ---`, capped at `scout.max_summary_chars`. Disabled unless `[scout] enabled = true`. |
 | `kagent__remind` | local write | Set, list or cancel a reminder (`when`: `in 2h30m`, `at 18:30`, `tomorrow 9am`, `fri 17:00`, `2026-11-03 10:00` or RFC 3339). A reminder is a notification: it fires without a model turn. |
-| `kagent__cron_list` | read | The caller's scheduled jobs (crons, with shell watchers marked) and triggers (webhook and schedule), with cadence and next fire; the operator's list covers every subject's. |
+| `kagent__cron_list` | read | The caller's scheduled jobs (crons, with shell watchers marked) and triggers (webhook and schedule), with cadence and next fire, and a job's task contract in one line when it has one; the operator's list covers every subject's. |
 | `kagent__cron_manage` | schedule | `schedule` (an agent job: exactly one of `in`, `every` ≥ 60 s, `repeat`, `at`), `watch` (the same prompt as a schedule trigger: its own session, machine memory only), `webhook` (`path`, `text`, optional `filter`, `max_body_kib` 16–64, `preflight`: each POST to the lane starts a turn, and the reply names the secret the operator must set), and `pause\|resume\|remove\|trigger` by cron or trigger id. The model may hold 50 live jobs it created; a private conversation and a scheduled job's turn create nothing. No action creates a shell watcher — a shell command is the operator's alone. |
 
 ## Effects and auto-allow
@@ -84,6 +84,15 @@ that names both. A trigger created here carries `source = "kagent"`, runs
 as the creating user's role with tools re-clamped at every fire, and
 counts toward the same 50-job limit as model-scheduled crons. A shell
 watcher (`/watch … -- <command>`) has no action here by design.
+
+`schedule`, `watch` and `webhook` take an optional task contract
+(`docs/contract/cron-and-refs.md`): `allow` and `forbid` are arrays of
+path globs, `confirm` an array of tools that always ask, `outcome` the one
+line the model sees (the job's text when absent). It only narrows — every
+turn of the job runs inside it whatever the mode or the allow rules say —
+so any user who may schedule a job may bound one. A contract with no clause
+is refused. Path globs gate `write`/`edit` targets, not shell commands:
+`confirm: ["bash"]` is how a contract binds the shell.
 
 ## External writes and idempotency
 

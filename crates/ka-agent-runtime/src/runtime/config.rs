@@ -464,7 +464,7 @@ impl Runtime {
             SessionStatus::Idle => {
                 // Nothing in flight: the new head submits right away (a
                 // stopped worker keeps it queued for the next message).
-                drain_queue(&self.sh, who, &st).await;
+                drain_queue(&self.sh, who, &st, false).await;
             }
             _ => {}
         }

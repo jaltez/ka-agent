@@ -84,6 +84,7 @@ fn spec(text: &str, recurrence_ms: Option<i64>) -> CronSpec {
         username: None,
         tools: Vec::new(),
         gate_must_print: false,
+        contract: None,
     }
 }
 

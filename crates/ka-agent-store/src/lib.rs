@@ -66,8 +66,8 @@ use std::path::Path;
 
 use ka_agent_core::{
     Approval, ApprovalId, ApprovalKind, ApprovalStatus, AuditRecord, MemoryId, OutboxChunk,
-    OutboxStatus, QueueId, QueueItem, RunId, Session, SessionId, SessionStatus, Turn, TurnId,
-    TurnStatus,
+    OutboxStatus, QueueId, QueueItem, RunId, Session, SessionId, SessionStatus, TaskContract, Turn,
+    TurnId, TurnStatus,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -139,6 +139,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v22.sql"),
     include_str!("schema_v23.sql"),
     include_str!("schema_v24.sql"),
+    include_str!("schema_v25.sql"),
 ];
 
 /// One run of a background job (task runner, memory compaction, ...).
@@ -845,6 +846,7 @@ mod tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         let mut task = ka_agent_core::Task::new("cron".into(), "cron", false);
         task.scheduled_at_ms = Some(ka_agent_core::now_ms() + 60_000);

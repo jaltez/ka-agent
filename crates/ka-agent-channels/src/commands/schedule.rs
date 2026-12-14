@@ -2,8 +2,11 @@
 //! rendering helpers they use (`cadence`, `cron_list_text`, `cron_add`).
 
 use super::{CmdFuture, Ctx, Outcome};
+use ka_agent_core::TaskContract;
 use ka_agent_core::ids::short_id;
 use ka_agent_runtime::Runtime;
+
+use super::watch::take_flag;
 
 /// The cadence column of `/reminders`, `/cron list` and `/watch`.
 pub(super) fn cadence(spec: Option<&ka_agent_core::CronSpec>) -> String {
@@ -61,8 +64,14 @@ pub fn cron_list_text(tasks: &[ka_agent_core::Task], now: &jiff::Zoned) -> Strin
             } else {
                 ""
             };
+            // A contracted job shows what bounds it.
+            let contract = spec
+                .as_ref()
+                .and_then(|s| s.contract.as_ref())
+                .map(|c| format!(" contract=[{}]", c.summary()))
+                .unwrap_or_default();
             format!(
-                "[{}] {} {} {} role={}{}{}{}",
+                "[{}] {} {} {} role={}{}{}{}{}",
                 short_id(t.id.as_str()),
                 cadence(spec.as_ref()),
                 next,
@@ -70,6 +79,7 @@ pub fn cron_list_text(tasks: &[ka_agent_core::Task], now: &jiff::Zoned) -> Strin
                 role,
                 kind,
                 tools,
+                contract,
                 paused
             )
         })
@@ -92,6 +102,68 @@ pub(super) fn gate_refused(area: &str) -> String {
         "! [{area}] a gate is a shell command only the operator can add, from the terminal, CLI \
          or web panel"
     )
+}
+
+/// The contract flags, as every task-creating surface reads them.
+pub(super) const CONTRACT_FLAGS: [&str; 4] = ["--allow", "--forbid", "--confirm", "--outcome"];
+
+/// The contract flags out of a task command's text, wherever they stand
+/// before the task's own tail (a value may be quoted to carry spaces).
+/// `None` when there was no flag; `Err` is the operator-facing reason.
+pub(super) fn take_contract(args: &str) -> Result<(String, Option<TaskContract>), String> {
+    let mut rest = args.to_string();
+    let (mut allowed, mut forbid, mut confirm, mut outcome): (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        String,
+    ) = (Vec::new(), Vec::new(), Vec::new(), String::new());
+    let mut seen = false;
+    for name in CONTRACT_FLAGS {
+        loop {
+            let (left, value) = take_flag(&rest, name, true)?;
+            rest = left;
+            let Some(value) = value else { break };
+            seen = true;
+            match name {
+                "--allow" => allowed.push(value),
+                "--forbid" => forbid.push(value),
+                "--confirm" => confirm.push(value),
+                _ => {
+                    if !outcome.is_empty() {
+                        return Err("give --outcome once".to_string());
+                    }
+                    outcome = value;
+                }
+            }
+        }
+    }
+    if !seen {
+        return Ok((rest, None));
+    }
+    Ok((
+        rest,
+        // The outcome is filled from the task's own text by `TaskContract::finished`.
+        Some(TaskContract::new(outcome, &allowed, &forbid, &confirm)?),
+    ))
+}
+
+/// Why a task that runs no model turn refuses contract flags, when its
+/// text carries any: a reminder or a shell watcher has nothing to bound.
+pub(super) fn contract_refused(args: &str) -> Option<&'static str> {
+    CONTRACT_FLAGS
+        .iter()
+        .any(|f| super::watch::flag_at(args, f).is_some())
+        .then_some(
+            "this task runs no model turn, so a contract has nothing to bound — drop --allow, \
+             --forbid, --confirm and --outcome",
+        )
+}
+
+/// A creation reply naming the contract it was made under, and the shell
+/// hint when the contract bounds paths but not `bash`.
+pub(super) fn with_contract(reply: String, contract: Option<&TaskContract>) -> String {
+    ka_agent_core::reply_with_contract(reply, contract)
 }
 
 /// `/cron add …` → reply text, as the terminal's own console asks it.
@@ -124,6 +196,10 @@ pub fn cron_add_for(
     if gate.is_some() && !gate_allowed(source, who) {
         return gate_refused("cron");
     }
+    let (args, contract) = match take_contract(&args) {
+        Ok(v) => v,
+        Err(e) => return format!("! [cron] {e}"),
+    };
     let (args, tools) = match split_tools(&args) {
         Ok(v) => v,
         Err(e) => return format!("! [cron] {e}"),
@@ -135,6 +211,14 @@ pub fn cron_add_for(
         Err(e) => return format!("! [cron] {e}"),
     };
     spec.gate = gate;
+    let contract = match contract {
+        Some(c) => match c.finished(&spec.text) {
+            Ok(c) => Some(c),
+            Err(e) => return format!("! [cron] {e}"),
+        },
+        None => None,
+    };
+    spec.contract = contract.clone();
     if !tools.is_empty() {
         if let Err(e) = runtime.validate_cron_tools(role, &tools) {
             return format!("! [cron] {e}");
@@ -159,7 +243,7 @@ pub fn cron_add_for(
                     ka_agent_core::when::describe(until, &now)
                 ));
             }
-            reply
+            with_contract(reply, contract.as_ref())
         }
         Err(e) => format!("! [cron] {e}"),
     }
@@ -221,7 +305,7 @@ fn split_gate(args: &str) -> Result<(String, Option<String>), String> {
 }
 
 fn cron_add_usage() -> String {
-    "usage: /cron add in <duration> <text>\n      /cron add every <duration> <text>\n      /cron add every day at 08:00 <text>\n      /cron add every weekday at 9 <text>\n      /cron add every mon,wed,fri at 18:00 <text>\n      /cron add every month on the 1st at 9 <text>".into()
+    "usage: /cron add in <duration> <text>\n      /cron add every <duration> <text>\n      /cron add every day at 08:00 <text>\n      /cron add every weekday at 9 <text>\n      /cron add every mon,wed,fri at 18:00 <text>\n      /cron add every month on the 1st at 9 <text>\n      contract flags, anywhere before the text: --allow <glob> · --forbid <glob> · --confirm <tool> · --outcome <text>\n      (--allow is workspace-relative: a write outside it asks a person, and a trigger fire, where nobody can answer, is denied; path clauses do not bind shell commands — add --confirm bash)".into()
 }
 
 /// Cancel a reminder or cron by prefix; shared by `/remind rm` and
@@ -249,6 +333,9 @@ pub(super) fn run_remind<'a>(ctx: Ctx<'a>) -> CmdFuture<'a> {
         let rest = ctx.args;
         if rest.is_empty() {
             return Outcome::Reply(remind_usage());
+        }
+        if let Some(why) = contract_refused(rest) {
+            return Outcome::Reply(format!("! [remind] {why}"));
         }
         let words: Vec<&str> = rest.split_whitespace().collect();
         if words.first().is_some_and(|w| *w == "rm") {
@@ -442,6 +529,7 @@ async fn calendar_command(
                 username: None,
                 tools: Vec::new(),
                 gate_must_print: false,
+                contract: None,
             };
             spec.username = Some(who.username.clone());
             let first_at =
@@ -516,6 +604,7 @@ mod tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         let weekly = ka_agent_core::CronSpec {
             weekdays: vec![0],
@@ -525,6 +614,7 @@ mod tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
             at_local: Some("09:00".into()),
             ..anchored.clone()
         };

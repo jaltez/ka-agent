@@ -34,6 +34,7 @@ Direction: D→W (daemon to worker, written to the worker's stdin), W→D
 | `SessionDiff` — the session's cumulative file diff | `{"op":"session_diff"}` |
 | `ContextBreakdown` — the context-usage breakdown | `{"op":"context_breakdown"}` |
 | `SideQuestion` — ask the engine's fast role a side question | `{"op":"side_question","text":"why does the spill GC keep the newest file?"}` |
+| `Contract` — load or clear the engine's task contract (ka `/contract`) | `{"op":"contract","action":"load","path":"/home/op/.ka-agent/profiles/default/contracts/9d3f0c1a7b2e5d48.toml"}` · `{"op":"contract","action":"off"}` |
 | `Close` — close the engine and exit cleanly | `{"op":"close"}` |
 
 Field notes:
@@ -59,6 +60,14 @@ Field notes:
   the other two as ka `note` lines the port types by their marker
   (`ka-port.md` §3). `side_question` is one provider call on the fast
   role (`[roles] fast`).
+- `Contract` (ka 0.14): `load` makes the engine read a task-contract file
+  the runtime wrote under its data root — never a path any surface named;
+  `off` clears the contract. The answer is a ka `contract · …` note
+  (`contract error (…)` when the file does not load, and the engine keeps
+  the contract it had), then `idle`. The runtime sends the prompt only
+  after that note (`cron-and-refs.md`, "Task contracts"): ka drops a
+  command that lands while a turn is still running, so a contract command
+  goes out only once the engine said `idle` with no turn open.
 - Security overlay (always applied after the layer, always wins): `mode`
   from `Open.mode` (else `ask`); `[tools.bash] background_after_ms = 0`;
   `[features] disable` gains `tool:remember`, `tool:cron`, `tool:monitor`,

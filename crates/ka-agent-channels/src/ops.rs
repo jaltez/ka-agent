@@ -291,7 +291,7 @@ pub async fn run(ctx: &OpCtx, req: &Value) -> Value {
             Ok(view) => json!({"ok": true, "tasks": view.tasks, "triggers": view.triggers}),
             Err(e) => json!({"error": e}),
         },
-        "task_add" => match task_add(ctx, text("kind"), text("args")).await {
+        "task_add" => match task_add(ctx, text("kind"), text("args"), text("contract")).await {
             Ok(reply) => json!({"ok": true, "reply": reply}),
             Err(e) => json!({"error": e}),
         },
@@ -301,6 +301,7 @@ pub async fn run(ctx: &OpCtx, req: &Value) -> Value {
             text("prompt"),
             text("filter"),
             text("max_body"),
+            text("contract"),
         ) {
             Ok(reply) => json!({"ok": true, "reply": reply}),
             Err(e) => json!({"error": e}),
@@ -1909,6 +1910,9 @@ pub struct TaskRowView {
     pub title: String,
     pub status: String,
     pub paused: bool,
+    /// What the task's turns may do, in one line (`allow src/** · confirm
+    /// bash`), when it has a contract.
+    pub contract: Option<String>,
 }
 
 /// One trigger row of `/tasks`.
@@ -1927,6 +1931,9 @@ pub struct TriggerView {
     pub secret_set: bool,
     /// The cadence, for a schedule.
     pub cadence: Option<String>,
+    /// The contract's clauses in one line, when the trigger has one
+    /// (same shape as a task row's).
+    pub contract: Option<String>,
 }
 
 /// `tasks`: scheduled prompts, reminders, watchers and triggers.
@@ -1979,6 +1986,10 @@ pub fn tasks(ctx: &OpCtx) -> Result<TasksView, String> {
                 title: t.title.clone(),
                 status: task_status_label(t.status),
                 paused: matches!(t.status, ka_agent_core::TaskStatus::Interrupted),
+                contract: spec
+                    .as_ref()
+                    .and_then(|s| s.contract.as_ref())
+                    .map(ka_agent_core::TaskContract::summary),
             }
         })
         .collect();
@@ -2001,6 +2012,10 @@ pub fn tasks(ctx: &OpCtx) -> Result<TasksView, String> {
                 secret: None,
                 secret_set: false,
                 cadence: None,
+                contract: spec
+                    .as_ref()
+                    .and_then(|s| s.contract.as_ref())
+                    .map(ka_agent_core::TaskContract::summary),
             };
             match spec.as_ref() {
                 Some(s) if s.kind == ka_agent_core::TriggerKind::Webhook => {
@@ -2036,16 +2051,32 @@ fn reply_ok(reply: &str) -> bool {
 
 /// `task_add`: the router's own `/cron add`, `/remind`, `/watch` or
 /// `/watch schedule`, so the web and the chat share one parser.
-pub async fn task_add(ctx: &OpCtx, kind: &str, args: &str) -> Result<String, String> {
+pub async fn task_add(
+    ctx: &OpCtx,
+    kind: &str,
+    args: &str,
+    contract: &str,
+) -> Result<String, String> {
     let args = args.trim();
     if args.is_empty() {
         return Err("the schedule is empty".into());
     }
-    let command = match kind {
-        "reminder" => format!("/remind {args}"),
-        "watcher" => format!("/watch {args}"),
-        "schedule" => format!("/watch schedule {args}"),
-        _ => format!("/cron add {args}"),
+    // The contract is the same flags the chat command takes, on their own
+    // line; refused here, by name, before the command is built.
+    let contract = contract.trim();
+    let bare = contract.is_empty();
+    let command = match (kind, bare) {
+        ("reminder", true) => format!("/remind {args}"),
+        ("watcher", true) => format!("/watch {args}"),
+        ("reminder" | "watcher", false) => {
+            return Err(
+                "a contract bounds a model's turn — a reminder or a shell watcher has none".into(),
+            );
+        }
+        ("schedule", true) => format!("/watch schedule {args}"),
+        ("schedule", false) => format!("/watch schedule {args} {contract}"),
+        (_, true) => format!("/cron add {args}"),
+        (_, false) => format!("/cron add {args} {contract}"),
     };
     match commands::route(&ctx.runtime, &ctx.source, &command).await {
         Outcome::Reply(reply) => {
@@ -2068,11 +2099,14 @@ pub fn task_webhook(
     prompt: &str,
     filter: &str,
     max_body: &str,
+    contract: &str,
 ) -> Result<String, String> {
     use ka_agent_runtime::trigger_ops::WebhookArgs;
     if path.trim().is_empty() || prompt.trim().is_empty() {
         return Err("the webhook needs a path and a prompt".into());
     }
+    let contract =
+        ka_agent_core::contract_from_flags(contract).map_err(|e| format!("task contract: {e}"))?;
     let max_body_bytes = match max_body.trim() {
         "" => None,
         n => match n
@@ -2096,6 +2130,7 @@ pub fn task_webhook(
             max_body_bytes,
             tools: Vec::new(),
             preflight: false,
+            contract,
         },
     );
     if reply_ok(&reply) {

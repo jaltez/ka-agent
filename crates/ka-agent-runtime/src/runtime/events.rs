@@ -2,6 +2,7 @@
 // surface, turn lifecycle, final-answer chunking. Split from runtime.rs
 // (moves only).
 use super::approvals::{PendingAsk, answer_ask, ask_options, session_allow_key};
+use super::contract::Outcome;
 use super::intake::drain_queue;
 use super::policy::{self, AskContext};
 use super::scheduler::{GATE_TIMEOUT, ShellGate, run_shell_gate};
@@ -502,6 +503,10 @@ pub(super) async fn drive(
                 // card, on its own options: allow takes the first, deny
                 // answers the decline (always the last).
                 let permission = is_permission_ask(&options);
+                // A contract ask (ka's `CONTRACT — …`) is decided by a
+                // person every time: neither the session-allow set nor a
+                // rule answers it, which is what a contract is for.
+                let contract_ask = ka_agent_core::TaskContract::is_contract_ask(&question);
                 let question = if permission {
                     readable_question(&question, last_call.as_ref())
                 } else {
@@ -511,7 +516,8 @@ pub(super) async fn drive(
                 // (still audited).
                 let ask_detail = detail.clone();
                 let key = session_allow_key(&question, ask_detail.as_deref());
-                let pre_allowed = permission && st.lock().session_allow.contains(&key);
+                let pre_allowed =
+                    !contract_ask && permission && st.lock().session_allow.contains(&key);
                 if pre_allowed {
                     // The one Allow settle site (B7): the session-allow
                     // set answers before any card exists — `answer_allow`
@@ -620,7 +626,7 @@ pub(super) async fn drive(
                     // permission asks — a rule answers exactly the asks the
                     // acting user themselves decide, never the admin
                     // queue's, and never an ask with its own options.
-                    if !escalated && permission {
+                    if !escalated && permission && !contract_ask {
                         let rt = Runtime {
                             sh: Arc::clone(&sh),
                         };
@@ -1057,6 +1063,11 @@ pub(super) async fn drive(
                     .live
                     .as_ref()
                     .is_some_and(|l| !l.pending_asks.is_empty());
+                // The engine said `idle` with no turn open: it takes
+                // commands again.
+                if !turn_open && let Some(live) = st.lock().live.as_mut() {
+                    live.engine_idle = true;
+                }
                 // B15b: restore the full compile at the delivery boundary,
                 // before any drain starts another turn.
                 if scheduled
@@ -1072,6 +1083,12 @@ pub(super) async fn drive(
                     });
                 }
                 if !ask_pending && !turn_open {
+                    // The turn that ended ran under this contract, when
+                    // it ran under one: every turn start reconciles the
+                    // engine's contract, so this is the ended turn's own.
+                    // The next turn replaces or lifts it; until then the
+                    // re-ask below is the same turn and keeps it.
+                    let ended_contract = st.lock().live.as_ref().and_then(|l| l.contract.clone());
                     // A cycle that finished done/length without one
                     // character of answer text (reasoning-only reply:
                     // empty content, everything in thinking) used to end
@@ -1120,7 +1137,9 @@ pub(super) async fn drive(
                                      plain message text."
                                 ),
                                 &source,
-                            );
+                            )
+                            // The re-ask is the same turn's: same bounds.
+                            .confined(ended_contract);
                             if let Err(e) = sh.store.enqueue(&item) {
                                 emit(AgentEvent::Error {
                                     class: "internal".into(),
@@ -1167,12 +1186,30 @@ pub(super) async fn drive(
                     // starts in this same drain (single-writer untouched:
                     // the repair is an ordinary queued inbound).
                     plan_boundary(&sh, &who, &st, &text, turn_id.as_ref(), &sid).await;
-                    drain_queue(&sh, &who, &st).await;
+                    drain_queue(&sh, &who, &st, true).await;
                 }
                 rt_maybe_idle(&sh, &st);
                 invariants::check_and_report(&sh, &st);
             }
-            PortEvent::Note(t) => emit(AgentEvent::Note { text: t }),
+            PortEvent::Note(t) => {
+                // A contract command's answer goes to whoever waits for
+                // it; a drain that was parked on the command goes on.
+                match super::contract::settle(&st, &t) {
+                    None => emit(AgentEvent::Note { text: t }),
+                    Some(Outcome::Answered) => {}
+                    Some(Outcome::Resumed) => {
+                        let loaded = st.lock().live.as_ref().and_then(|l| l.contract.clone());
+                        if let Some(contract) = loaded {
+                            super::contract::announce(&sh, None, &contract);
+                        }
+                        drain_queue(&sh, &who, &st, true).await;
+                    }
+                    Some(Outcome::Refused { item, why }) => {
+                        super::contract::dropped(&sh, &item, &why);
+                        drain_queue(&sh, &who, &st, true).await;
+                    }
+                }
+            }
             // Engine notes the port types by their marker (ka v0.12).
             // The three session commands (`/diff`, `/context`, `/btw`)
             // answer here; the reply goes to the surface that asked.

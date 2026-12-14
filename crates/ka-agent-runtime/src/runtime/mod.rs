@@ -31,6 +31,7 @@ use crate::surface::Surface;
 mod approvals;
 mod checkpoint;
 mod config;
+mod contract;
 mod dream;
 mod events;
 mod identity;
@@ -159,6 +160,18 @@ struct Live {
     /// A session command (`/diff`, `/context`, `/btw`) waiting for the
     /// engine's typed answer on the event pump.
     op: Option<session_ops::PendingOp>,
+    /// The task contract this worker's engine runs under: what it
+    /// confirmed last and nothing has lifted since. `None` = none.
+    contract: Option<ka_agent_core::TaskContract>,
+    /// The engine's own word that no turn is running: set by every `idle`
+    /// it sends with no turn open, cleared when a prompt goes out. The
+    /// engine drops a command that lands mid-turn, so a contract command
+    /// waits for this.
+    engine_idle: bool,
+    /// A contract command the engine has not answered yet — the contract
+    /// it loads, `None` to lift — and the turn waiting for that answer
+    /// before it submits.
+    contract_load: Option<(Option<ka_agent_core::TaskContract>, contract::Waiter)>,
 }
 
 /// One user's conversational state: what `Inner` carried when the daemon

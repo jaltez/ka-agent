@@ -20,6 +20,10 @@ pub struct QueueItem {
     /// message never asked to narrow.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    /// The contract the queued message's turn runs under — a cron fire's
+    /// own, kept however long it waits. `None` = no contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::TaskContract>,
 }
 
 impl QueueItem {
@@ -32,6 +36,7 @@ impl QueueItem {
             enqueued_ms: crate::now_ms(),
             turned: None,
             tools: None,
+            contract: None,
         }
     }
 
@@ -39,6 +44,12 @@ impl QueueItem {
     /// long it waits in the queue.
     pub fn narrowed(mut self, tools: Option<Vec<String>>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// The same message under a task contract.
+    pub fn confined(mut self, contract: Option<crate::TaskContract>) -> Self {
+        self.contract = contract;
         self
     }
 }
@@ -58,6 +69,19 @@ mod tests {
         assert_eq!(q.source, "telegram:123");
         assert!(q.turned.is_none());
         assert!(q.tools.is_none());
+        assert!(q.contract.is_none());
+        let confined = super::QueueItem::new(q.session, "x".into(), "cron").confined(Some(
+            crate::TaskContract::new("job", &["a.rs".to_string()], &[], &[]).unwrap(),
+        ));
+        let back: super::QueueItem =
+            serde_json::from_str(&serde_json::to_string(&confined).unwrap()).unwrap();
+        assert_eq!(back.contract, confined.contract);
+        // A row written before the field existed loads without one.
+        let old: super::QueueItem = serde_json::from_str(
+            r#"{"id":"q_1","session":"s_1","text":"x","source":"cron","enqueued_ms":1,"turned":null}"#,
+        )
+        .unwrap();
+        assert!(old.contract.is_none());
     }
 
     #[test]

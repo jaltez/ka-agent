@@ -304,6 +304,27 @@ impl PortSession {
         self.send(WorkerCommand::SideQuestion { text }).await
     }
 
+    /// Load the engine's task contract from `path` (ka `/contract <path>`)
+    /// for the turns that follow. The answer arrives as a `contract · …`
+    /// note — `contract error (…)` when the file does not load, and then
+    /// the engine keeps whatever contract it had — then
+    /// [`PortEvent::Idle`].
+    pub async fn load_contract(&self, path: std::path::PathBuf) -> Result<(), super::PortError> {
+        self.send(WorkerCommand::Contract {
+            action: crate::proto::ContractAction::Load { path },
+        })
+        .await
+    }
+
+    /// Clear the engine's task contract (ka `/contract off`): a
+    /// `contract · off` note, then [`PortEvent::Idle`].
+    pub async fn clear_contract(&self) -> Result<(), super::PortError> {
+        self.send(WorkerCommand::Contract {
+            action: crate::proto::ContractAction::Off,
+        })
+        .await
+    }
+
     /// Name (title) the session.
     pub async fn set_name(&self, name: String) -> Result<(), super::PortError> {
         self.send(WorkerCommand::SetName { name }).await

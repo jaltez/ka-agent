@@ -93,10 +93,47 @@ pub(crate) fn manage_schema() -> Value {
             "filter": {"type": "string", "description": "regex the delivery body must match, else nothing runs (webhook, optional)"},
             "max_body_kib": {"type": "integer", "description": "largest delivery accepted, in KiB, 16-64 (webhook, optional)"},
             "preflight": {"type": "boolean", "description": "let a cheap no-tool pass decide first whether a delivery is worth a turn (webhook, optional)"},
+            "allow": {"type": "array", "items": {"type": "string"}, "description": "task contract, optional (schedule, watch, webhook): workspace-relative globs the job's turns may write (e.g. [\"CHANGELOG.md\", \"src/**\"]); a write anywhere else asks, and a webhook or schedule fire, where nobody can answer, is denied. Needs 'forbid' or 'confirm' otherwise it is the contract's whole clause set"},
+            "forbid": {"type": "array", "items": {"type": "string"}, "description": "task contract: globs the job's turns never write, in any mode (e.g. [\".env*\",\".git/**\"])"},
+            "confirm": {"type": "array", "items": {"type": "string"}, "description": "task contract: tools that always ask a person under this job (e.g. [\"bash\", \"github__*\"]). Path clauses do not bind shell commands: add \"bash\" here to gate them"},
+            "outcome": {"type": "string", "description": "task contract: what the job is for, one line shown to the model each turn; defaults to 'text' (optional)"},
             "id": {"type": "string", "description": "cron or trigger id or prefix (pause/resume/remove/trigger)"}
         },
         "required": ["action"]
     })
+}
+
+/// The contract the model gave, if any: at least one clause, the outcome
+/// defaulting to the prompt. A refused contract is the error — never an
+/// unconstrained job.
+fn contract_of(args: &Value, prompt: &str) -> Result<Option<ka_agent_core::TaskContract>, String> {
+    let lists: Vec<Vec<String>> = ["allow", "forbid", "confirm"]
+        .iter()
+        .map(|key| match &args[key] {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("'{key}' is a list of strings"))
+                })
+                .collect(),
+            _ => Err(format!("'{key}' is a list of strings")),
+        })
+        .collect::<Result<_, _>>()?;
+    let outcome = match &args["outcome"] {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        _ => return Err("'outcome' is a string".into()),
+    };
+    if lists.iter().all(Vec::is_empty) && outcome.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        ka_agent_core::TaskContract::new(outcome, &lists[0], &lists[1], &lists[2])?
+            .finished(prompt)?,
+    ))
 }
 
 /// The schedule the model gave: exactly one of `in`, `every`, `repeat` or
@@ -254,6 +291,7 @@ fn schedule_job(ctx: &ToolCtx, args: &Value, as_trigger: bool) -> Result<String,
         return Err("text must not be empty".into());
     }
     let when = parse_when(args, &ctx.runtime.now_zoned())?;
+    let contract = contract_of(args, text)?;
     let live = live_model_jobs(&ctx.store)?;
     if live >= MAX_MODEL_JOBS {
         return Err(format!(
@@ -278,6 +316,7 @@ fn schedule_job(ctx: &ToolCtx, args: &Value, as_trigger: bool) -> Result<String,
         username: Some(who.username.clone()),
         tools: Vec::new(),
         gate_must_print: false,
+        contract: contract.clone(),
     };
     if let Some((rule, _)) = &when.anchored {
         spec.set_day_rule(rule);
@@ -289,7 +328,7 @@ fn schedule_job(ctx: &ToolCtx, args: &Value, as_trigger: bool) -> Result<String,
             .add_trigger(trigger, Some(when.first_at_ms), &who)
             .map_err(|e| e.to_string())?;
         let now = ctx.runtime.now_zoned();
-        Ok(format!(
+        let reply = format!(
             "{} ({})",
             trigger_ops::schedule_created(
                 &id,
@@ -298,7 +337,8 @@ fn schedule_job(ctx: &ToolCtx, args: &Value, as_trigger: bool) -> Result<String,
                 ctx.runtime.quiet_hours_hold(when.first_at_ms),
             ),
             when.said()
-        ))
+        );
+        Ok(ka_agent_core::reply_with_contract(reply, contract.as_ref()))
     } else {
         let mut task = ka_agent_core::Task::new(spec.text.clone(), "cron", false);
         task.scheduled_at_ms = Some(when.first_at_ms);
@@ -306,11 +346,12 @@ fn schedule_job(ctx: &ToolCtx, args: &Value, as_trigger: bool) -> Result<String,
         ctx.store
             .insert_task(&task)
             .map_err(|e| format!("insert: {e}"))?;
-        Ok(format!(
+        let reply = format!(
             "cron {} scheduled ({})",
             ka_agent_core::ids::short_id(task.id.as_str()),
             when.said()
-        ))
+        );
+        Ok(ka_agent_core::reply_with_contract(reply, contract.as_ref()))
     }
 }
 
@@ -323,6 +364,7 @@ fn add_webhook(ctx: &ToolCtx, args: &Value) -> Result<String, String> {
         .as_str()
         .ok_or("missing 'path' (e.g. 'ci/ping')")?;
     let prompt = args["text"].as_str().ok_or("missing 'text'")?;
+    let contract = contract_of(args, prompt)?;
     let max_body_kib = args["max_body_kib"]
         .as_u64()
         .or_else(|| args["max_body_kib"].as_str().and_then(|s| s.parse().ok()));
@@ -339,6 +381,7 @@ fn add_webhook(ctx: &ToolCtx, args: &Value) -> Result<String, String> {
             max_body_bytes,
             tools: Vec::new(),
             preflight: args["preflight"].as_bool().unwrap_or(false),
+            contract: contract.clone(),
         },
     )?;
     let live = live_model_jobs(&ctx.store)?;
@@ -351,7 +394,10 @@ fn add_webhook(ctx: &ToolCtx, args: &Value) -> Result<String, String> {
         .runtime
         .add_trigger(spec.clone(), None, &who)
         .map_err(|e| e.to_string())?;
-    Ok(trigger_ops::webhook_created(&ctx.store, &id, &spec))
+    Ok(ka_agent_core::reply_with_contract(
+        trigger_ops::webhook_created(&ctx.store, &id, &spec),
+        contract.as_ref(),
+    ))
 }
 
 /// The cron or trigger `id` names, and what replies call it. A subject

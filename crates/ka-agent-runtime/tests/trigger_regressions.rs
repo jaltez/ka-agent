@@ -226,6 +226,7 @@ fn webhook_spec(hook: &str, preflight: bool) -> TriggerSpec {
         max_body_bytes: None,
         preflight,
         memory_scope: TriggerMemoryScope::Automation,
+        contract: None,
     }
 }
 

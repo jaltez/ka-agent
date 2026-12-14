@@ -65,6 +65,20 @@ impl<'de> Deserialize<'de> for StrandSel {
     }
 }
 
+/// What [`WorkerCommand::Contract`] does with the engine's task contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ContractAction {
+    /// Load the contract file at `path` (ka's `/contract <path>`). The
+    /// runtime's own file, written in its data dir — never operator input.
+    Load {
+        /// The contract file, by absolute path.
+        path: PathBuf,
+    },
+    /// Clear the active contract (ka's `/contract off`).
+    Off,
+}
+
 /// Daemon → worker ops, serde-tagged `"op"` (snake_case), one JSON object
 /// per stdin line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,6 +184,15 @@ pub enum WorkerCommand {
     SideQuestion {
         /// The question text.
         text: String,
+    },
+    /// Load or clear the engine's task contract (ka `/contract`). The
+    /// engine answers with a `contract · …` note — `contract error (…)`
+    /// when the file does not load — and then an `idle`.
+    Contract {
+        /// Load or clear (`{"op":"contract","action":"load","path":…}`
+        /// or `{"op":"contract","action":"off"}`).
+        #[serde(flatten)]
+        action: ContractAction,
     },
     /// Close the engine and exit cleanly.
     Close,
@@ -327,6 +350,21 @@ mod tests {
         });
         round_trip(&WorkerCommand::Compact);
         round_trip(&WorkerCommand::Close);
+        round_trip(&WorkerCommand::Contract {
+            action: ContractAction::Load {
+                path: "/data/contracts/job.toml".into(),
+            },
+        });
+        round_trip(&WorkerCommand::Contract {
+            action: ContractAction::Off,
+        });
+        assert_eq!(
+            serde_json::to_string(&WorkerCommand::Contract {
+                action: ContractAction::Off
+            })
+            .unwrap(),
+            r#"{"op":"contract","action":"off"}"#
+        );
     }
 
     #[test]

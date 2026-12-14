@@ -12,6 +12,7 @@ pub mod budget;
 pub mod config;
 pub mod config_file;
 pub mod config_keys;
+pub mod contract;
 pub mod ids;
 pub mod labels;
 pub mod layout;
@@ -35,6 +36,9 @@ pub use config::{
     Approvals, Calendar, Channels, DaemonConfig, DiscordSettings, Error as ConfigError,
     MatrixSettings, McpServer, Notify, Retention, RoleSpec, RuntimeSettings, Search, SlackSettings,
     Tools, TurnWatchdog, Voice, Web, WorkerRestart, valid_feature_spec, valid_role_name,
+};
+pub use contract::{
+    SplitContract, TaskContract, contract_from_flags, reply_with_contract, split_contract_argv,
 };
 pub use ids::{ApprovalId, IntentId, MemoryId, QueueId, RuleId, RunId, SessionId, TaskId, TurnId};
 pub use outbox::{OutboxChunk, OutboxStatus, truncate_at_char};

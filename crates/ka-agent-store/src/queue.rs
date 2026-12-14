@@ -8,8 +8,8 @@ impl Store {
     pub fn enqueue(&self, item: &QueueItem) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned, tools)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned, tools, contract)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 item.id.as_str(),
                 item.session.as_str(),
@@ -17,7 +17,8 @@ impl Store {
                 item.source,
                 item.enqueued_ms,
                 item.turned.as_ref().map(|t| t.as_str()),
-                tools_json(&item.tools)
+                tools_json(&item.tools),
+                contract_json(item.contract.as_ref())
             ],
         )?;
         Ok(())
@@ -27,7 +28,7 @@ impl Store {
     pub fn next_queued(&self, session: &SessionId) -> Result<Option<QueueItem>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT id, session, text, source, enqueued_ms, turned, tools
+            "SELECT id, session, text, source, enqueued_ms, turned, tools, contract
              FROM queue WHERE session = ?1 AND turned IS NULL
              ORDER BY enqueued_ms, id LIMIT 1",
             params![session.as_str()],
@@ -40,6 +41,7 @@ impl Store {
                     enqueued_ms: r.get(4)?,
                     turned: r.get::<_, Option<String>>(5)?.map(TurnId),
                     tools: queue_tools(r.get(6)?),
+                    contract: queue_contract(r.get(7)?),
                 })
             },
         )
@@ -52,7 +54,7 @@ impl Store {
     pub fn queued_items(&self, session: &SessionId) -> Result<Vec<QueueItem>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, session, text, source, enqueued_ms, turned, tools
+            "SELECT id, session, text, source, enqueued_ms, turned, tools, contract
              FROM queue WHERE session = ?1 AND turned IS NULL
              ORDER BY enqueued_ms, id",
         )?;
@@ -65,6 +67,7 @@ impl Store {
                 enqueued_ms: r.get(4)?,
                 turned: r.get::<_, Option<String>>(5)?.map(TurnId),
                 tools: queue_tools(r.get(6)?),
+                contract: queue_contract(r.get(7)?),
             })
         })?;
         collect_rows(rows)
@@ -94,8 +97,8 @@ impl Store {
         let mut stamped = item.clone();
         stamped.enqueued_ms = head.unwrap_or_else(ka_agent_core::now_ms) - 1;
         conn.execute(
-            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned, tools)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO queue(id, session, text, source, enqueued_ms, turned, tools, contract)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 stamped.id.as_str(),
                 stamped.session.as_str(),
@@ -103,7 +106,8 @@ impl Store {
                 stamped.source,
                 stamped.enqueued_ms,
                 stamped.turned.as_ref().map(|t| t.as_str()),
-                tools_json(&stamped.tools)
+                tools_json(&stamped.tools),
+                contract_json(stamped.contract.as_ref())
             ],
         )?;
         Ok(())
@@ -199,6 +203,27 @@ fn queue_tools(raw: Option<String>) -> Option<Vec<String>> {
     Some(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
 }
 
+/// The stored form of a queued message's task contract.
+fn contract_json(contract: Option<&TaskContract>) -> Option<String> {
+    contract.and_then(|c| serde_json::to_string(c).ok())
+}
+
+/// A queued message's task contract, as stored. NULL — every row written
+/// before the column existed — carries none. A contract that cannot be
+/// read back is not dropped: the message then runs under one that permits
+/// nothing, because a bound that cannot be understood never widens.
+fn queue_contract(raw: Option<String>) -> Option<TaskContract> {
+    let raw = raw?;
+    serde_json::from_str::<TaskContract>(&raw).ok().or_else(|| {
+        Some(TaskContract {
+            outcome: "the stored task contract could not be read — nothing may run".into(),
+            allowed_paths: Vec::new(),
+            forbidden_paths: vec!["**".into()],
+            require_human_approval: vec!["*".into()],
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -246,5 +271,39 @@ mod tests {
         assert_eq!(queue_tools(Some("not json".into())), Some(Vec::new()));
         assert_eq!(queue_tools(Some("[]".into())), Some(Vec::new()));
         assert_eq!(queue_tools(None), None);
+    }
+
+    #[test]
+    fn a_queued_contract_survives_the_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let session = ka_agent_core::Session::new_for_user(
+            std::env::temp_dir(),
+            "kagent",
+            ka_agent_core::ADMIN_ROLE,
+        );
+        store.insert_session(&session).unwrap();
+        let sid = session.id.clone();
+        let contract = TaskContract::new(
+            "changelog only",
+            &["CHANGELOG.md".to_string()],
+            &[],
+            &["bash".to_string()],
+        )
+        .unwrap();
+        let item = QueueItem::new(sid.clone(), "x".into(), "cron").confined(Some(contract.clone()));
+        store.enqueue(&item).unwrap();
+        let next = store.next_queued(&sid).unwrap().unwrap();
+        assert_eq!(next.contract, Some(contract));
+        store
+            .mark_turned(&item.id, &ka_agent_core::TurnId::generate())
+            .unwrap();
+        // No contract stays none; one that cannot be read back permits nothing.
+        let plain = QueueItem::new(sid.clone(), "y".into(), "cron");
+        store.enqueue(&plain).unwrap();
+        assert_eq!(store.next_queued(&sid).unwrap().unwrap().contract, None);
+        assert!(queue_contract(None).is_none());
+        let unreadable = queue_contract(Some("not json".into())).unwrap();
+        assert_eq!(unreadable.forbidden_paths, ["**"]);
+        assert_eq!(unreadable.require_human_approval, ["*"]);
     }
 }

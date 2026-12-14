@@ -56,6 +56,12 @@ impl Paths {
         self.root.join("backups")
     }
 
+    /// Task contract files the engine loads (`/contract <path>`): under
+    /// the data root, never in a workspace a contracted turn could edit.
+    pub fn contracts(&self) -> PathBuf {
+        self.root.join("contracts")
+    }
+
     /// The single-instance lock file (daemon or local chat).
     pub fn instance_lock(&self) -> PathBuf {
         self.root.join("instance.lock")

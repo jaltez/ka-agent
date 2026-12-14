@@ -449,7 +449,11 @@ pub(crate) enum CronAction {
         json: bool,
     },
     /// `add every weekday at 9 standup notes` · `add in 2h check the build`.
+    ///
+    /// A contract bounds the turns: `--allow <glob>`, `--forbid <glob>`, `--confirm <tool>`, `--outcome <text>`, anywhere before `--if`.
+    /// A cron asks the operator outside its bounds.
     Add {
+        /// The schedule, the prompt, `--if <command>`, and the contract flags.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         words: Vec<String>,
     },
@@ -479,6 +483,8 @@ pub(crate) enum WatchAction {
         json: bool,
     },
     /// `add webhook <hook-path> <prompt…>`, `add schedule <every …> <prompt…>`, or `add watcher <when> <name> -- <command>`.
+    ///
+    /// A webhook or a schedule may carry a contract (--allow, --forbid, --confirm, --outcome) that bounds its turns; a watcher may not.
     Add {
         #[command(subcommand)]
         kind: WatchAdd,
@@ -506,6 +512,8 @@ pub(crate) enum WatchAction {
 #[derive(clap::Subcommand)]
 pub(crate) enum WatchAdd {
     /// Each POST to /api/hook/<hook-path> starts a turn.
+    ///
+    /// A contract bounds every turn the lane starts; a webhook fire is denied (not asked) outside its bounds.
     Webhook {
         /// Path under /api/hook/ (letters, digits, `-`, `_`, `/`), e.g. `ci/ping`.
         hook_path: String,
@@ -527,11 +535,27 @@ pub(crate) enum WatchAdd {
         /// Let a cheap no-tool pass decide first whether a delivery is worth a turn.
         #[arg(long)]
         preflight: bool,
+        /// A path the turn may write, workspace-relative (repeatable); any other write is denied.
+        #[arg(long = "allow", value_name = "GLOB", action = clap::ArgAction::Append)]
+        allow: Vec<String>,
+        /// A path the turn never writes, in any mode (repeatable).
+        #[arg(long = "forbid", value_name = "GLOB", action = clap::ArgAction::Append)]
+        forbid: Vec<String>,
+        /// A tool that always asks a person (repeatable). Path clauses do not check shell commands: --confirm bash gates them.
+        #[arg(long = "confirm", value_name = "TOOL", action = clap::ArgAction::Append)]
+        confirm: Vec<String>,
+        /// What the lane is for, one line shown to the model (default: the prompt).
+        #[arg(long, value_name = "TEXT")]
+        outcome: Option<String>,
     },
     /// The /cron grammar, run outside your chat with machine memory only.
+    ///
+    /// A contract bounds the turns: `--allow <glob>`, `--forbid <glob>`, `--confirm <tool>`, `--outcome <text>`, anywhere before `--if`.
+    /// A fire is denied (not asked) outside its bounds.
     Schedule {
-        /// e.g. `every weekday at 9 check the build`.
-        #[arg(required = true)]
+        /// The schedule, the prompt and the contract flags, e.g. `every weekday at 9 check the build --allow src/**`.
+        /// `--gate` and `--tools` come before it.
+        #[arg(required = true, allow_hyphen_values = true)]
         words: Vec<String>,
         /// Skip the occurrence unless this shell command exits 0.
         #[arg(long)]
@@ -541,6 +565,8 @@ pub(crate) enum WatchAdd {
         tools: Option<String>,
     },
     /// A command on a schedule with no model; it speaks only when it prints.
+    ///
+    /// No contract flags (--allow, --forbid, --confirm, --outcome): there is no model turn to bound.
     Watcher {
         /// The schedule and the watcher's name, e.g. `every 5m build`.
         #[arg(required = true)]

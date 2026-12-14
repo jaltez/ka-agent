@@ -863,10 +863,14 @@ fn fill_panel(panel: &mut Panel, v: &serde_json::Value) {
                 items.push(PanelItem {
                     id: t["id"].as_str().unwrap_or("").to_string(),
                     row: format!(
-                        "{}  {}  {}",
+                        "{}  {}  {}{}",
                         t["label"].as_str().unwrap_or(kind),
                         t["next"].as_str().unwrap_or("-"),
-                        t["title"].as_str().unwrap_or("")
+                        t["title"].as_str().unwrap_or(""),
+                        t["contract"]
+                            .as_str()
+                            .map(|c| format!(" · ⛨ {c}"))
+                            .unwrap_or_default()
                     ),
                     action: if kind == "reminder" {
                         ItemAction::TaskReminder
@@ -880,10 +884,14 @@ fn fill_panel(panel: &mut Panel, v: &serde_json::Value) {
                 items.push(PanelItem {
                     id: t["id"].as_str().unwrap_or("").to_string(),
                     row: format!(
-                        "{}  {}  {}",
+                        "{}  {}  {}{}",
                         t["kind"].as_str().unwrap_or("trigger"),
                         t["next"].as_str().unwrap_or("-"),
-                        t["title"].as_str().unwrap_or("")
+                        t["title"].as_str().unwrap_or(""),
+                        t["contract"]
+                            .as_str()
+                            .map(|c| format!(" · ⛨ {c}"))
+                            .unwrap_or_default()
                     ),
                     action: ItemAction::TaskTrigger,
                     paused: t["paused"].as_bool().unwrap_or(false),
@@ -1939,7 +1947,8 @@ mod tests {
             &mut panel,
             &json!({"ok": true,
                 "tasks": [{"id": "task_1", "kind": "cron", "label": "cron · watcher",
-                           "next": "in 5m", "title": "build", "paused": true}],
+                           "next": "in 5m", "title": "build", "paused": true,
+                           "contract": "allow a.rs · confirm bash"}],
                 "triggers": [{"id": "task_2", "kind": "webhook", "next": "on delivery",
                               "title": "ci", "paused": false}]}),
         );
@@ -1948,6 +1957,11 @@ mod tests {
         assert!(panel.items[0].paused);
         assert_eq!(panel.items[1].action, ItemAction::TaskTrigger);
         assert!(panel.items[0].row.contains("cron · watcher"));
+        assert_eq!(
+            panel.items[0].row,
+            "cron · watcher  in 5m  build · ⛨ allow a.rs · confirm bash"
+        );
+        assert_eq!(panel.items[1].row, "webhook  on delivery  ci");
     }
 
     #[test]

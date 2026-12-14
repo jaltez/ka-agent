@@ -1086,7 +1086,13 @@ impl Runtime {
                             let tools = (!spec.tools.is_empty())
                                 .then(|| self.clamp_cron_tools(&fire_principal.role, &spec.tools));
                             match self
-                                .handle_cron_message(&prompt, turn_source, &fire_principal, tools)
+                                .handle_cron_message(
+                                    &prompt,
+                                    turn_source,
+                                    &fire_principal,
+                                    tools,
+                                    spec.contract.clone(),
+                                )
                                 .await
                             {
                                 Ok(()) => true,
@@ -2411,6 +2417,7 @@ mod tests {
             max_body_bytes: None,
             preflight: false,
             memory_scope: ka_agent_core::TriggerMemoryScope::Automation,
+            contract: None,
         }
     }
 

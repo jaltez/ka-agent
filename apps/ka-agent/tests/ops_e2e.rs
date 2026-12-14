@@ -491,6 +491,12 @@ fn cron_manage_tool_schedules_and_lists() {
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"remove","id":"task_"}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"schedule","repeat":"every weekday at 9","text":"standup notes"}}}"#,
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"schedule","repeat":"every fortnight at 9","text":"nope"}}}"#,
+        // A contract rides the job: stored with it, shown by the list.
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"schedule","every":"2h","text":"bump the changelog","allow":["CHANGELOG.md"],"outcome":"keep the changelog current"}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"schedule","every":"2h","text":"bad contract","allow":["/etc/passwd"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"schedule","every":"2h","text":"bare outcome","outcome":"nothing bounds this"}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"cron_manage","arguments":{"action":"webhook","path":"ci/deploy","text":"ship it","forbid":[".env*"],"confirm":["bash"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"cron_list","arguments":{}}}"#,
     ] {
         stdin.write_all(msg.as_bytes()).unwrap();
         stdin.write_all(b"\n").unwrap();
@@ -542,12 +548,72 @@ fn cron_manage_tool_schedules_and_lists() {
     let repeat = answer(9);
     assert!(repeat.contains("weekdays at 09:00"), "{repeat}");
     assert!(answer(10).contains("isError"), "{}", answer(10));
+    // The contract is stored and the reply and the list name it.
+    let contracted = answer(11);
+    assert!(
+        contracted.contains("scheduled") && contracted.contains("contract: allow CHANGELOG.md"),
+        "{contracted}"
+    );
+    assert!(
+        contracted.contains("shell commands are not path-checked"),
+        "{contracted}"
+    );
+    // A refused contract is an error with its reason, never a bare job.
+    let refused = answer(12);
+    assert!(
+        refused.contains("isError") && refused.contains("relative to the workspace"),
+        "{refused}"
+    );
+    let bare = answer(13);
+    assert!(
+        bare.contains("isError") && bare.contains("needs at least one clause"),
+        "{bare}"
+    );
+    let hook = answer(14);
+    assert!(
+        hook.contains("/api/hook/ci/deploy")
+            && hook.contains("contract: forbid .env* · confirm bash"),
+        "{hook}"
+    );
+    assert!(!hook.contains("not path-checked"), "{hook}");
+    let listed = answer(15);
+    assert!(
+        listed.contains("bump the changelog") && listed.contains("contract=[allow CHANGELOG.md]"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("webhook ci/deploy") && listed.contains("contract=[forbid .env*"),
+        "{listed}"
+    );
+    assert!(
+        !listed.contains("bad contract") && !listed.contains("bare outcome"),
+        "{listed}"
+    );
 
     // The valid rows are in the store with a valid payload (the daemon's
     // scheduler will pick them up from here); nothing was removed.
     let store = ka_agent_store::Store::open(&data.join("state.db")).unwrap();
     let crons = store.cron_tasks().unwrap();
-    assert_eq!(crons.len(), 3, "{crons:?}");
+    assert_eq!(crons.len(), 4, "{crons:?}");
+    let contracted = crons
+        .iter()
+        .find(|t| {
+            t.payload
+                .as_deref()
+                .is_some_and(|p| p.contains("bump the changelog"))
+        })
+        .expect("the contracted cron is stored");
+    let spec =
+        ka_agent_core::CronSpec::from_payload(contracted.payload.as_deref().unwrap()).unwrap();
+    let contract = spec.contract.expect("CronSpec.contract");
+    assert_eq!(contract.allowed_paths, vec!["CHANGELOG.md".to_string()]);
+    assert_eq!(contract.outcome, "keep the changelog current");
+    assert!(
+        crons
+            .iter()
+            .all(|t| !t.title.contains("bad contract") && !t.title.contains("bare outcome")),
+        "{crons:?}"
+    );
     let standup = crons
         .iter()
         .find(|t| {

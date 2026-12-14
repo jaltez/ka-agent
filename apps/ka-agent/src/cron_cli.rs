@@ -70,11 +70,19 @@ pub fn cron_action(action: Option<CronAction>) -> ExitCode {
             ExitCode::SUCCESS
         }
         CronAction::Add { words } => {
+            // The contract flags go first: from `--if` on is the task's own.
+            let split = match ka_agent_core::split_contract_argv(&words) {
+                Ok(split) => split,
+                Err(e) => return fail(format!("task contract: {e}")),
+            };
             // `--if <shell command>` anywhere in the words (the CLI form
             // of the /cron gate). argv keeps the shell's token boundaries,
             // so a gate of several words arrives as one element.
-            let (args, gate) = split_gate_argv(&words);
-            let asked_for_gate = words.iter().any(|w| w == "--if" || w.starts_with("--if="));
+            let (args, gate) = split_gate_argv(&split.words);
+            let asked_for_gate = split
+                .words
+                .iter()
+                .any(|w| w == "--if" || w.starts_with("--if="));
             if asked_for_gate && gate.is_none() {
                 return fail("--if needs a shell command (e.g. --if \"test -f lock\")");
             }
@@ -85,6 +93,13 @@ pub fn cron_action(action: Option<CronAction>) -> ExitCode {
                     Err(e) => return fail(e),
                 };
             spec.gate = gate;
+            spec.contract = match split.contract {
+                Some(contract) => match contract.finished(&spec.text) {
+                    Ok(contract) => Some(contract),
+                    Err(e) => return fail(format!("task contract: {e}")),
+                },
+                None => None,
+            };
             let mut task = ka_agent_core::Task::new(spec.text.clone(), "cron", false);
             task.scheduled_at_ms = Some(first_at);
             task.payload = Some(spec.to_payload());
@@ -96,6 +111,9 @@ pub fn cron_action(action: Option<CronAction>) -> ExitCode {
                 ka_agent_core::ids::short_id(task.id.as_str()),
                 ka_agent_core::when::describe(first_at, &now)
             );
+            if let Some(contract) = &spec.contract {
+                println!("{}", contract.note());
+            }
             ExitCode::SUCCESS
         }
         CronAction::Rm { id } => op(&store, &id, |t| {

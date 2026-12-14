@@ -276,6 +276,11 @@ pub struct CronSpec {
     /// silence, not a wake (a plain gate runs on exit 0 whatever it says).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gate_must_print: bool,
+    /// What each fired turn may do ([`crate::TaskContract`]): enforced by
+    /// the engine for the turn, and carried along when a fire has to wait
+    /// in the queue. Absent = the turn runs under the session's own rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::TaskContract>,
 }
 
 impl CronSpec {
@@ -332,6 +337,7 @@ impl CronSpec {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         let now_ms = now.timestamp().as_millisecond();
         let (first_at, used) = match words {
@@ -506,6 +512,11 @@ pub struct TriggerSpec {
     /// whatever this says ([`TriggerSpec::effective_memory_scope`]).
     #[serde(default, skip_serializing_if = "TriggerMemoryScope::is_automation")]
     pub memory_scope: TriggerMemoryScope,
+    /// What each fired turn may do ([`crate::TaskContract`]). A trigger
+    /// fire has nobody to answer a contract ask, so a write outside
+    /// `allowed_paths` is denied, not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::TaskContract>,
 }
 
 impl TriggerSpec {
@@ -580,6 +591,7 @@ impl TriggerSpec {
             max_body_bytes: None,
             preflight: false,
             memory_scope: TriggerMemoryScope::Automation,
+            contract: cron.contract,
         }
     }
 }
@@ -632,6 +644,7 @@ mod cron_tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         assert_eq!(
             CronSpec::from_payload(&one_shot.to_payload()),
@@ -651,6 +664,7 @@ mod cron_tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         let payload = recurring.to_payload();
         assert!(payload.contains(r#""mode":"no_agent""#), "{payload}");
@@ -673,6 +687,7 @@ mod cron_tests {
             username: Some("guest".into()),
             tools: vec!["read".into(), "grep".into()],
             gate_must_print: false,
+            contract: None,
         };
         let back = CronSpec::from_payload(&spec.to_payload()).unwrap();
         // A wake-watch's rule round-trips; absent, it is no rule at all
@@ -735,6 +750,7 @@ mod trigger_tests {
             max_body_bytes: None,
             preflight: false,
             memory_scope: TriggerMemoryScope::Automation,
+            contract: None,
         }
     }
 
@@ -837,6 +853,7 @@ mod trigger_tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         assert_eq!(cron_days, cron.day_rule());
         cron.month_day = Some(7);
@@ -882,6 +899,7 @@ mod trigger_tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         assert_eq!(TriggerSpec::from_payload(&cron.to_payload()), None);
     }

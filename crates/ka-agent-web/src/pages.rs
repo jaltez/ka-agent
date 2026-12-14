@@ -1817,6 +1817,27 @@ fn pause_toggle(paused: bool) -> &'static str {
     }
 }
 
+/// A row's title, with the contract's summary as a muted second line
+/// when the task has one.
+fn title_line(title: &str, contract: Option<&str>) -> String {
+    match contract {
+        Some(c) => format!(
+            "{}<br><span class=\"small muted\">⛨ {}</span>",
+            escape_html(title),
+            escape_html(c)
+        ),
+        None => escape_html(title),
+    }
+}
+
+/// The `contract` input a form that runs a model turn carries, with the
+/// one-line help under it.
+fn contract_input() -> &'static str {
+    "<label class=field><span>Contract (optional): the same flags as <code>/cron add</code>, on one line</span>\
+     <input name=contract placeholder=\"--allow CHANGELOG.md --confirm bash\"></label>\
+     <p class=\"muted small\">A contract bounds the turn: writes outside <code>--allow</code> ask, and a webhook or schedule fire is denied instead. Path clauses do not bind shell commands — <code>--confirm bash</code> gates them.</p>"
+}
+
 /// The triggers table of `/tasks`: one row per webhook or schedule
 /// trigger — its lane and cadence, its status and its actions.
 fn trigger_rows(triggers: &[ops::TriggerView]) -> String {
@@ -1849,6 +1870,7 @@ fn trigger_rows(triggers: &[ops::TriggerView]) -> String {
         } else {
             String::new()
         };
+        let title = title_line(&t.title, t.contract.as_deref());
         table.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{kind}</td><td>{next}</td><td>{detail}</td><td>{}</td><td>{}</td>\
              <td class=\"actions\"><form method=post action=/tasks/trigger class=inline>\
@@ -1857,7 +1879,7 @@ fn trigger_rows(triggers: &[ops::TriggerView]) -> String {
              <input type=hidden name=id value=\"{id}\"><input type=hidden name=action value=remove>\
              <button class=\"sm danger\">remove</button></form></td></tr>",
             escape_html(ka_agent_core::ids::short_id(&t.id)),
-            escape_html(&t.title),
+            title,
             escape_html(&t.status),
             pause_toggle(t.paused),
             kind = escape_html(&t.kind),
@@ -1873,6 +1895,7 @@ fn trigger_rows(triggers: &[ops::TriggerView]) -> String {
 /// triggers — created with the same grammar the chat uses, and
 /// pause/resume/trigger/remove on each row.
 pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
+    let contract = contract_input();
     let view = match ops::tasks(ctx) {
         Ok(v) => v,
         Err(e) => {
@@ -1909,13 +1932,14 @@ pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
                 pause_toggle(paused)
             )
         };
+        let title = title_line(&t.title, t.contract.as_deref());
         table.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"actions\">{}</td></tr>",
             escape_html(ka_agent_core::ids::short_id(&t.id)),
             escape_html(&t.label),
             escape_html(&t.role),
             escape_html(&t.next),
-            escape_html(&t.title),
+            title,
             tools,
             escape_html(&t.status),
             actions
@@ -1935,6 +1959,7 @@ pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
          <input type=hidden name=kind value=cron>\
          <label class=field><span>Schedule + prompt, exactly like <code>/cron add</code></span>\
          <textarea name=args rows=3 placeholder=\"every day at 08:00 summarize my inbox\"></textarea></label>\
+         {contract}\
          <button class=primary>schedule cron</button></form>\
          <p class=\"muted small\"><code>every 1h …</code>, <code>in 10m …</code>, <code>every weekday at 9 …</code>; add <code>--tools read,grep</code> to narrow the toolset.</p></div>\
          <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new reminder</span></div>\
@@ -1956,6 +1981,7 @@ pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
          <input type=hidden name=kind value=schedule>\
          <label class=field><span>Schedule + prompt, exactly like <code>/watch schedule</code></span>\
          <textarea name=args rows=3 placeholder=\"every weekday at 9 check the build\"></textarea></label>\
+         {contract}\
          <button class=primary>start trigger</button></form>\
          <p class=\"muted small\">A prompt that runs in its own session with machine memory only — nothing comes back into the chat.</p></div>\
          <div class=\"card\"><div class=\"cardhead\"><span class=\"k\">new webhook trigger</span></div>\
@@ -1967,6 +1993,7 @@ pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
          <input name=filter placeholder=\"&quot;status&quot;: &quot;failed&quot;\"></label>\
          <label class=field><span>Largest delivery accepted, KiB (16–64; 16 if left empty)</span>\
          <input name=max_body type=number min=16 max=64 placeholder=\"16\"></label>\
+         {contract}\
          <button class=primary>start webhook</button></form>\
          <p class=\"muted small\">The lane answers 404 until its secret is set; the reply says which.</p></div>\
          </div>\
@@ -1996,7 +2023,7 @@ pub fn tasks(ctx: &ops::OpCtx) -> crate::Response {
 pub async fn tasks_add(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let kind = form_field(body, "kind");
     let args = form_field(body, "args");
-    match ops::task_add(ctx, &kind, &args).await {
+    match ops::task_add(ctx, &kind, &args, &form_field(body, "contract")).await {
         Ok(reply) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &reply, true),
         Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
     }
@@ -2010,7 +2037,14 @@ pub fn tasks_webhook(ctx: &ops::OpCtx, body: &str) -> crate::Response {
     let prompt = form_field(body, "prompt");
     let filter = form_field(body, "filter");
     let max_body = form_field(body, "max_body");
-    match ops::task_webhook(ctx, &path, &prompt, &filter, &max_body) {
+    match ops::task_webhook(
+        ctx,
+        &path,
+        &prompt,
+        &filter,
+        &max_body,
+        &form_field(body, "contract"),
+    ) {
         Ok(reply) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &reply, true),
         Err(e) => result_page(&ctx.runtime, "/tasks", "Tasks & cron", &e, false),
     }

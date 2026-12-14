@@ -5,10 +5,13 @@
 //! Trust invariant (SEED §3.1.5): only the allowlisted ka commands are
 //! ever constructed here — `prompt`, `abort`, `answer`, `set_model`,
 //! `set_mode`, `set_name`, `set_effort`, `steer`, `undo_file`, `compact`,
-//! `session_diff`, `context_breakdown`, `side_question`. `shell`,
-//! `set_feature`, `set_sandbox`, `save_api_key`, `save_settings` and
-//! the session-scoped automation (`goal`, `loop`, `checkpoint`,
-//! `restore_checkpoint`) have no code path.
+//! `session_diff`, `context_breakdown`, `side_question`, `contract`. The
+//! contract path is a file the runtime wrote in its own data dir — ka
+//! keeps `/contract` a local-surface command because it reads a file, and
+//! no surface of Ka Agent can name another one. `shell`, `set_feature`,
+//! `set_sandbox`, `save_api_key`, `save_settings` and the session-scoped
+//! automation (`goal`, `loop`, `checkpoint`, `restore_checkpoint`) have
+//! no code path.
 //!
 //! Exit codes: 0 clean (`close` or stdin EOF), 3 engine closed without a
 //! trailing `idle` (ka gap G13 — engine death is silent in ka, the worker
@@ -747,6 +750,16 @@ async fn forward(cmd: WorkerCommand, commands: Option<&Sender<Command>>) -> Hand
         }
         W::SideQuestion { text } => {
             send_cmd(tx, Command::SideQuestion { text }).await;
+            Handled::Other
+        }
+        W::Contract { action } => {
+            let action = match action {
+                crate::proto::ContractAction::Load { path } => ka_protocol::ContractAction::Load {
+                    path: path.to_string_lossy().into_owned(),
+                },
+                crate::proto::ContractAction::Off => ka_protocol::ContractAction::Off,
+            };
+            send_cmd(tx, Command::Contract { action }).await;
             Handled::Other
         }
     }

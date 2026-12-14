@@ -162,6 +162,9 @@ impl Runtime {
                 thought_tail: String::new(),
                 state_dir: worker_state_dir,
                 op: None,
+                contract: None,
+                contract_load: None,
+                engine_idle: true,
             });
         }
         tokio::spawn(drive(

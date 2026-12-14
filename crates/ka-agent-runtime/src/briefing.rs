@@ -69,6 +69,7 @@ pub fn enable(store: &Store, at_local: &str, now: &jiff::Zoned) -> Result<(TaskI
         username: None,
         tools: Vec::new(),
         gate_must_print: false,
+        contract: None,
     };
     let first_at =
         ka_agent_core::when::next_local(hh, mm, &ka_agent_core::when::DayRule::Daily, now);
@@ -203,6 +204,7 @@ mod b13_tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         let mut task = Task::new("daily briefing".into(), "cron", false);
         task.payload = Some(spec.to_payload());
@@ -273,6 +275,7 @@ mod b13_tests {
             username: None,
             tools: Vec::new(),
             gate_must_print: false,
+            contract: None,
         };
         let fired = fire_prompt(&spec, "today: 2 reminders due");
         assert!(fired.starts_with("OLD SNAPSHOT"), "fired: {fired}");

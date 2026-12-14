@@ -26,9 +26,12 @@ pub struct WebhookArgs<'a> {
     pub max_body_bytes: Option<usize>,
     /// Tools the turn may use; the creator's role is the ceiling.
     pub tools: Vec<String>,
-    /// Let the cheap no-tool pass decide first whether a delivery is worth
-    /// a turn.
+    /// Let the cheap no-tool pass decide first whether a delivery is worth a
+    /// turn.
     pub preflight: bool,
+    /// What each fired turn may do. A webhook fire has nobody to answer a
+    /// contract ask: a write outside `allowed_paths` is denied.
+    pub contract: Option<ka_agent_core::TaskContract>,
 }
 
 /// `1–3` segments of letters, digits, `-` and `_`: the path is a URL piece
@@ -157,6 +160,18 @@ pub fn webhook_spec(
             "secret name {secret:?}: [a-z0-9._-] only (it names a file under secrets/)"
         ));
     }
+    // The prompt is what the trigger is for: a contract with no outcome
+    // of its own takes it from there.
+    let contract = match args.contract.clone() {
+        Some(mut contract) => {
+            contract.default_outcome(text.trim());
+            contract
+                .validate()
+                .map_err(|e| format!("task contract: {e}"))?;
+            Some(contract)
+        }
+        None => None,
+    };
     Ok(TriggerSpec {
         kind: TriggerKind::Webhook,
         text: text.to_string(),
@@ -181,6 +196,7 @@ pub fn webhook_spec(
         max_body_bytes: args.max_body_bytes,
         preflight: args.preflight,
         memory_scope: ka_agent_core::TriggerMemoryScope::Automation,
+        contract,
     })
 }
 
@@ -282,6 +298,12 @@ pub fn list_line(task: &Task, now: &jiff::Zoned, base: Option<&str>) -> String {
     } else {
         ""
     };
+    // A contracted trigger shows what bounds it.
+    let contract = spec
+        .contract
+        .as_ref()
+        .map(|c| format!(" · contract=[{}]", c.summary()))
+        .unwrap_or_default();
     match spec.kind {
         TriggerKind::Webhook => {
             let path = spec.hook_path.as_deref().unwrap_or("?");
@@ -295,7 +317,9 @@ pub fn list_line(task: &Task, now: &jiff::Zoned, base: Option<&str>) -> String {
                 Some(base) => format!("POST {base}/api/hook/{path}"),
                 None => format!("POST <panel address>/api/hook/{path}"),
             };
-            format!("[{short}] webhook {path} · {where_to} · secret {secret} ({state}){paused}")
+            format!(
+                "[{short}] webhook {path} · {where_to} · secret {secret} ({state}){paused}{contract}"
+            )
         }
         TriggerKind::Schedule => {
             let next = match (task.status == TaskStatus::Queued, task.scheduled_at_ms) {
@@ -303,7 +327,10 @@ pub fn list_line(task: &Task, now: &jiff::Zoned, base: Option<&str>) -> String {
                 _ => String::new(),
             };
             let when = cadence(&spec);
-            format!("[{short}] schedule {when}{next} — {}{paused}", task.title)
+            format!(
+                "[{short}] schedule {when}{next} — {}{paused}{contract}",
+                task.title
+            )
         }
     }
 }
@@ -888,6 +915,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_list_line_shows_a_trigger_s_contract() {
+        let store = Store::open_in_memory().unwrap();
+        let mut args = WebhookArgs {
+            hook_path: "ci/ping",
+            prompt: "triage",
+            ..WebhookArgs::default()
+        };
+        args.contract = Some(
+            ka_agent_core::TaskContract::new(
+                "triage",
+                &["out.rs".to_string()],
+                &[],
+                &["bash".to_string()],
+            )
+            .unwrap(),
+        );
+        let mut task = Task::new("hook ci/ping".into(), "trigger", false);
+        task.payload = Some(
+            webhook_spec(&store, "operator", &args)
+                .unwrap()
+                .to_payload(),
+        );
+        let now = jiff::Zoned::now();
+        let line = list_line(&task, &now, None);
+        assert!(
+            line.ends_with(" · contract=[allow out.rs · confirm bash]"),
+            "{line}"
+        );
+        // A trigger's outcome comes from its prompt when it gave none.
+        let spec = TriggerSpec::from_payload(task.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(spec.contract.unwrap().outcome, "triage");
+        // A trigger without one says nothing about it.
+        args.contract = None;
+        task.payload = Some(
+            webhook_spec(&store, "operator", &args)
+                .unwrap()
+                .to_payload(),
+        );
+        let line = list_line(&task, &now, None);
+        assert!(!line.contains("contract"), "{line}");
     }
 
     #[test]

@@ -277,8 +277,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "cron",
-        args: "[add|rm]",
-        summary: "scheduled prompts (in 10m, every 1h, daily 08:00)",
+        args: "[add|rm] · contract flags: --allow --forbid --confirm --outcome",
+        summary: "scheduled prompts (in 10m, every 1h, daily 08:00); a job may carry a contract",
         example: "/cron add every day at 08:00 summarize my inbox",
         telegram: true,
         aliases: &[],
@@ -287,7 +287,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "watch",
-        args: "[list|webhook|schedule|every <when> <name> -- <command>]",
+        args: "[list|webhook|schedule|every <when> <name> -- <command>] · schedule/webhook take \
+                 --allow --forbid --confirm --outcome",
         summary: "watchers: a command on a schedule (no model), a webhook, or a prompt outside this chat",
         example: "/watch every 5m build -- make test",
         telegram: true,
@@ -1279,6 +1280,230 @@ mod tests {
                 .is_empty(),
             "no watcher came of a prompt"
         );
+    }
+
+    /// A contract rides `/cron add`, `/watch schedule` and `/watch
+    /// webhook`: stored with the job, named in the reply, shown in the
+    /// list. A reminder or a shell watcher has no model turn to bound.
+    #[tokio::test]
+    async fn a_contract_rides_cron_schedule_and_webhook() {
+        let runtime = test_runtime();
+        let made = watch(
+            &runtime,
+            "console",
+            "/cron add every 1h update the changelog --allow CHANGELOG.md --confirm bash",
+        )
+        .await;
+        assert!(
+            made.starts_with("cron ") && made.contains("scheduled — "),
+            "{made}"
+        );
+        assert!(
+            made.contains("\ncontract: allow CHANGELOG.md · confirm bash"),
+            "{made}"
+        );
+        assert!(!made.contains("not path-checked"), "{made}");
+        let stored = runtime.list_crons().unwrap();
+        let contract = ka_agent_core::CronSpec::from_payload(stored[0].payload.as_deref().unwrap())
+            .unwrap()
+            .contract
+            .expect("the cron carries its contract");
+        assert_eq!(
+            contract.outcome, "update the changelog",
+            "the outcome defaults to the task's text"
+        );
+
+        // Paths without bash confirmed: the reply says the shell is open.
+        let made = watch(
+            &runtime,
+            "console",
+            "/watch schedule every 1h tidy src --allow 'src/**' --outcome \"tidy the tree\"",
+        )
+        .await;
+        assert!(made.contains("created — schedule"), "{made}");
+        assert!(made.contains("\ncontract: allow src/**"), "{made}");
+        assert!(
+            made.contains("shell commands are not path-checked — add --confirm bash"),
+            "{made}"
+        );
+        let triggers = runtime.list_triggers().unwrap();
+        let contract =
+            ka_agent_core::TriggerSpec::from_payload(triggers[0].payload.as_deref().unwrap())
+                .unwrap()
+                .contract
+                .expect("the schedule trigger carries its contract");
+        assert_eq!(contract.outcome, "tidy the tree");
+        assert_eq!(contract.allowed_paths, vec!["src/**".to_string()]);
+
+        let made = watch(
+            &runtime,
+            "console",
+            "/watch webhook ci/ping triage it --forbid .env* --confirm github__*",
+        )
+        .await;
+        assert!(made.contains("created — webhook ci/ping"), "{made}");
+        assert!(
+            made.contains("\ncontract: forbid .env* · confirm github__*"),
+            "{made}"
+        );
+        // Another tool confirmed is not bash: the hint stays.
+        assert!(made.contains("not path-checked"), "{made}");
+
+        // The listings show what bounds each job.
+        let list = watch(&runtime, "console", "/cron").await;
+        assert!(
+            list.contains("update the changelog") && list.contains("contract=[allow CHANGELOG.md"),
+            "{list}"
+        );
+        let list = watch(&runtime, "console", "/watch").await;
+        assert!(list.contains(" · contract=[allow src/**]"), "{list}");
+        assert!(list.contains(" · contract=[forbid .env*"), "{list}");
+
+        // A refused contract names its reason and stores nothing.
+        let before = runtime.list_triggers().unwrap().len();
+        let said = watch(
+            &runtime,
+            "console",
+            "/cron add every 1h hi --allow /etc/passwd",
+        )
+        .await;
+        assert!(
+            said.starts_with("! [cron] --allow \"/etc/passwd\": an allowed pattern is relative"),
+            "{said}"
+        );
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch webhook ci/ping triage --outcome only",
+        )
+        .await;
+        assert!(said.contains("needs at least one clause"), "{said}");
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch webhook ci/ping triage --allow 'a b'",
+        )
+        .await;
+        assert!(said.starts_with("! [watch]"), "a bad glob: {said}");
+        assert_eq!(runtime.list_triggers().unwrap().len(), before);
+        assert_eq!(runtime.list_crons().unwrap().len(), 1);
+
+        // No model turn, no contract: a reminder and a shell watcher refuse
+        // the flags rather than storing them unenforced.
+        let said = watch(
+            &runtime,
+            "console",
+            "/remind in 1h call mom --allow notes.md",
+        )
+        .await;
+        assert!(
+            said.starts_with("! [remind] this task runs no model turn"),
+            "{said}"
+        );
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch every 1h build -- make test --confirm bash",
+        )
+        .await;
+        assert!(said.contains("watching build"), "{said}");
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch every 1h build --confirm bash -- make test",
+        )
+        .await;
+        assert!(
+            said.starts_with("! [watch] this task runs no model turn"),
+            "{said}"
+        );
+        let said = watch(&runtime, "console", "/watch every 1h build --allow a").await;
+        assert!(
+            said.starts_with("! [watch] this task runs no model turn"),
+            "{said}"
+        );
+        let said = watch(
+            &runtime,
+            "console",
+            "/watch every 1h build --outcome x -- printf ok",
+        )
+        .await;
+        assert!(
+            said.starts_with("! [watch] this task runs no model turn"),
+            "{said}"
+        );
+        assert!(
+            runtime.list_crons().unwrap().iter().all(|t| t
+                .payload
+                .as_deref()
+                .and_then(ka_agent_core::CronSpec::from_payload)
+                .is_some_and(|s| s.contract.is_none() || !s.mode.is_shell_watch())),
+            "no watcher carries a contract"
+        );
+
+        // `ops::task_add` builds the same commands: the web form's contract
+        // line reaches the stored job, and a reminder's is refused.
+        let ctx = crate::ops::OpCtx::new(
+            runtime.clone(),
+            Arc::clone(runtime.store()),
+            Arc::new(ka_agent_runtime::EventBus::new()),
+        );
+        let reply = crate::ops::task_add(
+            &ctx,
+            "cron",
+            "every 2h ship notes",
+            "--allow notes/** --outcome \"ship the notes\"",
+        )
+        .await
+        .unwrap();
+        assert!(reply.contains("\ncontract: allow notes/**"), "{reply}");
+        assert!(
+            reply.contains("shell commands are not path-checked"),
+            "{reply}"
+        );
+        let cron = runtime
+            .list_crons()
+            .unwrap()
+            .iter()
+            .find(|t| t.title == "ship notes")
+            .cloned()
+            .expect("stored");
+        let contract = ka_agent_core::CronSpec::from_payload(cron.payload.as_deref().unwrap())
+            .unwrap()
+            .contract
+            .expect("a contract");
+        assert_eq!(contract.outcome, "ship the notes");
+        let reply =
+            crate::ops::task_add(&ctx, "schedule", "every 2h check ci", "--confirm github__*")
+                .await
+                .unwrap();
+        assert!(reply.contains("\ncontract: confirm github__*"), "{reply}");
+        let reply = crate::ops::task_add(&ctx, "reminder", "in 1h tea", "--allow a").await;
+        assert!(
+            reply
+                .unwrap_err()
+                .contains("a reminder or a shell watcher has none"),
+            "a reminder's contract is refused by name"
+        );
+        let reply =
+            crate::ops::task_add(&ctx, "watcher", "every 1h x -- true", "--confirm bash").await;
+        assert!(reply.is_err());
+        let reply = crate::ops::task_add(&ctx, "cron", "every 2h hi", "--forbid ../x").await;
+        assert!(
+            reply.unwrap_err().contains("no `..`"),
+            "a bad contract is refused with its reason"
+        );
+    }
+
+    #[test]
+    fn usage_names_the_contract_flags() {
+        for name in ["cron", "watch"] {
+            let help = help_for(name).unwrap();
+            assert!(
+                help.contains("--allow") && help.contains("--outcome"),
+                "{help}"
+            );
+        }
     }
 
     #[tokio::test]

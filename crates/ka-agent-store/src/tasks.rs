@@ -588,6 +588,7 @@ mod tests {
                 max_body_bytes: None,
                 preflight: false,
                 memory_scope: ka_agent_core::TriggerMemoryScope::Automation,
+                contract: None,
             }
             .to_payload(),
         );
@@ -623,6 +624,7 @@ mod tests {
             username: Some("ana".into()),
             tools: vec![],
             gate_must_print: false,
+            contract: None,
         };
         let mut a = ka_agent_core::Task::new("a".into(), "cron", false);
         a.scheduled_at_ms = Some(1);

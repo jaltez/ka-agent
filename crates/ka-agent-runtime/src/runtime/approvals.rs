@@ -371,6 +371,11 @@ impl Runtime {
             if !is_permission_ask(ask_options(&approval)) {
                 return Err(Error::Refused(NOT_A_PERMISSION_ASK.into()));
             }
+            if ka_agent_core::TaskContract::is_contract_ask(question) {
+                return Err(Error::Refused(
+                    ka_agent_core::TaskContract::NOT_A_GRANT.into(),
+                ));
+            }
             if let Some(st) = self.user_handle(&who.username) {
                 let key = session_allow_key(question, detail.as_deref());
                 st.lock().session_allow.insert(key);
@@ -413,6 +418,12 @@ impl Runtime {
         // A rule is a grant: it answers permission asks only.
         if !is_permission_ask(ask_options(&row)) {
             return Err(Error::Refused(NOT_A_PERMISSION_ASK.into()));
+        }
+        // A contract asks every time on purpose: no rule answers it.
+        if ka_agent_core::TaskContract::is_contract_ask(question) {
+            return Err(Error::Refused(
+                ka_agent_core::TaskContract::NOT_A_GRANT.into(),
+            ));
         }
         // The rule lands in the asking user's partition (a member's card an
         // admin approved still writes the member's rule, never the

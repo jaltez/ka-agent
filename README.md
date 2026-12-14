@@ -182,6 +182,20 @@ A fire that lands while you are mid-conversation never cuts into your
 reply: it waits its turn, and a recurring job whose previous run is still
 going skips that occurrence instead of piling up.
 
+A scheduled job can carry a **contract** — what its turns may do, whatever
+the mode or the allow rules would say:
+
+```text
+/cron add every 1d --allow CHANGELOG.md --forbid .env* --confirm bash update the changelog from today's merges
+```
+
+Writes outside `--allow` ask first, `--forbid` is refused outright, and
+`--confirm` names tools that always ask you; the job's own text is the
+outcome the model sees. Paths do not bind shell commands — `--confirm
+bash` does. A reminder or a shell watcher takes no contract: neither runs
+a model. `/cron`, `cron list`, the web Tasks page and `cron_list` show a
+job's contract in one line.
+
 ### From scripts, editors and hooks
 
 ```sh
@@ -221,6 +235,8 @@ timeout_secs = 5
 /watch every 1h ci -- git fetch -q && git log --oneline HEAD..@{u} --wake
                                            # the same, but the output wakes the model instead of you
 /watch schedule every weekday at 9 "check the build"   # a prompt that runs in its own session, machine memory only
+/watch schedule every 1d --allow CHANGELOG.md --confirm bash "update the changelog"
+                                           # under a contract: nobody can answer a trigger's ask, so a write outside --allow is denied
 /watch webhook ci/ping "a CI run finished: summarize it"
 /watch                                      # your watchers and triggers · rm · pause · resume · run · runs <id>
 ```
@@ -237,9 +253,11 @@ trigger's own session, with machine memory only (`/watch scope <id>
 creator` lets one webhook read yours) — or a schedule that keeps its
 answers out of your conversation. The delivery's body is appended to the
 prompt; `--filter '<regex>'` ignores non-matching deliveries, and
-`--max-body <KiB>` and `--tools` bound the turn. The web panel's Tasks page
-has a form for each kind, and the model can set a trigger itself through
-`cron_manage` (`watch`, `webhook`). The shell has the same commands
+`--max-body <KiB>` and `--tools` bound the turn — as does a contract
+(`--allow`, `--forbid`, `--confirm`, `--outcome`), which a trigger enforces
+by denial. The web panel's Tasks page has a form for each kind, and the
+model can set a trigger itself through `cron_manage` (`watch`, `webhook`).
+The shell has the same commands
 (`ka-agent watch …`), for scripts:
 
 ```sh

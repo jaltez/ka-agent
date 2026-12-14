@@ -452,6 +452,93 @@ fn cron_and_approvals_cli() {
     let v: serde_json::Value =
         serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
     assert!(ok && v["crons"][0]["text"] == "hi there", "{out}");
+
+    // A contract rides the cron: stored whole under `spec.contract`, its
+    // summary in the text listing, both said back on creation.
+    let (ok, out) = cli(&[
+        "cron",
+        "add",
+        "every",
+        "day",
+        "at",
+        "08:00",
+        "bump",
+        "the",
+        "changelog",
+        "--allow",
+        "CHANGELOG.md",
+        "--confirm",
+        "bash",
+    ]);
+    assert!(
+        ok && out.contains("scheduled")
+            && out.contains("contract: allow CHANGELOG.md · confirm bash"),
+        "{out}"
+    );
+    assert!(!out.contains("path-checked"), "{out}");
+    let contracted = out.split_whitespace().nth(1).unwrap().to_string();
+    let (ok, out) = cli(&["cron", "list"]);
+    assert!(
+        ok && out.contains("bump the changelog")
+            && out.contains(" contract=[allow CHANGELOG.md · confirm bash]"),
+        "{out}"
+    );
+    let (ok, out) = cli(&["cron", "list", "--json"]);
+    let v: serde_json::Value =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let contract = &v["crons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["text"] == "bump the changelog")
+        .unwrap()["spec"]["contract"];
+    assert!(ok, "{out}");
+    assert_eq!(contract["outcome"], "bump the changelog", "{contract}");
+    assert_eq!(
+        contract["allowed_paths"],
+        serde_json::json!(["CHANGELOG.md"]),
+        "{contract}"
+    );
+    assert_eq!(
+        contract["require_human_approval"],
+        serde_json::json!(["bash"])
+    );
+    // Without `--confirm bash` the reply says the shell is not path-checked.
+    let (ok, out) = cli(&[
+        "cron", "add", "every", "day", "at", "08:00", "forbid", "secrets", "--forbid", ".env*",
+    ]);
+    assert!(
+        ok && out.contains("shell commands are not path-checked — add --confirm bash"),
+        "{out}"
+    );
+    let forbidden = out.split_whitespace().nth(1).unwrap().to_string();
+    // A bad clause fails the command with its reason; a gate after the
+    // contract flags is still the cron's own.
+    let (ok, out) = cli(&[
+        "cron", "add", "every", "day", "at", "08:00", "x", "--allow", "/etc/**",
+    ]);
+    assert!(
+        !ok && out.contains("an allowed pattern is relative to the workspace"),
+        "{out}"
+    );
+    let (ok, out) = cli(&[
+        "cron", "add", "every", "day", "at", "08:00", "gated", "--allow", "a.rs", "--if", "true",
+    ]);
+    assert!(ok && out.contains("scheduled"), "{out}");
+    let gated = out.split_whitespace().nth(1).unwrap().to_string();
+    let (ok, out) = cli(&["cron", "list", "--json"]);
+    let v: serde_json::Value =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let gated_row = v["crons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["text"] == "gated")
+        .unwrap();
+    assert!(ok && gated_row["spec"]["gate"] == "true", "{gated_row}");
+    assert!(cli(&["cron", "rm", &contracted]).1.contains("removed"));
+    assert!(cli(&["cron", "rm", &forbidden]).1.contains("removed"));
+    assert!(cli(&["cron", "rm", &gated]).1.contains("removed"));
     assert!(cli(&["cron", "pause", &id]).1.contains("paused"));
     assert!(cli(&["cron", "resume", &id]).1.contains("resumed — next"));
     assert!(cli(&["cron", "runs", &id]).1.contains("no runs yet"));

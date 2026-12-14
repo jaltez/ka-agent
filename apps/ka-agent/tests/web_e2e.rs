@@ -2512,6 +2512,7 @@ fn seed_webhook_trigger(
         max_body_bytes: None,
         preflight,
         memory_scope: ka_agent_core::TriggerMemoryScope::Automation,
+        contract: None,
     };
     let mut task = ka_agent_core::Task::new(format!("hook {hook}"), "trigger", false);
     task.session = Some(session.id.clone());
@@ -3072,6 +3073,138 @@ fn tasks_page_creates_and_manages_watchers_and_triggers() {
     assert!(act(&hook, "remove").body.contains("removed"));
     let page = request(port, "GET", "/tasks", Some(&cookie), "");
     assert!(!page.body.contains("hook ci/ping"), "{}", page.body);
+
+    daemon.child.kill().ok();
+    daemon.child.wait().ok();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The forms that run a model turn take a one-line contract, and every
+/// surface shows it; a reminder has no turn to bound, so its form has no
+/// input and the op refuses one.
+#[test]
+fn tasks_page_stores_and_shows_a_contract() {
+    let root = temp_root("tasks-contract");
+    let port = free_port();
+    let mut daemon = spawn_daemon(&root, port);
+    wait_web(port, Duration::from_secs(30));
+    let cookie = login(&daemon);
+
+    // Only the forms with a model turn carry the input.
+    let page = request(port, "GET", "/tasks", Some(&cookie), "");
+    assert_eq!(
+        page.body.matches("name=contract").count(),
+        3,
+        "{}",
+        page.body
+    );
+    let cron_form = page
+        .body
+        .split("new cron</span>")
+        .nth(1)
+        .and_then(|rest| rest.split("new reminder</span>").next())
+        .expect("the cron form");
+    assert!(cron_form.contains("name=contract"), "{cron_form}");
+    assert!(cron_form.contains("--allow CHANGELOG.md --confirm bash"));
+    let reminder_form = page
+        .body
+        .split("new reminder</span>")
+        .nth(1)
+        .and_then(|rest| rest.split("new watcher</span>").next())
+        .expect("the reminder form");
+    assert!(!reminder_form.contains("name=contract"), "{reminder_form}");
+
+    // A cron: the contract is stored on the spec and summed up on the page.
+    let made = request(
+        port,
+        "POST",
+        "/tasks/add",
+        Some(&cookie),
+        "kind=cron&contract=--allow%20a.rs%20--confirm%20bash\
+         &args=every%201d%20touch%20a.rs",
+    );
+    assert!(made.body.contains("scheduled —"), "{}", made.body);
+    let made = request(
+        port,
+        "POST",
+        "/tasks/webhook",
+        Some(&cookie),
+        "path=ci/ship&prompt=ship%20it&contract=--allow%20b.rs",
+    );
+    assert!(made.body.contains("/api/hook/ci/ship"), "{}", made.body);
+
+    // A reminder has no turn to bound: refused with the reason, stored nowhere.
+    let refused = request(
+        port,
+        "POST",
+        "/tasks/add",
+        Some(&cookie),
+        "kind=reminder&contract=--allow%20a.rs&args=30m%20call%20the%20bank",
+    );
+    assert!(
+        refused
+            .body
+            .contains("a reminder or a shell watcher has none"),
+        "{}",
+        refused.body
+    );
+    // A malformed clause names the rule too.
+    let bad = request(
+        port,
+        "POST",
+        "/tasks/add",
+        Some(&cookie),
+        "kind=cron&contract=--allow%20..%2Fsecret&args=every%201d%20x",
+    );
+    assert!(!bad.body.contains("created"), "{}", bad.body);
+
+    let conn = rusqlite::Connection::open(daemon.data.join("state.db")).unwrap();
+    let payload: String = conn
+        .query_row("SELECT payload FROM tasks WHERE kind = 'cron'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let cron = ka_agent_core::CronSpec::from_payload(&payload).unwrap();
+    let contract = cron.contract.as_ref().expect("the cron keeps its contract");
+    assert_eq!(contract.allowed_paths, ["a.rs"]);
+    assert_eq!(contract.require_human_approval, ["bash"]);
+    assert_eq!(contract.outcome, "touch a.rs");
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM tasks WHERE title = 'hook ci/ship'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let spec = ka_agent_core::TriggerSpec::from_payload(&payload).unwrap();
+    assert_eq!(
+        spec.contract.as_ref().map(|c| c.allowed_paths.clone()),
+        Some(vec!["b.rs".to_string()])
+    );
+    let reminders: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE kind = 'reminder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reminders, 0, "the refused reminder stored nothing");
+    let crons: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tasks WHERE kind = 'cron'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(crons, 1, "the malformed contract stored nothing");
+
+    // Both tables show the summary, and only where there is a contract.
+    let page = request(port, "GET", "/tasks", Some(&cookie), "");
+    assert!(
+        page.body.contains("⛨ allow a.rs · confirm bash"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("⛨ allow b.rs"), "{}", page.body);
+    assert_eq!(page.body.matches("⛨").count(), 2, "{}", page.body);
 
     daemon.child.kill().ok();
     daemon.child.wait().ok();

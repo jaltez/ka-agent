@@ -10,7 +10,8 @@
 //!     {"thought": "hmm"},
 //!     {"sleep_ms": 800},
 //!     {"call": {"tool": "bash", "args": {"command": "touch x"}}},
-//!     {"fail": {"class": "auth", "retryable": false, "message": "bad key"}}
+//!     {"fail": {"class": "auth", "retryable": false, "message": "bad key"}},
+//!     {"end_turn": true}
 //!   ],
 //!   "stop": "done",
 //!   "cost_usd": 0.0,
@@ -22,7 +23,11 @@
 //! thought and call deltas first, then one terminal event — `Finished`
 //! (`stop` + usage) when the queue runs dry, or the first `fail` step's
 //! `Failed` (the steps after a `fail` wait for the next request, so a
-//! retryable failure can be followed by a scripted recovery). The engine
+//! retryable failure can be followed by a scripted recovery). An
+//! `end_turn` step finishes the request with the scenario's stop while
+//! the steps after it wait for the next request — how one script plays
+//! across several turns; written with a string (`{"end_turn": "done"}`)
+//! the turn ends with that reply. The engine
 //! loops requests within one turn (tool results feed back in), so a
 //! `call` step's result — allow or deny — is observed by the request
 //! that follows it. A `sleep_ms` step pauses before the next step, which
@@ -87,6 +92,14 @@ pub enum Step {
         /// Milliseconds to wait before the next step is emitted.
         ms: u64,
     },
+    /// The model stops here: this response finishes with the scenario's
+    /// stop and, when it carried calls, the request the engine makes with
+    /// their results is the turn's `reply` and nothing else — so the turn
+    /// ends and the steps after it wait for a later turn.
+    EndTurn {
+        /// The turn's final reply, when the script gives one.
+        reply: Option<String>,
+    },
     /// Terminal wire failure.
     Fail {
         /// Error classification.
@@ -150,6 +163,8 @@ impl Scenario {
             Sleep { sleep_ms: u64 },
             Call { call: CallSpec },
             Fail { fail: FailSpec },
+            EndTurn { end_turn: bool },
+            EndTurnText { end_turn: String },
         }
         fn default_stop() -> String {
             "done".to_string()
@@ -161,34 +176,43 @@ impl Scenario {
             .ok_or_else(|| format!("unknown stop {:?} (done|length|aborted|error)", file.stop))?;
         let mut steps = Vec::with_capacity(file.steps.len());
         for spec in file.steps {
-            let step = match spec {
-                StepSpec::Text { text } => Step::Text(text),
-                StepSpec::Thought { thought } => Step::Thought(thought),
-                StepSpec::Sleep { sleep_ms } => Step::Sleep { ms: sleep_ms },
-                StepSpec::Call { call } => {
-                    if !call.args.is_object() {
-                        return Err(format!(
-                            "call for tool {:?}: args must be a JSON object",
-                            call.tool
-                        ));
+            let step =
+                match spec {
+                    StepSpec::Text { text } => Step::Text(text),
+                    StepSpec::Thought { thought } => Step::Thought(thought),
+                    StepSpec::Sleep { sleep_ms } => Step::Sleep { ms: sleep_ms },
+                    StepSpec::Call { call } => {
+                        if !call.args.is_object() {
+                            return Err(format!(
+                                "call for tool {:?}: args must be a JSON object",
+                                call.tool
+                            ));
+                        }
+                        Step::Call {
+                            tool: call.tool,
+                            arguments: call.args,
+                        }
                     }
-                    Step::Call {
-                        tool: call.tool,
-                        arguments: call.args,
-                    }
-                }
-                StepSpec::Fail { fail } => Step::Fail {
-                    class: parse_error_class(&fail.class).ok_or_else(|| {
-                        format!(
-                            "unknown error class {:?} \
+                    StepSpec::EndTurn { end_turn: true } => Step::EndTurn { reply: None },
+                    StepSpec::EndTurn { end_turn: false } => return Err(
+                        "`end_turn` is written `{\"end_turn\": true}` or `{\"end_turn\": \"…\"}`"
+                            .into(),
+                    ),
+                    StepSpec::EndTurnText { end_turn } => Step::EndTurn {
+                        reply: Some(end_turn),
+                    },
+                    StepSpec::Fail { fail } => Step::Fail {
+                        class: parse_error_class(&fail.class).ok_or_else(|| {
+                            format!(
+                                "unknown error class {:?} \
                              (auth|rate_limit|overflow|network|protocol|unsupported|internal)",
-                            fail.class
-                        )
-                    })?,
-                    retryable: fail.retryable,
-                    message: fail.message,
-                },
-            };
+                                fail.class
+                            )
+                        })?,
+                        retryable: fail.retryable,
+                        message: fail.message,
+                    },
+                };
             steps.push(step);
         }
         Ok(Scenario {
@@ -214,6 +238,9 @@ pub struct ScenarioSpeaker {
     cost_usd: f64,
     tokens: u64,
     calls: AtomicU64,
+    /// Whether the next request is the one after an `end_turn` step's
+    /// calls, and the reply it gives when the script wrote one.
+    blank_next: Mutex<(bool, Option<String>)>,
 }
 
 impl ScenarioSpeaker {
@@ -225,6 +252,7 @@ impl ScenarioSpeaker {
             cost_usd: scenario.cost_usd,
             tokens: scenario.tokens,
             calls: AtomicU64::new(0),
+            blank_next: Mutex::new((false, None)),
         }
     }
 }
@@ -236,6 +264,25 @@ impl Speaker for ScenarioSpeaker {
         out: tokio::sync::mpsc::Sender<StreamEvent>,
     ) -> SpeakFuture<'a> {
         Box::pin(async move {
+            let blank = self
+                .blank_next
+                .lock()
+                .ok()
+                .map(|mut next| std::mem::take(&mut *next))
+                .unwrap_or((false, None));
+            if blank.0 {
+                if let Some(reply) = blank.1.filter(|reply| !reply.is_empty()) {
+                    let _ = out.send(StreamEvent::Text(reply)).await;
+                }
+                let _ = out
+                    .send(StreamEvent::Finished {
+                        stop: self.stop,
+                        usage: Usage::default(),
+                    })
+                    .await;
+                return;
+            }
+            let mut called = false;
             loop {
                 let next = self.steps.lock().ok().and_then(|mut q| q.pop_front());
                 let event = match next {
@@ -246,12 +293,32 @@ impl Speaker for ScenarioSpeaker {
                         continue;
                     }
                     Some(Step::Call { tool, arguments }) => {
+                        called = true;
                         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
                         StreamEvent::Call(ToolCall {
                             id: format!("scn-{n}"),
                             tool,
                             arguments,
                         })
+                    }
+                    Some(Step::EndTurn { reply }) => {
+                        if called {
+                            // The engine's next request carries the calls'
+                            // results: it gets the reply, or nothing.
+                            if let Ok(mut next) = self.blank_next.lock() {
+                                *next = (true, reply);
+                            }
+                        } else if let Some(text) = reply {
+                            let _ = out.send(StreamEvent::Text(text)).await;
+                        }
+                        StreamEvent::Finished {
+                            stop: self.stop,
+                            usage: Usage {
+                                input: self.tokens,
+                                cost: self.cost_usd,
+                                ..Usage::default()
+                            },
+                        }
                     }
                     // a fail step is terminal for this request
                     Some(Step::Fail {
@@ -427,6 +494,76 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[tokio::test]
+    async fn end_turn_finishes_the_request_and_leaves_the_rest() {
+        let scen = Scenario::from_json(
+            r#"{"steps":[{"call":{"tool":"bash","args":{"command":"echo one"}}},
+                {"end_turn":true},{"text":"two"}],"stop":"length"}"#,
+        )
+        .unwrap();
+        let speaker = ScenarioSpeaker::new(scen);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        // request 1: the call, then the scenario's stop — the text waits.
+        speaker.speak(speak_req(), tx.clone()).await;
+        let events = drain(&mut rx);
+        assert!(matches!(&events[0], StreamEvent::Call(c) if c.tool == "bash"));
+        assert!(matches!(
+            &events[1],
+            StreamEvent::Finished {
+                stop: Stop::Length,
+                ..
+            }
+        ));
+        // request 2 (the engine's, with the call's result): empty — the
+        // turn ends here.
+        speaker.speak(speak_req(), tx.clone()).await;
+        assert_eq!(
+            drain(&mut rx),
+            vec![StreamEvent::Finished {
+                stop: Stop::Length,
+                usage: Usage::default(),
+            }]
+        );
+        // request 3: the next turn picks up where the script paused.
+        speaker.speak(speak_req(), tx).await;
+        let events = drain(&mut rx);
+        assert_eq!(events[0], StreamEvent::Text("two".into()));
+        assert!(matches!(
+            events[1],
+            StreamEvent::Finished {
+                stop: Stop::Length,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn end_turn_with_a_reply_ends_the_turn_with_it() {
+        let scen = Scenario::from_json(
+            r#"{"steps":[{"call":{"tool":"bash","args":{"command":"echo one"}}},
+                {"end_turn":"done: one call"}],"stop":"done"}"#,
+        )
+        .unwrap();
+        let speaker = ScenarioSpeaker::new(scen);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        speaker.speak(speak_req(), tx.clone()).await;
+        let events = drain(&mut rx);
+        assert!(matches!(&events[0], StreamEvent::Call(c) if c.tool == "bash"));
+        assert!(matches!(events[1], StreamEvent::Finished { .. }));
+        // The request with the call's result is the reply, then the stop.
+        speaker.speak(speak_req(), tx).await;
+        let events = drain(&mut rx);
+        assert_eq!(events[0], StreamEvent::Text("done: one call".into()));
+        assert!(matches!(
+            events[1],
+            StreamEvent::Finished {
+                stop: Stop::Done,
+                ..
+            }
+        ));
+        assert!(Scenario::from_json(r#"{"steps":[{"end_turn":false}]}"#).is_err());
     }
 
     #[tokio::test]

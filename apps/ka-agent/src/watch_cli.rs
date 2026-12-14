@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ka_agent_core::ids::short_id;
-use ka_agent_core::{OPERATOR_USER, Session, Task, TriggerMemoryScope, TriggerSpec};
+use ka_agent_core::{OPERATOR_USER, Session, Task, TaskContract, TriggerMemoryScope, TriggerSpec};
 use ka_agent_runtime::paths::Paths;
 use ka_agent_runtime::trigger_ops::{self, Watch, WebhookArgs};
 use ka_agent_store::Store;
@@ -45,8 +45,29 @@ pub fn watch_action(action: Option<WatchAction>) -> ExitCode {
                     max_body_kib,
                     tools,
                     preflight,
+                    allow,
+                    forbid,
+                    confirm,
+                    outcome,
                 } => {
                     let prompt = prompt.join(" ");
+                    let contract = if allow.is_empty()
+                        && forbid.is_empty()
+                        && confirm.is_empty()
+                        && outcome.is_none()
+                    {
+                        None
+                    } else {
+                        match TaskContract::new(
+                            outcome.as_deref().unwrap_or(""),
+                            &allow,
+                            &forbid,
+                            &confirm,
+                        ) {
+                            Ok(contract) => Some(contract),
+                            Err(e) => return fail(format!("task contract: {e}")),
+                        }
+                    };
                     trigger_ops::body_cap_kib(max_body_kib).and_then(|max_body_bytes| {
                         add_webhook(
                             &store,
@@ -59,6 +80,7 @@ pub fn watch_action(action: Option<WatchAction>) -> ExitCode {
                                 max_body_bytes,
                                 tools: parse_tools(tools.as_deref()),
                                 preflight,
+                                contract,
                             },
                         )
                     })
@@ -225,7 +247,14 @@ fn add_webhook(store: &Store, paths: &Paths, args: &WebhookArgs<'_>) -> Result<S
     let session = lineage_session(store, paths)?;
     spec.session_id = session.id.0.clone();
     let task = insert(store, &session, title, spec.clone(), None)?;
-    Ok(trigger_ops::webhook_created(store, &task.id, &spec))
+    let contract = spec
+        .contract
+        .as_ref()
+        .map_or_else(String::new, |c| format!("\n{}", c.note()));
+    Ok(format!(
+        "{}{contract}",
+        trigger_ops::webhook_created(store, &task.id, &spec)
+    ))
 }
 
 /// `add schedule <every …> <prompt…>`: the `/cron` grammar, firing into
@@ -238,7 +267,11 @@ fn add_schedule(
     gate: Option<&str>,
     tools: Option<&str>,
 ) -> Result<String, String> {
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let split = match ka_agent_core::split_contract_argv(words) {
+        Ok(split) => split,
+        Err(e) => return Err(format!("task contract: {e}")),
+    };
+    let words: Vec<&str> = split.words.iter().map(String::as_str).collect();
     let (mut spec, first_at) = trigger_ops::schedule_spec(
         &words,
         "operator",
@@ -246,6 +279,10 @@ fn add_schedule(
         gate.map(str::to_string),
         parse_tools(tools),
     )?;
+    spec.contract = match split.contract {
+        Some(contract) => Some(contract.finished(&spec.text)?),
+        None => None,
+    };
     spec.username = Some(OPERATOR_USER.to_string());
     let session = lineage_session(store, paths)?;
     spec.session_id = session.id.0.clone();
@@ -256,8 +293,12 @@ fn add_schedule(
         spec.clone(),
         Some(first_at),
     )?;
+    let contract = spec
+        .contract
+        .as_ref()
+        .map_or_else(String::new, |c| format!("\n{}", c.note()));
     Ok(format!(
-        "{}{}",
+        "{}{}{contract}",
         trigger_ops::schedule_created(&task.id, first_at, now, quiet_hours_hold(first_at)),
         tick_note(paths)
     ))
@@ -282,6 +323,26 @@ fn add_watcher(
         .join(" ");
     if command.trim().is_empty() {
         return Err("the watcher needs a command after -- (every 5m build -- make test)".into());
+    }
+    // A watcher runs no model turn, so there is nothing for a contract to
+    // bound: its flags are refused, and `command` (everything after `--`)
+    // is never looked at for them.
+    match ka_agent_core::split_contract_argv(words) {
+        Ok(split) if split.contract.is_none() => {}
+        Ok(_) => {
+            return Err(
+                "a shell watcher runs no model turn, so a contract bounds nothing — drop \
+                 --allow, --forbid, --confirm and --outcome"
+                    .into(),
+            );
+        }
+        Err(_) => {
+            return Err(
+                "a shell watcher takes no contract flags — --allow, --forbid, --confirm and \
+                 --outcome are refused"
+                    .into(),
+            );
+        }
     }
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let (mut spec, name, first_at) =
@@ -352,6 +413,7 @@ fn list(store: &Store, now: &jiff::Zoned, json: bool) -> Result<ExitCode, String
                     "memory_scope": spec.as_ref().map(|s| s.effective_memory_scope().as_str()),
                     "hook_path": spec.as_ref().and_then(|s| s.hook_path.as_deref()),
                     "next_ms": task.scheduled_at_ms,
+                    "contract": spec.as_ref().and_then(|s| s.contract.clone()),
                 })
             })
             .collect();

@@ -47,6 +47,45 @@ fn landlock_git_carve_out(sandbox: &mut toml::Table, backend: Option<ka_sandbox:
     }
 }
 
+/// A task contract as the file ka's `/contract <path>` and `[spec]
+/// contract` load: built with ka's own type, so what the engine opens is
+/// a contract it has already parsed. `Err` for a contract ka would
+/// refuse, or one that confines nothing.
+pub fn contract_toml(contract: &ka_agent_core::TaskContract) -> Result<String, String> {
+    contract.validate()?;
+    let engine = ka_engine::TaskContract {
+        outcome: contract.outcome.trim().to_string(),
+        allowed_paths: contract.allowed_paths.clone(),
+        forbidden_paths: contract.forbidden_paths.clone(),
+        max_diff_lines: None,
+        verify: None,
+        require_human_approval: contract.require_human_approval.clone(),
+    };
+    toml::to_string(&engine).map_err(|e| format!("task contract: {e}"))
+}
+
+/// The layer with ka's `[spec] contract` pointing at `path`: the engine
+/// loads the contract as it opens, before any turn, and refuses the open
+/// when the file does not parse. A contract the operator's layer names is
+/// replaced — the task's bounds are the word that holds for this worker.
+pub fn with_spec_contract(layer: Option<String>, path: &std::path::Path) -> Result<String, String> {
+    let mut doc: toml::Table = match layer {
+        Some(text) => text.parse().map_err(|e| format!("engine layer: {e}"))?,
+        None => toml::Table::new(),
+    };
+    let spec = doc
+        .entry("spec")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(spec) = spec.as_table_mut() else {
+        return Err("engine layer: `[spec]` is not a table".into());
+    };
+    spec.insert(
+        "contract".into(),
+        toml::Value::String(path.to_string_lossy().into_owned()),
+    );
+    toml::to_string(&doc).map_err(|e| format!("engine layer: {e}"))
+}
+
 /// Whether the layer Ka Agent composes for the operator carries a fast
 /// role (`[roles] fast`): the operator's own row in `user_layer`, or the
 /// one composed from `background_model`. The engine runs its chores on
@@ -1747,5 +1786,73 @@ snapshots = "git"
         assert_eq!(engine.mcp.len(), 1);
         assert_eq!(engine.mcp[0].name, "my_srv");
         assert_eq!(engine.mcp[0].command.as_deref(), Some("new-srv"));
+    }
+}
+
+#[cfg(test)]
+mod task_contract_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn contract() -> ka_agent_core::TaskContract {
+        ka_agent_core::TaskContract::new(
+            "changelog only",
+            &["CHANGELOG.md".to_string()],
+            &[".env*".to_string()],
+            &["bash".to_string()],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_contract_file_is_one_ka_loads() {
+        let text = contract_toml(&contract()).unwrap();
+        let back = ka_engine::contract::parse_contract(&text, "contract", false).unwrap();
+        assert_eq!(back.outcome, "changelog only");
+        assert_eq!(back.allowed_paths, ["CHANGELOG.md"]);
+        assert_eq!(back.forbidden_paths, [".env*"]);
+        assert_eq!(back.require_human_approval, ["bash"]);
+        // The fields Ka Agent does not take stay out of the file.
+        assert!(!text.contains("verify"));
+        assert!(!text.contains("max_diff_lines"));
+    }
+
+    #[test]
+    fn a_contract_that_confines_nothing_has_no_file() {
+        let bare = ka_agent_core::TaskContract {
+            outcome: "nothing".into(),
+            ..Default::default()
+        };
+        let err = contract_toml(&bare).unwrap_err();
+        assert!(err.contains("at least one clause"), "{err}");
+    }
+
+    #[test]
+    fn the_spec_contract_joins_any_layer() {
+        let path = std::path::Path::new("/data/contracts/job.toml");
+        let none = with_spec_contract(None, path).unwrap();
+        let doc: toml::Table = none.parse().unwrap();
+        assert_eq!(
+            doc["spec"]["contract"].as_str(),
+            Some("/data/contracts/job.toml")
+        );
+
+        // A layer with its own `[spec]` table and its own contract: the
+        // table is kept, the task's contract replaces the operator's.
+        let joined = with_spec_contract(
+            Some("[spec]\ncontract = \"/old.toml\"\nmodel = \"a/b\"\n".to_string()),
+            path,
+        )
+        .unwrap();
+        let doc: toml::Table = joined.parse().unwrap();
+        assert_eq!(
+            doc["spec"]["contract"].as_str(),
+            Some("/data/contracts/job.toml")
+        );
+        assert_eq!(doc["spec"]["model"].as_str(), Some("a/b"));
+
+        let broken = with_spec_contract(Some("model = ".to_string()), path).unwrap_err();
+        assert!(broken.starts_with("engine layer:"), "{broken}");
     }
 }

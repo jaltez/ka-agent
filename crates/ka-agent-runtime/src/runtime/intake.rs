@@ -1,6 +1,7 @@
 // Inbound handling per user: principal resolution, preflight, submit, the
 // durable queue, retry and stop. Split from runtime.rs (moves only).
 use super::approvals::answer_ask;
+use super::contract;
 use super::events::is_scheduled;
 use super::scheduler::record_trigger_run;
 use super::worker::rt_on_engine_closed;
@@ -316,7 +317,16 @@ fn is_bare_interrupt(text: &str) -> bool {
 
 /// Submit the next queued message of one user, if any. Returns true when a
 /// new cycle is running (session stays `running`).
-pub(super) async fn drain_queue(sh: &Arc<Shared>, who: &Principal, st: &UserHandle) -> bool {
+///
+/// `on_event_loop` says the event pump calls this — it cannot wait for an
+/// event it has yet to deliver — so a contract command parks the drain
+/// and the engine's answer resumes it (`runtime::contract`).
+pub(super) async fn drain_queue(
+    sh: &Arc<Shared>,
+    who: &Principal,
+    st: &UserHandle,
+    on_event_loop: bool,
+) -> bool {
     let (sid, private) = {
         let g = st.lock();
         // Same guard as the session id: a `/new` between two locks could
@@ -334,6 +344,29 @@ pub(super) async fn drain_queue(sh: &Arc<Shared>, who: &Principal, st: &UserHand
     let Some(port) = port else {
         return false;
     };
+    // On the event pump the contract comes first, before anything claims
+    // the message: a command that goes out here parks this drain.
+    if on_event_loop {
+        match contract::begin(
+            sh,
+            st,
+            &port,
+            item.contract.as_ref(),
+            contract::Waiter::Drain {
+                item: item.id.clone(),
+            },
+        )
+        .await
+        {
+            Ok(contract::Step::Ready) => {}
+            // The engine's answer resumes it.
+            Ok(contract::Step::Sent | contract::Step::Parked) => return false,
+            Err(why) => {
+                contract::dropped(sh, &item.id, &why.to_string());
+                return false;
+            }
+        }
+    }
     // Queued messages cross channels too: the transcript sees them the same
     // as directly-submitted ones (drain bypasses handle_message).
     sh.emit_tagged(
@@ -461,6 +494,27 @@ pub(super) async fn drain_queue(sh: &Arc<Shared>, who: &Principal, st: &UserHand
             retryable: retryable_class("internal"),
             message: format!("automation memory compile: {e}"),
         });
+    }
+    // However long it waited, the turn runs under its own contract and
+    // nothing else's: whatever the turn before left active is replaced,
+    // or lifted.
+    if !on_event_loop {
+        match contract::align(sh, st, &port, item.contract.as_ref()).await {
+            Ok(loaded) => {
+                if loaded && let Some(contract) = item.contract.as_ref() {
+                    contract::announce(sh, Some(&item.source), contract);
+                }
+            }
+            Err(why) => {
+                contract::refused(sh, who, Some(&item.source), &mut turn, scheduled, why).await;
+                return false;
+            }
+        }
+    }
+    // From here the engine is running a turn: it takes no contract command
+    // until it says `idle` again.
+    if let Some(live) = st.lock().live.as_mut() {
+        live.engine_idle = false;
     }
     match port
         .submit_full(
@@ -617,20 +671,25 @@ impl Runtime {
         source: &str,
         who: &Principal,
     ) -> Result<(), Error> {
-        self.handle_message_inner(text, source, who, None).await
+        self.handle_message_inner(text, source, who, None, None)
+            .await
     }
 
     /// A cron fire: its creator's principal and its (already clamped) tool
     /// narrowing. `None` = the job requests no narrowing; `Some(list)` is an
     /// allowlist even when the clamp emptied it (never a widening).
+    /// `contract` is the job's own: the fired turn runs under it, and so
+    /// does the message it becomes while it waits in the queue.
     pub async fn handle_cron_message(
         &self,
         text: &str,
         source: &str,
         who: &Principal,
         tools: Option<Vec<String>>,
+        contract: Option<ka_agent_core::TaskContract>,
     ) -> Result<(), Error> {
-        self.handle_message_inner(text, source, who, tools).await
+        self.handle_message_inner(text, source, who, tools, contract)
+            .await
     }
 
     /// A trigger fire (ADR-0005): one ephemeral worker bound to the
@@ -777,6 +836,7 @@ impl Runtime {
                 model,
                 allowed_tools,
                 started_ms,
+                spec.contract.as_ref(),
             )
             .await
         {
@@ -924,6 +984,7 @@ impl Runtime {
         model: Option<String>,
         allowed_tools: Option<Vec<String>>,
         started_ms: i64,
+        contract: Option<&ka_agent_core::TaskContract>,
     ) -> Result<(String, f64, u64, String), String> {
         // Foreign-key order: the lineage session row is created with the
         // trigger; a hand-crafted payload pointing at an unknown session
@@ -961,6 +1022,23 @@ impl Runtime {
             (Some(p), Some(_)) if p.exists() => ka_agent_port::StrandSelector::Path(p.clone()),
             _ => ka_agent_port::StrandSelector::New,
         };
+        // The fire's contract is bound at open, on this worker alone: the
+        // engine loads it before any turn and refuses the open when it
+        // does not parse — a fire never runs under a contract that failed.
+        // A fire has nobody to answer a contract ask, so its asks are
+        // denied below: a write outside the bounds ends the call, not the
+        // fire.
+        if let Some(contract) = contract {
+            contract
+                .validate()
+                .map_err(|e| format!("task contract: {e}"))?;
+            let path = contract::write(&self.sh.paths, contract)
+                .map_err(|e| format!("task contract: {e}"))?;
+            req.engine_layer_toml = Some(
+                ka_agent_port::engine_layer::with_spec_contract(req.engine_layer_toml, &path)
+                    .map_err(|e| format!("task contract: {e}"))?,
+            );
+        }
         // The turn is durable before the submit handshake, exactly like the
         // drain path (gap G8): a crash leaves a recorded interruption.
         let mut turn = Turn::new(lineage_sid.clone(), inbound.to_string());
@@ -1145,11 +1223,12 @@ impl Runtime {
         source: &str,
         who: &Principal,
         tool_override: Option<Vec<String>>,
+        contract: Option<ka_agent_core::TaskContract>,
     ) -> Result<(), Error> {
         let st = self.ensure_user(who)?;
         // The user's own state decides: idle submits, a live turn steers or
         // queues (see `handle_message_active`).
-        self.handle_message_active(text, source, who, &st, tool_override)
+        self.handle_message_active(text, source, who, &st, tool_override, contract)
             .await
     }
 
@@ -1162,6 +1241,7 @@ impl Runtime {
         who: &Principal,
         st: &UserHandle,
         tool_override: Option<Vec<String>>,
+        contract: Option<ka_agent_core::TaskContract>,
     ) -> Result<(), Error> {
         let private = st.lock().session.private;
         self.sh.emit_tagged(
@@ -1281,9 +1361,12 @@ impl Runtime {
                     }
                     // `busy_messages = "steer"`: an operator message lands in
                     // the running reply at the next tool-batch boundary.
-                    // Scheduled turns stay uninterrupted.
+                    // Scheduled turns stay uninterrupted, and so does a
+                    // message under a contract: its bounds hold for a turn
+                    // of its own, not for the reply it would join.
                     let running = self.current_turn_source_for(who);
                     let steerable = !scheduled
+                        && contract.is_none()
                         && self.cfg().busy_messages == "steer"
                         && live.is_some()
                         && !running.as_deref().is_some_and(|s| is_scheduled(Some(s)));
@@ -1318,7 +1401,8 @@ impl Runtime {
                     }
                     let item =
                         QueueItem::new(st.lock().session.id.clone(), text.to_string(), source)
-                            .narrowed(tool_override.clone());
+                            .narrowed(tool_override.clone())
+                            .confined(contract.clone());
                     self.sh.store.enqueue(&item)?;
                     let n = self.sh.store.queue_len(&st.lock().session.id)?;
                     self.sh
@@ -1338,7 +1422,8 @@ impl Runtime {
                     // text to an idle engine that dropped it.
                     let item =
                         QueueItem::new(st.lock().session.id.clone(), text.to_string(), source)
-                            .narrowed(tool_override.clone());
+                            .narrowed(tool_override.clone())
+                            .confined(contract.clone());
                     self.sh.store.enqueue(&item)?;
                     let n = self.sh.store.queue_len(&st.lock().session.id)?;
                     self.sh
@@ -1375,11 +1460,19 @@ impl Runtime {
                 }
                 return Err(e);
             }
-            drain_queue(&self.sh, who, st).await;
+            drain_queue(&self.sh, who, st, false).await;
             return Ok(());
         }
         match self
-            .submit_text_with(text, Vec::new(), Some(source), who, tool_override, false)
+            .submit_text_with(
+                text,
+                Vec::new(),
+                Some(source),
+                who,
+                tool_override,
+                false,
+                contract,
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -1458,6 +1551,7 @@ impl Runtime {
                 who,
                 tool_override,
                 true,
+                None,
             )
             .await
         {
@@ -1538,6 +1632,7 @@ impl Runtime {
 
     /// Submit with per-turn skills (`Command::Prompt.skills`: the engine
     /// injects the full SKILL.md bodies for these names into this turn).
+    #[allow(clippy::too_many_arguments)]
     async fn submit_text_with(
         &self,
         text: &str,
@@ -1546,6 +1641,7 @@ impl Runtime {
         who: &Principal,
         tool_override: Option<Vec<String>>,
         explicit_skill: bool,
+        contract: Option<ka_agent_core::TaskContract>,
     ) -> Result<(), Error> {
         let st = self.ensure_user(who)?;
         // The bridge reads the turn's source, user and role from the store
@@ -1576,7 +1672,9 @@ impl Runtime {
                 // slot frees (never a silent drop).
                 let sid = st.lock().session.id.clone();
                 let item =
-                    QueueItem::new(sid.clone(), text.to_string(), source.unwrap_or("console"));
+                    QueueItem::new(sid.clone(), text.to_string(), source.unwrap_or("console"))
+                        .narrowed(tool_override.clone())
+                        .confined(contract.clone());
                 self.sh.store.enqueue(&item)?;
                 let mut g = st.lock();
                 if g.session.status == SessionStatus::Running {
@@ -1771,6 +1869,24 @@ impl Runtime {
                 retryable: retryable_class("internal"),
                 message: format!("automation memory compile: {e}"),
             });
+        }
+        // The turn runs under its own contract and nothing else's: whatever
+        // an earlier turn left active is replaced, or lifted.
+        match contract::align(&self.sh, &st, &port, contract.as_ref()).await {
+            Ok(loaded) => {
+                if loaded && let Some(contract) = contract.as_ref() {
+                    contract::announce(&self.sh, source, contract);
+                }
+            }
+            Err(why) => {
+                let why = contract::refused(&self.sh, who, source, &mut turn, scheduled, why).await;
+                return Err(why);
+            }
+        }
+        // From here the engine is running a turn: it takes no contract
+        // command until it says `idle` again.
+        if let Some(live) = st.lock().live.as_mut() {
+            live.engine_idle = false;
         }
         match port
             .submit_full(wire, Vec::new(), skills, model, allowed_tools)

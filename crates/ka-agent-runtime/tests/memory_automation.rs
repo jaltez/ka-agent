@@ -160,7 +160,7 @@ async fn scheduled_turn_compiles_without_personal_files_and_restores() {
     let (rt, rec, root) = runtime_with("cycle", r#"{"sleep_ms": 800}, {"text": "cron answer"}"#);
     let before = seed_full_memory(&rt, &root);
 
-    rt.handle_cron_message("status check", "cron:test", &op(), None)
+    rt.handle_cron_message("status check", "cron:test", &op(), None, None)
         .await
         .unwrap();
 
@@ -201,7 +201,7 @@ async fn scheduled_turn_failure_restores_full_memory() {
     );
     let before = seed_full_memory(&rt, &root);
 
-    rt.handle_cron_message("status check", "cron", &op(), None)
+    rt.handle_cron_message("status check", "cron", &op(), None, None)
         .await
         .unwrap();
     wait_idle("scheduled failure", &rt, &rec).await;

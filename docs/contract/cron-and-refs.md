@@ -49,6 +49,53 @@ A cron job is a `kind = 'cron'` task whose `payload` is a `CronSpec`:
   alone. `ka-agent watch …` is the shell's surface for triggers and shell
   watchers (below).
 
+**Task contracts** (optional `contract` in a `CronSpec` or `TriggerSpec`
+payload; absent in every payload written before it existed): what a job's
+turns may do, enforced by ka's engine for the turn — evaluated before
+every allow rule and before the session's mode, so a contracted turn stays
+inside its bounds whatever else would waive the ask.
+
+```json
+{"outcome": "changelog only", "allowed_paths": ["CHANGELOG.md"],
+ "forbidden_paths": [".env*"], "require_human_approval": ["bash"]}
+```
+
+- `allowed_paths`: workspace-relative globs (`src/**`, `Cargo.toml`,
+  `src/` = `src/**`). A write outside them asks — `CONTRACT — path `x` is
+  outside task contract allowed_paths […]. Proceed anyway?` — and is
+  denied where nobody can answer: a trigger fire's asks are denied, so a
+  webhook or schedule trigger never writes outside its bounds.
+  `forbidden_paths` is denied in every mode and may be absolute.
+  `require_human_approval` names tools or globs (`bash`, `github__*`,
+  `bash:git push*`) that always ask. `outcome` is one line the model sees
+  with every turn (`<task-contract>`).
+- Path clauses gate `write`/`edit` targets, not shell commands: a contract
+  that must bind the shell names it, `--confirm bash`. ka's `verify` and
+  `max_diff_lines` are not taken — the first is a shell command the engine
+  runs ungated, the second is counted over a whole strand — and a payload
+  carrying either does not load.
+- One grammar on every surface, before `--` and `--if`: `--allow <glob>`,
+  `--forbid <glob>`, `--confirm <tool>` (each repeatable) and
+  `--outcome <text>` (the job's own text when absent). `/cron add every 1d
+  --allow CHANGELOG.md --confirm bash update the changelog`, the same on
+  `/watch schedule` and `/watch webhook` and on `ka-agent cron add` /
+  `watch add`; the web form and the `task_add`/`task_webhook` ops take the
+  flags on one line (`contract`); the model's `cron_manage` takes `allow`,
+  `forbid`, `confirm` and `outcome`. A contract needs at least one clause;
+  a reminder or a shell watcher takes none — neither runs a model turn.
+- A cron's contract is bound for its turn alone, on the live worker: the
+  engine confirms the load before the prompt goes out, and the next turn
+  replaces or lifts it. A message under a contract is never steered into a
+  running reply — it queues and runs as a turn of its own, and keeps its
+  contract in the queue (`queue.contract`, schema v25). No turn starts
+  under a contract that failed to load: the message is refused with the
+  reason, a queued one is dropped with it. A trigger's is bound at open on
+  its own worker (`[spec] contract`), which refuses the open when the file
+  does not parse.
+- A contract ask is a person's to answer every time: `always` and "allow
+  for this session" refuse it, and no stored rule or session-allow answers
+  it (`rbac.md`).
+
 **Recurrence semantics**: `every N…` interval (model jobs: ≥ 60 s), or
 operator `every day at HH:MM` / `every <weekday> at HH:MM` in the
 configured local timezone — no raw cron expressions. Durations are capped
@@ -189,8 +236,10 @@ kinds:
 
 **Surfaces**: `ka-agent watch list` (a webhook's address, and whether
 its secret is set), `watch add webhook <hook-path> <prompt…>`
-(`--secret`, `--filter`, `--max-body-kib`, `--tools`, `--preflight`),
-`watch add schedule <every …> <prompt…>` (`--gate`, `--tools`), `watch add
+(`--secret`, `--filter`, `--max-body-kib`, `--tools`, `--preflight`, and
+the contract flags `--allow`, `--forbid`, `--confirm`, `--outcome`),
+`watch add schedule <every …> <prompt…>` (`--gate`, `--tools`, and the
+same contract flags), `watch add
 watcher <every …> <name> [--wake] -- <command…>` (the operator's alone: no
 model runs, you hear from it only when it prints), `watch
 pause|resume|run|runs|rm <id>`, and `watch scope <id>
@@ -233,6 +282,11 @@ webhook's scope with `ka-agent watch scope <id> automation|creator`;
 schedule triggers refuse the command. An `automation` fire also writes a
 per-trigger active marker so a concurrent live turn's memory tools fail
 closed, and clears it at the tail (stale markers expire after one hour).
+
+A trigger may carry a task contract ("Task contracts", under Cron). Its
+fire has nobody to answer a contract ask, so a write outside
+`allowed_paths` is denied and audited (`deny: a trigger turn may not ask`),
+and a forbidden one is refused outright; the fire itself completes.
 
 Degradation contract: every fire appends a `runs` row
 (`kind = "trigger"`, `ref_id` = task id; the preflight gate adds

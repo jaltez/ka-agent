@@ -713,3 +713,203 @@ async fn session_diff_answer_names_a_spill_file_the_daemon_can_read() {
     );
     session.close().await.unwrap();
 }
+
+/// A task contract file, as the runtime writes it for a task.
+fn contract_file(env: &Env, allowed: &[&str]) -> PathBuf {
+    let contract = ka_agent_core::TaskContract::new(
+        "changelog only",
+        &allowed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let path = env.root.join("contract.toml");
+    std::fs::write(
+        &path,
+        ka_agent_port::engine_layer::contract_toml(&contract).unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+/// The refusal a permission ask offers (its last option).
+fn deny_choice(options: &[String]) -> usize {
+    options
+        .iter()
+        .position(|o| o.eq_ignore_ascii_case("deny"))
+        .unwrap_or(options.len().saturating_sub(1))
+}
+
+/// 9. A task contract bounds the turn from inside the engine. A write
+///    outside `allowed_paths` asks although an allow rule would have
+///    answered it; the write inside the bounds ran on that rule alone;
+///    a refusal leaves nothing behind.
+#[tokio::test]
+async fn a_spec_contract_asks_before_the_allow_rules() {
+    let env = Env::new("spec-contract");
+    let file = contract_file(&env, &["ok.txt"]);
+    let scenario = env.scenario(
+        "scen",
+        r#"{"steps":[
+            {"call":{"tool":"write","args":{"path":"ok.txt","content":"ok"}}},
+            {"call":{"tool":"write","args":{"path":"outside.txt","content":"no"}}},
+            {"text":"done"}]}"#,
+    );
+    let mut req = env.open(StrandSelector::New, None, None, Some(scenario));
+    req.auto_allow = vec!["write".into()];
+    req.engine_layer_toml =
+        Some(ka_agent_port::engine_layer::with_spec_contract(None, &file).unwrap());
+    let (session, mut rx) = open_session(req).await;
+    collect_until(&mut rx, |e| matches!(e, PortEvent::Bootstrap { .. })).await;
+
+    session
+        .submit("update the changelog".into(), Vec::new(), Vec::new())
+        .await
+        .unwrap();
+    let events = collect_until(&mut rx, |e| matches!(e, PortEvent::Ask { .. })).await;
+    let Some(PortEvent::Ask {
+        ask_id,
+        question,
+        options,
+        ..
+    }) = events
+        .iter()
+        .find(|e| matches!(e, PortEvent::Ask { .. }))
+        .cloned()
+    else {
+        panic!("no ask in {events:?}")
+    };
+    assert!(
+        ka_agent_core::TaskContract::is_contract_ask(&question),
+        "{question}"
+    );
+    assert!(
+        question.contains("`outside.txt`") && question.contains("ok.txt"),
+        "{question}"
+    );
+    // One card for the two calls of one response: the in-scope write is
+    // not asked about.
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, PortEvent::Ask { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+
+    session.answer(ask_id, deny_choice(&options)).await.unwrap();
+    let rest = collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(
+        rest.iter()
+            .any(|e| matches!(e, PortEvent::TurnFinished { stop, .. } if stop == "done")),
+        "{rest:?}"
+    );
+    // The in-scope write ran on the allow rule; the refused one left nothing.
+    assert_eq!(
+        std::fs::read_to_string(env.workspace().join("ok.txt")).unwrap(),
+        "ok"
+    );
+    assert!(!env.workspace().join("outside.txt").exists());
+    session.close().await.unwrap();
+}
+
+/// 10. The runtime command loads the same contract on a running engine
+///     and `off` lifts it: the turn under it asks, the next one writes
+///     freely. A file that does not parse changes nothing.
+#[tokio::test]
+async fn the_contract_command_loads_and_clears_on_a_live_engine() {
+    let env = Env::new("contract-command");
+    let file = contract_file(&env, &["ok.txt"]);
+    let scenario = env.scenario(
+        "scen",
+        r#"{"steps":[
+            {"call":{"tool":"write","args":{"path":"outside.txt","content":"no"}}},
+            {"end_turn":true},
+            {"call":{"tool":"write","args":{"path":"free.txt","content":"yes"}}},
+            {"end_turn":true},
+            {"call":{"tool":"write","args":{"path":"later.txt","content":"yes"}}}]}"#,
+    );
+    let mut req = env.open(StrandSelector::New, None, None, Some(scenario));
+    req.auto_allow = vec!["write".into()];
+    let (session, mut rx) = open_session(req).await;
+    collect_until(&mut rx, |e| matches!(e, PortEvent::Bootstrap { .. })).await;
+
+    session.load_contract(file).await.unwrap();
+    let loaded = collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(
+        loaded
+            .iter()
+            .any(|e| matches!(e, PortEvent::Note(t) if t.starts_with("contract · changelog only"))),
+        "{loaded:?}"
+    );
+
+    session
+        .submit("one".into(), Vec::new(), Vec::new())
+        .await
+        .unwrap();
+    let events = collect_until(&mut rx, |e| matches!(e, PortEvent::Ask { .. })).await;
+    let Some(PortEvent::Ask {
+        ask_id,
+        question,
+        options,
+        ..
+    }) = events
+        .iter()
+        .find(|e| matches!(e, PortEvent::Ask { .. }))
+        .cloned()
+    else {
+        panic!("no ask in {events:?}")
+    };
+    assert!(
+        ka_agent_core::TaskContract::is_contract_ask(&question) && question.contains("outside.txt"),
+        "{question}"
+    );
+    session.answer(ask_id, deny_choice(&options)).await.unwrap();
+    collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(!env.workspace().join("outside.txt").exists());
+
+    session.clear_contract().await.unwrap();
+    let cleared = collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(
+        cleared
+            .iter()
+            .any(|e| matches!(e, PortEvent::Note(t) if t == "contract · off")),
+        "{cleared:?}"
+    );
+    session
+        .submit("two".into(), Vec::new(), Vec::new())
+        .await
+        .unwrap();
+    let turn = collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(
+        turn.iter().all(|e| !matches!(e, PortEvent::Ask { .. })),
+        "{turn:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.workspace().join("free.txt")).unwrap(),
+        "yes"
+    );
+
+    let broken = env.root.join("broken.toml");
+    std::fs::write(&broken, "verify = \"true\"\n").unwrap();
+    session.load_contract(broken).await.unwrap();
+    let failed = collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(
+        failed
+            .iter()
+            .any(|e| matches!(e, PortEvent::Note(t) if t.starts_with("contract error"))),
+        "{failed:?}"
+    );
+    session
+        .submit("three".into(), Vec::new(), Vec::new())
+        .await
+        .unwrap();
+    let turn = collect_until(&mut rx, |e| matches!(e, PortEvent::Idle)).await;
+    assert!(
+        turn.iter().all(|e| !matches!(e, PortEvent::Ask { .. })),
+        "{turn:?}"
+    );
+    assert!(env.workspace().join("later.txt").exists());
+    session.close().await.unwrap();
+}

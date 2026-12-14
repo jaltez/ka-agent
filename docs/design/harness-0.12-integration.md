@@ -204,9 +204,14 @@ and the whole suite on the bare re-pin, before any decision was taken.
     approval surface sees — the operator's call to make in
     `engine_layer`, as with `[[rules]] allow`, not ka-agent's default.
   - `[spec] contract` and `Command::Contract`: an operator can pin a
-    contract for their sessions from `engine_layer` today. A contract
-    per ka-agent task or plan (paths a cron run may touch) is a feature
-    of ka-agent's own, not a re-pin item.
+    contract for their sessions from `engine_layer`. A contract per task
+    — paths a cron or trigger run may touch — is ka-agent's own feature
+    and landed right after this round (`docs/contract/cron-and-refs.md`,
+    "Task contracts"): a trigger's is bound at open through
+    `[spec] contract`, a cron's through `Command::Contract` for its turn
+    alone. Only the restricting clauses are taken: `verify` is a shell
+    command the engine runs ungated, and `max_diff_lines` is counted over
+    a whole strand.
   - The OpenTelemetry `gen_ai` exporter, `ka board`, the `/diff` dock,
     change receipts, `ka audit`, the `/calls` ledger, session hopping
     and skill evals live in the `ka` binary and its TUI, not in the

@@ -6,7 +6,7 @@
 //! and the operations on a live one cover all three. The rules and the
 //! words are `trigger_ops`'s, shared with `ka-agent watch`.
 
-use super::schedule::{gate_allowed, gate_refused};
+use super::schedule::{contract_refused, gate_allowed, gate_refused, take_contract, with_contract};
 use super::{CmdFuture, Ctx, Outcome};
 use ka_agent_core::TriggerMemoryScope;
 use ka_agent_runtime::Runtime;
@@ -35,6 +35,10 @@ fn watch_usage() -> String {
             .to_string(),
         "  /watch webhook <path> <prompt>              each POST to /api/hook/<path> starts a \
          turn"
+            .to_string(),
+        "  schedule and webhook take contract flags: --allow <glob> · --forbid <glob> · --confirm \
+         <tool> · --outcome <text> (a fire outside the contract's bounds is denied; path clauses \
+         do not bind shell commands — add --confirm bash)"
             .to_string(),
         "  /watch rm|pause|resume|run|runs <id> · /watch scope <id> automation|creator".to_string(),
     ]
@@ -69,6 +73,9 @@ fn watch_command(
             if args.contains(" -- ") || args.trim_end().ends_with(" --") {
                 add_shell_watch(runtime, source, who, &args)
             } else {
+                if let Some(why) = contract_refused(&args) {
+                    return format!("! [watch] {why}");
+                }
                 // No command, no prompt marker: refuse to guess, since the
                 // two kinds spend differently.
                 [
@@ -144,7 +151,7 @@ fn split_head(s: &str) -> (&str, &str) {
 /// Pull `--name value` (or a valueless `--name`) out of a command's
 /// arguments, wherever it stands. A value may be quoted (`'…'` or `"…"`)
 /// to carry spaces. Returns the remaining text, trimmed.
-fn take_flag(
+pub(super) fn take_flag(
     args: &str,
     name: &str,
     takes_value: bool,
@@ -200,7 +207,7 @@ fn take_flag(
 }
 
 /// Where `--name` stands as a whole word.
-fn flag_at(args: &str, name: &str) -> Option<usize> {
+pub(super) fn flag_at(args: &str, name: &str) -> Option<usize> {
     let bytes = args.as_bytes();
     let mut from = 0;
     while let Some(p) = args[from..].find(name) {
@@ -263,7 +270,8 @@ fn add_webhook(
     tail: &str,
 ) -> String {
     let webhook_usage = "usage: /watch webhook <path> <what to do with each delivery> \
-         [--filter '<regex>'] [--max-body <KiB>] [--tools a,b] [--preflight]";
+         [--filter '<regex>'] [--max-body <KiB>] [--tools a,b] [--preflight] [--allow <glob> \
+         --forbid <glob> --confirm <tool> --outcome <text>]";
     let (rest, filter) = match take_flag(tail, "--filter", true) {
         Ok(v) => v,
         Err(e) => return format!("! [watch] {e}"),
@@ -284,10 +292,21 @@ fn add_webhook(
         Ok(v) => v,
         Err(e) => return format!("! [watch] {e}"),
     };
+    let (rest, contract) = match take_contract(&rest) {
+        Ok(v) => v,
+        Err(e) => return format!("! [watch] {e}"),
+    };
     let (path, prompt) = split_head(&rest);
     if path.is_empty() || prompt.is_empty() {
         return webhook_usage.to_string();
     }
+    let contract = match contract {
+        Some(c) => match c.finished(prompt) {
+            Ok(c) => Some(c),
+            Err(e) => return format!("! [watch] {e}"),
+        },
+        None => None,
+    };
     let max_body_bytes = match max_body.as_deref().map(str::trim) {
         None => None,
         Some(kib) => match kib.parse::<u64>() {
@@ -302,7 +321,7 @@ fn add_webhook(
             }
         },
     };
-    add_webhook_trigger(
+    let reply = add_webhook_trigger(
         runtime,
         source,
         who,
@@ -314,8 +333,10 @@ fn add_webhook(
             max_body_bytes,
             tools: tool_list(tools),
             preflight: preflight.is_some(),
+            contract: contract.clone(),
         },
-    )
+    );
+    with_contract(reply, contract.as_ref())
 }
 
 /// A webhook trigger from fields a surface already holds: the chat command
@@ -343,7 +364,8 @@ pub fn add_webhook_trigger(
 
 fn schedule_usage() -> String {
     "usage: /watch schedule <when> <prompt> — in 2h30m · every 1h · every day at 08:00 · every \
-     weekday at 9 · every mon,wed,fri at 18:00 · every month on the 1st at 9"
+     weekday at 9 · every mon,wed,fri at 18:00 · every month on the 1st at 9 — contract flags: \
+     --allow <glob> · --forbid <glob> · --confirm <tool> · --outcome <text>"
         .to_string()
 }
 
@@ -360,6 +382,10 @@ fn add_schedule(
     if gate.is_some() && !gate_allowed(source, who) {
         return gate_refused("watch");
     }
+    let (rest, contract) = match take_contract(&rest) {
+        Ok(v) => v,
+        Err(e) => return format!("! [watch] {e}"),
+    };
     let (rest, tools) = match take_flag(&rest, "--tools", true) {
         Ok(v) => v,
         Err(e) => return format!("! [watch] {e}"),
@@ -367,18 +393,27 @@ fn add_schedule(
     let tools = tool_list(tools);
     if let Err(e) = runtime.validate_cron_tools(&who.role, &tools) {
         return format!("! [watch] {e}");
-    }
+    };
     let words: Vec<&str> = rest.split_whitespace().collect();
     let now = runtime.now_zoned();
-    let (spec, first_at) = match trigger_ops::schedule_spec(&words, source, &now, gate, tools) {
+    let (mut spec, first_at) = match trigger_ops::schedule_spec(&words, source, &now, gate, tools) {
         Ok(v) => v,
         Err(e) if e.starts_with("usage:") => return schedule_usage(),
         Err(e) => return format!("! [watch] {e}"),
     };
+    let contract = match contract {
+        Some(c) => match c.finished(&spec.text) {
+            Ok(c) => Some(c),
+            Err(e) => return format!("! [watch] {e}"),
+        },
+        None => None,
+    };
+    spec.contract = contract.clone();
     match runtime.add_trigger(spec, Some(first_at), who) {
-        Ok(id) => {
-            trigger_ops::schedule_created(&id, first_at, &now, runtime.quiet_hours_hold(first_at))
-        }
+        Ok(id) => with_contract(
+            trigger_ops::schedule_created(&id, first_at, &now, runtime.quiet_hours_hold(first_at)),
+            contract.as_ref(),
+        ),
         Err(e) => format!("! [watch] {e}"),
     }
 }
@@ -406,6 +441,10 @@ fn add_shell_watch(
     let Some((head, command)) = args.split_once(" -- ") else {
         return format!("{watch_usage} — the command follows --");
     };
+    // A watcher runs a command, not a model: nothing for a contract.
+    if let Some(why) = contract_refused(head) {
+        return format!("! [watch] {why}");
+    }
     // `--wake` may stand before the separator or as the very last word.
     let (head, wake) = match take_flag(head, "--wake", false) {
         Ok(v) => v,

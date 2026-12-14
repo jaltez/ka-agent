@@ -1156,6 +1156,145 @@ fn doctor_fix_tightens_loose_permissions() {
     }
 }
 
+/// A contract bounds a webhook's or a schedule's turns: the CLI's flags
+/// end up on the stored spec, are shown in both listings, and are refused
+/// where no model turn runs.
+#[test]
+fn watch_cli_stores_contracts_and_refuses_them_for_watchers() {
+    let root = temp_root("watch-contract");
+    std::fs::write(root.join("config.toml"), "mode = \"guarded\"\n").unwrap();
+    let run = |args: &[&str]| {
+        let o = ka(&root, args);
+        (o.status.success(), text(&o))
+    };
+    let triggers = |out: &str| -> Vec<serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(out.trim())
+            .unwrap_or_else(|e| panic!("{e}: {out}"))["triggers"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    let (ok, out) = run(&[
+        "watch",
+        "add",
+        "webhook",
+        "ci/ping",
+        "triage",
+        "--allow",
+        "notes/*.md",
+        "--forbid",
+        ".env*",
+        "--outcome",
+        "keep the triage notes current",
+    ]);
+    assert!(
+        ok && out.contains("contract: allow notes/*.md · forbid .env*"),
+        "{out}"
+    );
+    assert!(out.contains("shell commands are not path-checked"), "{out}");
+    let (ok, out) = run(&[
+        "watch",
+        "add",
+        "schedule",
+        "every",
+        "1h",
+        "check",
+        "the",
+        "build",
+        "--allow",
+        "src/**",
+        "--confirm",
+        "bash",
+    ]);
+    assert!(
+        ok && out.contains("contract: allow src/** · confirm bash"),
+        "{out}"
+    );
+    assert!(!out.contains("path-checked"), "{out}");
+
+    // Both carry their contract: the full object in JSON, a summary in text.
+    let (ok, out) = run(&["watch", "list", "--json"]);
+    assert!(ok, "{out}");
+    let rows = triggers(&out);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let hook = rows.iter().find(|r| r["kind"] == "webhook").unwrap();
+    assert_eq!(hook["contract"]["outcome"], "keep the triage notes current");
+    assert_eq!(
+        hook["contract"]["allowed_paths"],
+        serde_json::json!(["notes/*.md"])
+    );
+    assert_eq!(
+        hook["contract"]["forbidden_paths"],
+        serde_json::json!([".env*"])
+    );
+    let schedule = rows.iter().find(|r| r["kind"] == "schedule").unwrap();
+    assert_eq!(schedule["contract"]["outcome"], "check the build");
+    assert_eq!(
+        schedule["contract"]["require_human_approval"],
+        serde_json::json!(["bash"])
+    );
+    let (ok, out) = run(&["watch", "list"]);
+    assert!(
+        ok && out.contains(" · contract=[allow notes/*.md · forbid .env*]")
+            && out.contains(" · contract=[allow src/** · confirm bash]"),
+        "{out}"
+    );
+
+    // A watcher runs no model turn: the flags are refused before anything
+    // is stored, and the ones after `--` stay in its command.
+    let (ok, out) = run(&[
+        "watch", "add", "watcher", "every", "1h", "build", "--allow", "a.rs", "--", "make",
+    ]);
+    assert!(
+        !ok && out.contains("unexpected argument '--allow' found"),
+        "{out}"
+    );
+    let (ok, out) = run(&["watch", "list", "--json"]);
+    assert!(ok && triggers(&out).len() == 2, "{out}");
+    let (ok, out) = run(&[
+        "watch", "add", "watcher", "every", "1h", "build", "--", "echo", "--allow", "a.rs",
+    ]);
+    assert!(ok, "{out}");
+
+    // What the store holds: the schedule's `TriggerSpec` carries the
+    // contract, the watcher's command keeps its own `--allow` verbatim.
+    let store = ka_agent_store::Store::open(&root.join("data/state.db")).unwrap();
+    let stored = store
+        .trigger_tasks()
+        .unwrap()
+        .into_iter()
+        .filter_map(|t| ka_agent_core::TriggerSpec::from_payload(t.payload.as_deref()?))
+        .collect::<Vec<_>>();
+    let schedule = stored.iter().find(|s| s.text == "check the build").unwrap();
+    let contract = schedule.contract.as_ref().unwrap();
+    assert_eq!(contract.allowed_paths, ["src/**"]);
+    assert_eq!(contract.require_human_approval, ["bash"]);
+    assert_eq!(contract.outcome, "check the build");
+    let watchers = store
+        .cron_tasks()
+        .unwrap()
+        .into_iter()
+        .filter_map(|t| ka_agent_core::CronSpec::from_payload(t.payload.as_deref()?))
+        .filter(|s| s.mode.is_shell_watch())
+        .collect::<Vec<_>>();
+    assert_eq!(watchers.len(), 1, "{watchers:?}");
+    assert_eq!(watchers[0].text, "echo --allow a.rs");
+    assert!(watchers[0].contract.is_none());
+
+    // A bad clause fails with its reason.
+    let (ok, out) = run(&[
+        "watch", "add", "webhook", "ci/ping", "triage", "--allow", "/etc/**",
+    ]);
+    assert!(
+        !ok && out.contains("an allowed pattern is relative to the workspace"),
+        "{out}"
+    );
+    let (ok, out) = run(&["watch", "add", "schedule", "every", "1h", "x", "--forbid"]);
+    assert!(!ok && out.contains("`--forbid` needs a value"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `--json` belongs to the subcommands that answer in JSON (`list`,
 /// `runs`): it is offered there, and nowhere it would do nothing.
 #[test]
