@@ -443,8 +443,9 @@ fn plan_stop_removes_the_queued_repair() {
         &root,
         "stop.sc",
         r#"{ "steps": [
-            {"sleep_ms": 600},
+            {"sleep_ms": 1500},
             {"text": "ran the plan"},
+            {"end_turn": true},
             {"sleep_ms": 4000},
             {"text": "hello answer"}
         ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }"#,
@@ -460,8 +461,11 @@ fn plan_stop_removes_the_queued_repair() {
     // Arrives mid-run-turn: queues ahead of the repair (FIFO).
     chat.send("hello there");
     chat.expect("repair 1/3 queued", Duration::from_secs(60));
-    // The drain started the ordinary message's turn; the repair waits
-    // behind it. Drop the plan (and its queued repair) mid-turn.
+    // The drain started the ordinary message's turn — scripted slow, so
+    // the repair waits behind it for seconds, not for the blink of an
+    // empty reply (the `end_turn` above is what keeps the script's second
+    // half out of the plan's own turn). Drop the plan (and its queued
+    // repair) mid-turn.
     chat.send("/plan stop plan_e2e_stop");
     chat.expect("abandoned — queued repair removed", Duration::from_secs(30));
     chat.expect("hello answer", Duration::from_secs(30));
