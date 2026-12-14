@@ -160,7 +160,15 @@ V-06b — HTTP 200, no events for the dropped prompt). Ka Agent therefore:
   boundary (flush, episodic index, queue drain), and it never drains the
   queue into a live cycle (a mid-cycle `prompt` is dropped by the engine —
   hence the runtime owns the queue and `drain_queue` is the only submitter;
-  steering uses `steer`, not `submit`).
+  steering uses `steer`, not `submit`);
+- keeps the same rule for its one-shot children — a scout, a dream, a
+  trigger fire and a webhook's preflight gate each open a worker, submit
+  once and wait. Their wait ends on the `idle` that follows a turn event,
+  never on an `idle` ahead of one: the engine also reports `idle` when a
+  maintenance update is handled before the queued prompt (a `kagent`
+  bridge verified late), and the turn starts right after it
+  (`crates/ka-agent-runtime/src/runtime/child_turn.rs`). Breaking on that
+  first `idle` read a child that had answered as `scout turn ended done`.
 
 `submit` while a cycle is live is a caller bug: the port layer never sends
 it — `drain_queue` is the only submitter, so the situation cannot arise by

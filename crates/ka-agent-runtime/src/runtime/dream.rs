@@ -212,8 +212,13 @@ impl Runtime {
             let mut cost_usd = 0.0f64;
             let mut tokens = 0u64;
             let mut failure: Option<String> = None;
+            let mut gate = super::child_turn::ChildTurn::default();
             loop {
-                match rx.recv().await {
+                let got = rx.recv().await;
+                if got.as_ref().is_some_and(|ev| gate.idle_closes(ev)) {
+                    break;
+                }
+                match got {
                     Some(PortEvent::DeltaText(delta)) => text.push_str(&delta),
                     Some(PortEvent::Ask {
                         ask_id,
@@ -250,7 +255,9 @@ impl Runtime {
                         cost_usd = cost;
                         tokens = count;
                     }
-                    Some(PortEvent::Idle) => break,
+                    // Never the closing one (`ChildTurn`): the engine
+                    // settling ahead of the turn.
+                    Some(PortEvent::Idle) => {}
                     Some(PortEvent::EngineClosed) => {
                         failure = Some("dream child closed before answering".to_string());
                         break;

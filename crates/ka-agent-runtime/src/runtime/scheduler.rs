@@ -2324,8 +2324,13 @@ impl Runtime {
             let mut tokens = 0u64;
             let mut cost = 0.0f64;
             let mut settled = false;
+            let mut gate = super::child_turn::ChildTurn::default();
             loop {
-                match rx.recv().await {
+                let got = rx.recv().await;
+                if got.as_ref().is_some_and(|ev| gate.idle_closes(ev)) {
+                    break;
+                }
+                match got {
                     Some(ka_agent_port::PortEvent::DeltaText(delta)) => text.push_str(&delta),
                     Some(ka_agent_port::PortEvent::Ask {
                         ask_id, options, ..
@@ -2345,7 +2350,9 @@ impl Runtime {
                         cost = cost_usd;
                         tokens = t;
                     }
-                    Some(ka_agent_port::PortEvent::Idle) => break,
+                    // Never the closing one (`ChildTurn`): the engine
+                    // settling ahead of the turn.
+                    Some(ka_agent_port::PortEvent::Idle) => {}
                     Some(ka_agent_port::PortEvent::EngineClosed) => break,
                     Some(_) => {}
                     None => break,

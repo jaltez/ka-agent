@@ -30,6 +30,7 @@ use crate::surface::Surface;
 
 mod approvals;
 mod checkpoint;
+mod child_turn;
 mod config;
 mod contract;
 mod dream;

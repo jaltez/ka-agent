@@ -139,6 +139,38 @@ fn scenario_port(root: &Path, steps: &str) -> WorkerPort {
     }
 }
 
+/// A fake worker whose engine settles ahead of the queued prompt: `idle`
+/// between the session bootstrap and `turn_started` — what a real child
+/// produces under load when its `kagent` bridge is verified late — and
+/// then answers.
+#[cfg(unix)]
+fn settling_port(root: &Path) -> WorkerPort {
+    let wrapper = root.join("settling.sh");
+    write_executable(
+        &wrapper,
+        r#"#!/bin/sh
+printf '%s\n' '{"ev":"ready"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"open"'*) printf '%s\n' '{"ev":"strand","id":"strand_test","path":null}' ;;
+    *'"op":"submit"'*)
+      printf '%s\n' '{"ev":"ka","event":{"type":"idle"}}'
+      printf '%s\n' '{"ev":"ka","event":{"type":"turn_started","context":{"used":10,"window":1000000}}}'
+      printf '%s\n' '{"ev":"ka","event":{"type":"delta","kind":{"text":"found it"}}}'
+      printf '%s\n' '{"ev":"ka","event":{"type":"turn_finished","stop":"done","usage":{"input":1,"output":1,"cache_read":0,"cache_write":0,"cost":0.001}}}'
+      printf '%s\n' '{"ev":"ka","event":{"type":"idle"}}'
+      ;;
+    *'"op":"close"'*) exit 0 ;;
+  esac
+done
+"#,
+    );
+    WorkerPort {
+        binary: wrapper,
+        scenario_override: None,
+    }
+}
+
 /// A port whose worker tees its stdin (every protocol line, including the
 /// prompt) into `<root>/stdin.<pid>`, so a test can read what the child was
 /// actually given.
@@ -278,6 +310,23 @@ async fn scout_runs_a_read_only_child_and_returns_the_summary() {
     assert!(runs[0].cost_usd.is_some(), "no cost booked: {runs:?}");
     // Nothing of the child outlives the call.
     assert_eq!(rt.live_worker_count(), 0);
+}
+
+/// The `idle` ahead of the turn is the engine settling, not the answer's
+/// end: the call waits for the turn and returns what it said.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_ahead_of_the_turn_does_not_end_the_scout_call() {
+    let (rt, store, _rec, _root) =
+        scout_runtime("settling", settling_port, |cfg| cfg.scout.timeout_secs = 30);
+    let reply = rt
+        .run_scout(&op(), "where do the deploy docs live?")
+        .await
+        .unwrap();
+    assert!(reply.contains("found it"), "{reply}");
+    let runs = scout_runs(&store);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].status, "succeeded", "{runs:?}");
 }
 
 /// The prompt the child receives: a context line and the question — its own

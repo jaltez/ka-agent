@@ -1089,6 +1089,7 @@ impl Runtime {
         let mut engine_error: Option<String> = None;
         let mut closed = false;
         let mut last_activity = std::time::Instant::now();
+        let mut gate = super::child_turn::ChildTurn::default();
         loop {
             let wait = if abort_secs > 0 {
                 std::time::Duration::from_millis(1000)
@@ -1109,6 +1110,9 @@ impl Runtime {
                     continue;
                 }
             };
+            if ev.as_ref().is_some_and(|event| gate.idle_closes(event)) {
+                break;
+            }
             match ev {
                 Some(PortEvent::DeltaText(delta)) => {
                     answer.push_str(&delta);
@@ -1164,7 +1168,9 @@ impl Runtime {
                     tokens = count;
                     last_activity = std::time::Instant::now();
                 }
-                Some(PortEvent::Idle) => break,
+                // Never the closing one (`ChildTurn`): the engine settling
+                // ahead of the turn.
+                Some(PortEvent::Idle) => {}
                 Some(PortEvent::EngineClosed) => {
                     closed = true;
                     break;
