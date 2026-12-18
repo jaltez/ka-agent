@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Ka Agent plugin host: manifest v1, signed archives, bubblewrap sandbox (SEED.md Phase 5)"
+description = "Ka Agent plugin host: manifest v1, signed archives, the plugin sandbox — bubblewrap on Linux, Seatbelt on macOS (SEED.md Phase 5)"
 
 [dependencies]
 ka-agent-core = { workspace = true }

@@ -614,7 +614,7 @@ pub fn doctor(
         }
     }
 
-    // Sandbox: plugins need bubblewrap, which is Linux-only today.
+    // Sandbox: plugins run under bubblewrap on Linux, Seatbelt on macOS.
     #[cfg(target_os = "linux")]
     match std::process::Command::new("bwrap")
         .arg("--version")
@@ -629,6 +629,42 @@ pub fn doctor(
             rep.ok(format!("sandbox bubblewrap {v}"));
         }
         _ => rep.warn("bubblewrap missing — plugins cannot run; install bubblewrap"),
+    }
+    // macOS: Seatbelt ships with the system. The probe runs the plugin
+    // sandbox's own profile around `/bin/sh -c :` — the smallest thing a
+    // plugin can be — so it proves sandbox-exec applies the profile and a
+    // shell starts under it, not merely that the binary exists.
+    #[cfg(target_os = "macos")]
+    {
+        let sandbox = ka_agent_plugins::Sandbox {
+            plugin_root: PathBuf::from("/ka-agent-doctor"),
+            command: String::new(),
+            args: Vec::new(),
+            secrets: std::collections::HashMap::new(),
+        };
+        let probe = sandbox
+            .seatbelt_profile(Path::new("/ka-agent-doctor-tmp"))
+            .map_err(|e| e.to_string())
+            .and_then(|profile| {
+                std::process::Command::new(ka_agent_plugins::sandbox::SANDBOX_EXEC)
+                    .args(["-p", &profile, "--", "/bin/sh", "-c", ":"])
+                    .output()
+                    .map_err(|e| e.to_string())
+            });
+        match probe {
+            Ok(out) if out.status.success() => {
+                rep.ok("sandbox seatbelt (/usr/bin/sandbox-exec)".into())
+            }
+            Ok(out) => rep.warn(&format!(
+                "sandbox-exec refused the plugin profile — plugins cannot run; update or \
+                 reinstall macOS: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => rep.warn(&format!(
+                "/usr/bin/sandbox-exec unavailable — plugins cannot run; it ships with \
+                 macOS, reinstall it: {e}"
+            )),
+        }
     }
     // The engine's shell sandbox. ka 0.14 protects `.git/hooks` and
     // `.git/config` on every backend but Landlock, whose rules only
@@ -645,8 +681,8 @@ pub fn doctor(
              repositories) — install bubblewrap to close it",
         );
     }
-    #[cfg(not(target_os = "linux"))]
-    rep.info("plugins need Linux");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    rep.info("plugins need Linux (bubblewrap) or macOS (Seatbelt)");
     // Windows prerequisites (plan 4.6): the service is a Task Scheduler
     // entry and the console is driven through the Windows API.
     #[cfg(target_os = "windows")]

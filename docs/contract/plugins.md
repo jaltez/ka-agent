@@ -1,14 +1,16 @@
 # Plugin contract — M8 (SEED.md §6, Phase 5)
 
 Third-party plugins without trusting third-party code: a plugin is an
-MCP-stdio subprocess the **bridge** spawns inside a bubblewrap sandbox.
+MCP-stdio subprocess the **bridge** spawns inside a sandbox — bubblewrap on
+Linux, Seatbelt on macOS; Windows has no sandbox and refuses plugins.
 Installing a plugin grants nothing — every scope is a separate operator
 grant (`ka-agent grant add <scope>`), and enabling is CLI-only policy.
 
-Decisions recorded for SEED.md §12-Q3: the model is **MCP-stdio +
-bubblewrap** (not WASM, not manifest-only); **v1 plugins have no network
-egress** (`--unshare-net`), so `requires.network` must be empty and
-network-capable connectors stay first-party (`http_get`, `github.*`).
+Decisions recorded for SEED.md §12-Q3: the model is **MCP-stdio + the OS
+sandbox** (bubblewrap on Linux, Seatbelt on macOS — not WASM, not
+manifest-only); **v1 plugins have no network egress** on either backend, so
+`requires.network` must be empty and network-capable connectors stay
+first-party (`http_get`, `github.*`).
 
 ## Manifest v1
 
@@ -39,8 +41,9 @@ Validation (rejects with a visible reason, never half-loads):
 
 - `plugin.id` charset; `api` must equal 1; semver numeric only.
 - `entry.type` is `mcp-stdio`; `entry.command` non-empty.
-- **`requires.network` must be `[]`** — the sandbox unshares the network, so
-  a declared host would be a lie. Use a first-party connector for network.
+- **`requires.network` must be `[]`** — the sandbox denies the network on
+  every backend, so a declared host would be a lie. Use a first-party
+  connector for network.
 - Tool names are `<id>.<tail>` ([a-z0-9_.]), unique.
 - Effects are `read | local_write | external_write`. `exec` and
   `irreversible` require an ask round-trip the bridge does not own — they
@@ -48,8 +51,16 @@ Validation (rejects with a visible reason, never half-loads):
 
 ## Sandbox profile (per tool call)
 
-One call = one `bwrap`-wrapped subprocess (spawn, MCP handshake, call,
-kill — no reuse, nothing survives):
+One call = one confined subprocess (spawn, MCP handshake, call, kill — no
+reuse, nothing survives). The MCP framing, the wall clock, the output cap
+and the environment rule are the same code on every backend; only the
+confinement differs.
+
+**Fail-closed on every backend.** A missing sandbox tool, a spawn error or
+a refused profile is an error naming the fix — a plugin never runs
+unsandboxed. A host without a backend (Windows) refuses plugins outright.
+
+### Linux — bubblewrap
 
 ```
 bwrap --unshare-net --die-with-parent
@@ -67,6 +78,70 @@ bwrap --unshare-net --die-with-parent
 - **Read-only system**: only `/usr` (+ the merged-usr symlinks), the plugin
   root at `/plugin` (read-only), private `/tmp` tmpfs and `/tmp/home`.
   `/etc`, the operator's home and the daemon's data are absent.
+- **Environment**: `PATH`, `HOME` and the declared secrets. Nothing else.
+
+### macOS — Seatbelt
+
+```
+/usr/bin/sandbox-exec -p '<profile>' -- <command> <args>
+```
+
+The profile (SBPL, built per call) **denies by default** and is
+last-match-wins; every deny precedes the two trees it gives back — the
+plugin's own directory and the per-call temp dir.
+
+- **Read-only system**: `/usr`, `/bin`, `/sbin`, `/System`,
+  `/Library/Frameworks`, `/private/etc`, and where `/usr/share/zoneinfo`
+  points (`/private/var/db/timezone`, `/private/var/db/dyld`). `/lib*` has
+  no macOS counterpart (`/usr/lib` is under `/usr`).
+- **Interpreters**: `/opt/homebrew` and `/usr/local` (Homebrew on Apple
+  silicon and Intel, the official node package, Python.org builds) are
+  readable — except their `etc/` and `var/`, the formulas' configuration
+  and state.
+- **Devices**: `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+  `/dev/urandom` readable; only `/dev/null` writable. No tty: stdio is the
+  MCP pipe.
+- **No home directory**: `/Users` is denied for read and write, any
+  account's; so is the daemon's data root (`<data>`: the secret store,
+  `state.db`, every other plugin).
+- **The plugin's own directory**: read-only (the `/plugin` mount on Linux).
+- **One writable tree**: a private temp dir the host creates per call under
+  its `TMPDIR` (0700, random name) and wipes when the call ends. It is the
+  process's `HOME` and `TMPDIR`; a daemon killed mid-call can leave one
+  behind.
+- **Path components above** the granted trees are stat-able (metadata
+  only), so an interpreter can resolve its real path; nothing below them
+  can be listed or read.
+- **Execution** (`process-exec`): the plugin's own files, `/usr/bin/env`,
+  `/bin/sh`, `/opt/homebrew`, `/usr/local`, `/Library/Frameworks` — the
+  whole list. `process-fork` is allowed (a shell runs its commands), so a
+  grandchild that detaches from stdio can outlive the call, as on Linux.
+  Not covered: `#!/bin/bash`, Xcode's `/usr/bin/python3` shim (it execs out
+  of `/Library/Developer`), Rosetta binaries.
+- **`sysctl-read`** for the kernel facts runtimes read at start — except
+  `kern.proc*`, other processes' arguments and environments, the daemon's
+  among them.
+- **No network**: `(deny network*)`.
+- **Environment** (`--clearenv` parity): `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`,
+  `HOME`, `TMPDIR`, `PLUGIN_ROOT` (the plugin's real directory) and the
+  declared secrets. Nothing else.
+- **cwd**: the plugin's own directory.
+
+**`/plugin/…` paths.** Seatbelt cannot mount, so the declared command and
+every argument that *is* a `/plugin` path (the whole argument) is rewritten
+to the plugin's real directory before `sandbox-exec` runs. A macOS plugin
+addresses its files relatively (it starts in its own directory) or through
+`PLUGIN_ROOT`; a `/plugin/...` literal inside the plugin's own code resolves
+on Linux only. Declare an absolute command (`/plugin/bin/probe`,
+`/usr/bin/env`, `/bin/sh`): the PATH lookup of a bare name is left to
+`sandbox-exec` and is not part of this contract.
+
+A path the profile cannot express (quotes, backslashes or non-ASCII in the
+data root or `TMPDIR`) refuses the call with a named error instead of being
+escaped — keep both to plain paths.
+
+### Limits, secrets, diagnostics (every backend)
+
 - **Secrets**: only the names in `requires.secrets`, resolved from the
   secret store and injected as `KA_AGENT_SECRET_*`-convention env names
   (`probe.token` → `PROBE_TOKEN`). Undeclared secrets, the bot token and
@@ -77,17 +152,39 @@ bwrap --unshare-net --die-with-parent
 
 ### Host prerequisites
 
-Bubblewrap needs **unprivileged user namespaces**. Ubuntu 23.10+ restricts
-them by default, so an unprivileged operator must either
+- **Linux**: bubblewrap needs **unprivileged user namespaces**. Ubuntu 23.10+
+  restricts them by default, so an unprivileged operator must either
 
-```
-sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0   # or set it in sysctl.d
-```
+  ```
+  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0   # or set it in sysctl.d
+  ```
 
-or ship an AppArmor profile that grants `userns` to `/usr/bin/bwrap`.
-Without it `bwrap` exits immediately; the bridge reports the plugin's exit
-status and stderr tail (e.g. `setting up uid map: Permission denied`) rather
-than a bare timeout.
+  or ship an AppArmor profile that grants `userns` to `/usr/bin/bwrap`.
+  Without it `bwrap` exits immediately; the bridge reports the plugin's exit
+  status and stderr tail (e.g. `setting up uid map: Permission denied`)
+  rather than a bare timeout. `ka-agent doctor` reports the `bwrap` version
+  or its absence.
+- **macOS**: stock. `/usr/bin/sandbox-exec` ships with the system (Apple
+  marks it deprecated; it still applies profiles). `ka-agent doctor` runs
+  the plugin profile around `/bin/sh -c :` and reports a refusal with
+  `sandbox-exec`'s diagnostic.
+
+## Verification
+
+- The Seatbelt profile, the `sandbox-exec` argv/env composition and the
+  `/plugin` translation are pure functions, unit-tested on every OS (CI
+  runs them on Linux).
+- `sandbox.rs` carries one live smoke test per backend: bubblewrap on CI
+  (Linux), Seatbelt under `cargo test -p ka-agent-plugins` on a Mac. The
+  Seatbelt profile is executed only there and by the doctor probe — until a
+  Mac passes both, the macOS plugin sandbox is compile-checked only.
+- `apps/ka-agent/tests/plugin_e2e.rs` is Linux-only: the probe's `/tmp`,
+  `/plugin` and `/etc/passwd` checks assert the bubblewrap view.
+- Cross-checks on a non-Mac development machine:
+  `cargo check -p ka-agent-plugins --all-targets --target x86_64-apple-darwin`
+  (and the clippy equivalent) compile the macOS-only code; the application
+  does not cross-check that far (`ring`'s build script needs the macOS
+  SDK).
 
 ## Signing and distribution
 
@@ -120,7 +217,8 @@ ka-agent plugin rm my-plugin  # refuses while enabled
 ```
 
 Enable/disable is policy and therefore CLI-only (SEED.md §5); a change takes
-effect the next time the engine spawns the bridge.
+effect the next time the engine spawns the bridge. On Windows `install` and
+`enable` refuse: plugins need Linux or macOS.
 
 ## Policy at call time
 
@@ -144,7 +242,7 @@ permission logic never gates them.
 
 - `examples/plugins/probe` is the reference: a dependency-free Rust MCP
   server with three read tools and the sandbox-escape report
-  (`probe.sandbox`).
+  (`probe.sandbox`, whose checks assert the bubblewrap view).
 - Tool answers are plain text (put in `content[0].text`), truncated at
   64 KiB; errors set `isError: true`.
 - Print one JSON-RPC line per response, flush per line, and answer

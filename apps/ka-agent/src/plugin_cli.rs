@@ -87,11 +87,12 @@ pub fn plugin_action(action: PluginAction) -> std::process::ExitCode {
             }
         }
         PluginAction::Install { archive } => {
-            // Plugins run under bubblewrap, which is Linux-only (plan 4.6):
-            // refuse here rather than fail later with a spawn error.
-            if !cfg!(target_os = "linux") {
+            // Plugins run under bubblewrap (Linux) or Seatbelt (macOS);
+            // Windows has no sandbox: refuse here rather than fail later
+            // with a spawn error.
+            if !cfg!(any(target_os = "linux", target_os = "macos")) {
                 eprintln!(
-                    "ka-agent: plugins need Linux (the bubblewrap sandbox) — this is {}",
+                    "ka-agent: plugins need Linux (bubblewrap) or macOS (Seatbelt) — this is {}",
                     std::env::consts::OS
                 );
                 return std::process::ExitCode::FAILURE;
@@ -152,9 +153,9 @@ pub fn plugin_action(action: PluginAction) -> std::process::ExitCode {
             }
             Err(e) => show(e),
         },
-        PluginAction::Enable { .. } if !cfg!(target_os = "linux") => {
+        PluginAction::Enable { .. } if !cfg!(any(target_os = "linux", target_os = "macos")) => {
             eprintln!(
-                "ka-agent: plugins need Linux (the bubblewrap sandbox) — this is {}",
+                "ka-agent: plugins need Linux (bubblewrap) or macOS (Seatbelt) — this is {}",
                 std::env::consts::OS
             );
             std::process::ExitCode::FAILURE

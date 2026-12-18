@@ -1,7 +1,8 @@
 //! The Ka Agent plugin host (SEED.md §6, Phase 5): manifest v1, signed
-//! archives with TOFU pinning, and a bubblewrap sandbox runner. Third-party
-//! code runs as an MCP-stdio subprocess behind the bridge; installing a
-//! plugin never grants anything — scopes are separate operator grants.
+//! archives with TOFU pinning, and the sandbox runner (bubblewrap on Linux,
+//! Seatbelt on macOS). Third-party code runs as an MCP-stdio subprocess
+//! behind the bridge; installing a plugin never grants anything — scopes are
+//! separate operator grants.
 
 pub mod archive;
 pub mod manifest;

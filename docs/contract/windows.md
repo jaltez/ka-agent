@@ -17,7 +17,7 @@ safe crate (`rustix` on Unix, `crossterm` for the console on Windows).
 | Service | systemd user units / launchd plists | Task Scheduler tasks `KaAgent` (default profile) and `KaAgent-<profile>`, in the root folder under one bare name used by every call (install, query, run, end, delete), `/SC ONLOGON /RL LIMITED`, running `cmd /C ""<exe>" [-p <profile>] run >> "<root>\logs\daemon.log" 2>&1"`; `schtasks /TR` allows 261 characters, so `install` rejects a longer command instead of letting it truncate; installs from 0.12 and earlier used a `\KaAgent\<name>` folder task, which install and uninstall delete on the way through |
 | Permissions | 0700 data dirs, 0600 secrets | No POSIX modes: the data tree lives under `%USERPROFILE%\.ka-agent` and inherits the profile's ACL; `restrict_dir` is a no-op and doctor does not report modes |
 | Home | `$HOME` | `$HOME` when set, else `%USERPROFILE%` (config `~` expansion and the data root agree) |
-| Plugins | bubblewrap sandbox (Linux only) | `plugin install`/`enable` refuse with "plugins need Linux"; doctor says the same |
+| Plugins | bubblewrap sandbox (Linux), Seatbelt (macOS) | `plugin install`/`enable` refuse with "plugins need Linux (bubblewrap) or macOS (Seatbelt)"; doctor says the same |
 | Logs | `journalctl --user` (Linux), `<root>/logs/daemon.log` (macOS, launchd `StandardOutPath`) | `<root>/logs/daemon.log`, written by the task's `cmd /C` redirection (stdout and stderr) and read by `ka-agent logs [-f]`; the daemon runs the same 5 MB rotation as on macOS, but whether Windows lets it rename a log still held open by `cmd` is unverified (see Verification) |
 | Shells | `sh -c` for hooks and cron gates | `cmd /C` (already in the runtime) |
 
