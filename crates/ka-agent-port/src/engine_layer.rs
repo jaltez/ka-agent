@@ -29,7 +29,7 @@ pub fn compose(
     user_layer: Option<&str>,
     resolve_secret: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
-    compose_for_role(cfg, None, user_layer, resolve_secret, &|_| true)
+    compose_for_role(cfg, None, user_layer, resolve_secret, &|_| true, None)
 }
 
 /// ka 0.14 protects `.git/hooks` and `.git/config` on every sandbox
@@ -154,6 +154,15 @@ fn disable_specs(
 /// models the layer names on the user's behalf — an operator's own
 /// `[roles] fast` row is the operator's choice and stays.
 ///
+/// `attachments` is the instance's attachments directory, the one
+/// writable root the sandbox table gains beyond the grants (`send_file`
+/// staging, transcript exports). The runtime passes its own — the worker
+/// binds `KA_AGENT_DATA_DIR/attachments`, whichever root the instance
+/// runs on — and `None` names the default data root's, for the CLI's own
+/// calls. The two differ whenever an instance runs off a root the
+/// process environment does not name; under bubblewrap a writable root
+/// that does not exist fails every sandboxed shell call at the bind.
+///
 /// Refused, naming the cause: a `[permissions] profile` activation (a
 /// profile's rules are evaluated ahead of Ka Agent's approval rules, so
 /// it could re-ask or deny what the approval profile allows;
@@ -166,6 +175,7 @@ pub fn compose_for_role(
     user_layer: Option<&str>,
     resolve_secret: &dyn Fn(&str) -> Result<String, String>,
     model_allowed: &dyn Fn(&str) -> bool,
+    attachments: Option<&std::path::Path>,
 ) -> Result<Option<String>, String> {
     let disable = disable_specs(cfg, role)?;
     let backend = ka_sandbox::detect_tool();
@@ -483,7 +493,10 @@ pub fn compose_for_role(
         sandbox.insert("mode".into(), "fs".into());
         // The attachments dir lives under the instance data root; the
         // engine only needs it for send_file staging and exports.
-        let attachments = ka_agent_core::layout::default_root().join("attachments");
+        let attachments = attachments.map_or_else(
+            || ka_agent_core::layout::default_root().join("attachments"),
+            std::path::Path::to_path_buf,
+        );
         sandbox.insert(
             "allow_write".into(),
             toml::Value::Array(vec![attachments.to_string_lossy().into_owned().into()]),
@@ -876,14 +889,14 @@ allow = ["read"]
         .unwrap();
         let dev = cfg.roles.iter().find(|r| r.name == "dev").unwrap();
         // The dev role sees the shared and dev servers, never the admin one.
-        let text = compose_for_role(&cfg, Some(dev), None, &secrets, &every_model)
+        let text = compose_for_role(&cfg, Some(dev), None, &secrets, &every_model, None)
             .unwrap()
             .expect("a layer");
         assert!(text.contains("shared-mcp"), "{text}");
         assert!(text.contains("dev-mcp"), "{text}");
         assert!(!text.contains("admin-mcp"), "{text}");
         // Admin (no role spec) sees the shared and admin servers.
-        let text = compose_for_role(&cfg, None, None, &secrets, &every_model)
+        let text = compose_for_role(&cfg, None, None, &secrets, &every_model, None)
             .unwrap()
             .expect("a layer");
         assert!(text.contains("shared-mcp"), "{text}");
@@ -995,7 +1008,7 @@ headers = { Authorization = "secret:gh.token" }
         guest.disable = vec!["mcp:github".into(), "tool:write".into()];
 
         // Admin: the profile baseline only.
-        let admin = compose_for_role(&cfg, None, None, &secrets, &every_model)
+        let admin = compose_for_role(&cfg, None, None, &secrets, &every_model, None)
             .unwrap()
             .unwrap();
         let parsed: toml::Value = toml::from_str(&admin).unwrap();
@@ -1008,7 +1021,7 @@ headers = { Authorization = "secret:gh.token" }
         assert_eq!(specs, vec!["tool:bash", "mcp:github"]);
 
         // Role: baseline + role, deduplicated in order.
-        let layer = compose_for_role(&cfg, Some(&guest), None, &secrets, &every_model)
+        let layer = compose_for_role(&cfg, Some(&guest), None, &secrets, &every_model, None)
             .unwrap()
             .unwrap();
         let parsed: toml::Value = toml::from_str(&layer).unwrap();
@@ -1033,7 +1046,7 @@ headers = { Authorization = "secret:gh.token" }
         let mut cfg = cfg;
         cfg.tools.disable = vec!["tool:bash".into(), "web".into()];
         let user = "[features]\ndisable = [\"debug\", \"tool:bash\"]\n";
-        let text = compose_for_role(&cfg, None, Some(user), &secrets, &every_model)
+        let text = compose_for_role(&cfg, None, Some(user), &secrets, &every_model, None)
             .unwrap()
             .unwrap();
         let parsed: toml::Value = toml::from_str(&text).unwrap();
@@ -1053,7 +1066,7 @@ headers = { Authorization = "secret:gh.token" }
             ..DaemonConfig::default()
         };
         cfg.tools.disable = vec!["Tool:Bash".into()];
-        let err = compose_for_role(&cfg, None, None, &secrets, &every_model).unwrap_err();
+        let err = compose_for_role(&cfg, None, None, &secrets, &every_model, None).unwrap_err();
         assert!(err.contains("Tool:Bash"), "{err}");
         // A hand-built role with a bad spec is refused too (the config
         // loader would have caught it; compose is the last gate).
@@ -1063,7 +1076,8 @@ headers = { Authorization = "secret:gh.token" }
             disable: vec!["nope".into()],
             ..Default::default()
         };
-        let err = compose_for_role(&cfg, Some(&role), None, &secrets, &every_model).unwrap_err();
+        let err =
+            compose_for_role(&cfg, Some(&role), None, &secrets, &every_model, None).unwrap_err();
         assert!(err.contains("nope"), "{err}");
     }
 
@@ -1192,6 +1206,32 @@ mod step25_tests {
     }
 
     #[test]
+    fn the_runtime_names_the_attachments_writable_root() {
+        // The worker binds `$KA_AGENT_DATA_DIR/attachments` of the instance
+        // it runs on; the layer names the same directory when the runtime
+        // passes it, not whatever the daemon's own environment resolves to.
+        let cfg = ka_agent_core::DaemonConfig {
+            sandbox: "fs".into(),
+            ..Default::default()
+        };
+        let named = compose_for_role(
+            &cfg,
+            None,
+            None,
+            &no_secret,
+            &|_| true,
+            Some(std::path::Path::new("/srv/an-instance/attachments")),
+        )
+        .unwrap()
+        .unwrap();
+        let parsed: toml::Value = toml::from_str(&named).unwrap();
+        assert_eq!(
+            parsed["sandbox"]["allow_write"][0].as_str(),
+            Some("/srv/an-instance/attachments")
+        );
+    }
+
+    #[test]
     fn allow_dirs_join_the_sandbox_only() {
         let cfg: ka_agent_core::DaemonConfig = toml::from_str(
             "sandbox = \"fs\"\n\
@@ -1299,7 +1339,7 @@ mod posture_tests {
         role: Option<&ka_agent_core::RoleSpec>,
         user: Option<&str>,
     ) -> String {
-        compose_for_role(cfg, role, user, &no_secret, &|_| true)
+        compose_for_role(cfg, role, user, &no_secret, &|_| true, None)
             .unwrap()
             .unwrap()
     }
@@ -1376,7 +1416,7 @@ mod posture_tests {
         );
         // The admin role is never narrowed.
         assert_eq!(
-            compose_for_role(&cfg, None, None, &no_secret, &|_| true).unwrap(),
+            compose_for_role(&cfg, None, None, &no_secret, &|_| true, None).unwrap(),
             None
         );
     }
@@ -1396,15 +1436,15 @@ mod posture_tests {
         // Nothing in common is refused: the engine reads an empty
         // allowlist as "everything".
         let user = "[features]\nallow = [\"bash\"]\n";
-        let err =
-            compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &|_| true).unwrap_err();
+        let err = compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &|_| true, None)
+            .unwrap_err();
         assert!(
             err.contains("role \"guest\"") && err.contains("(bash)"),
             "{err}"
         );
         // The operator's own list is the operator's business: untouched.
         assert_eq!(
-            compose_for_role(&cfg, None, Some(user), &no_secret, &|_| true)
+            compose_for_role(&cfg, None, Some(user), &no_secret, &|_| true, None)
                 .unwrap()
                 .as_deref(),
             Some(user)
@@ -1417,8 +1457,8 @@ mod posture_tests {
         // A disable spec under `allow` — a tier word or a prefixed form.
         for spec in ["tool:bash", "web", "agents"] {
             let guest = role("guest", &["read", spec]);
-            let err =
-                compose_for_role(&cfg, Some(&guest), None, &no_secret, &|_| true).unwrap_err();
+            let err = compose_for_role(&cfg, Some(&guest), None, &no_secret, &|_| true, None)
+                .unwrap_err();
             assert!(
                 err.contains("role \"guest\"")
                     && err.contains(&format!("allow entry {spec:?}"))
@@ -1443,8 +1483,8 @@ mod posture_tests {
         .unwrap();
         for server in ["mcp:ghost", "mcp:github", "mcp:"] {
             let outsider = role("guest", &["read", server]);
-            let err =
-                compose_for_role(&cfg, Some(&outsider), None, &no_secret, &|_| true).unwrap_err();
+            let err = compose_for_role(&cfg, Some(&outsider), None, &no_secret, &|_| true, None)
+                .unwrap_err();
             assert!(
                 err.contains("role \"guest\"")
                     && err.contains(&format!("allow entry {server:?}"))
@@ -1453,7 +1493,9 @@ mod posture_tests {
             );
         }
         let outsider = role("guest", &["mcp:devonly"]);
-        assert!(compose_for_role(&cfg, Some(&outsider), None, &no_secret, &|_| true).is_err());
+        assert!(
+            compose_for_role(&cfg, Some(&outsider), None, &no_secret, &|_| true, None).is_err()
+        );
         let insider = role("dev", &["mcp:devonly", "mcp:kagent"]);
         let text = layer(&cfg, Some(&insider), None);
         let parsed: toml::Value = toml::from_str(&text).unwrap();
@@ -1479,7 +1521,7 @@ mod posture_tests {
         cfg.fallback = vec!["openai/gpt-5.1".into(), "anthropic/claude-sonnet-5".into()];
         let anthropic_only = |m: &str| m.starts_with("anthropic/");
         let guest = role("guest", &["read"]);
-        let text = compose_for_role(&cfg, Some(&guest), None, &no_secret, &anthropic_only)
+        let text = compose_for_role(&cfg, Some(&guest), None, &no_secret, &anthropic_only, None)
             .unwrap()
             .unwrap();
         let parsed: toml::Value = toml::from_str(&text).unwrap();
@@ -1488,7 +1530,7 @@ mod posture_tests {
             ["anthropic/claude-sonnet-5"]
         );
         // Nothing left: no chain at all.
-        let text = compose_for_role(&cfg, Some(&guest), None, &no_secret, &|_| false)
+        let text = compose_for_role(&cfg, Some(&guest), None, &no_secret, &|_| false, None)
             .unwrap()
             .unwrap();
         assert!(!text.contains("fallback"), "{text}");
@@ -1496,22 +1538,29 @@ mod posture_tests {
         // narrowed the same way for a role ...
         let user = "[fallback]\nmodels = [\"openai/gpt-5.1\", \"anthropic/claude-sonnet-5\"]\n";
         cfg.fallback.clear();
-        let text = compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &anthropic_only)
-            .unwrap()
-            .unwrap();
+        let text = compose_for_role(
+            &cfg,
+            Some(&guest),
+            Some(user),
+            &no_secret,
+            &anthropic_only,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         let parsed: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(
             strings(&parsed, &["fallback", "models"]),
             ["anthropic/claude-sonnet-5"]
         );
         // ... down to nothing ...
-        let text = compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &|_| false)
+        let text = compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &|_| false, None)
             .unwrap()
             .unwrap();
         assert!(!text.contains("fallback"), "{text}");
         // ... and left alone for the operator.
         assert_eq!(
-            compose_for_role(&cfg, None, Some(user), &no_secret, &|_| false)
+            compose_for_role(&cfg, None, Some(user), &no_secret, &|_| false, None)
                 .unwrap()
                 .as_deref(),
             Some(user)
@@ -1529,7 +1578,7 @@ mod posture_tests {
         // An operator row is the operator's choice: kept as written.
         let user = "[roles]\nfast = \"anthropic/claude-sonnet-5\"\n";
         assert_eq!(
-            compose_for_role(&cfg, None, Some(user), &no_secret, &|_| true)
+            compose_for_role(&cfg, None, Some(user), &no_secret, &|_| true, None)
                 .unwrap()
                 .as_deref(),
             Some(user),
@@ -1538,16 +1587,21 @@ mod posture_tests {
         // A user whose policy refuses the background model gets no fast
         // role rather than one on a model they may not use.
         let guest = role("guest", &["read"]);
-        let text = compose_for_role(&cfg, Some(&guest), None, &no_secret, &|m| {
-            m.starts_with("anthropic/")
-        })
+        let text = compose_for_role(
+            &cfg,
+            Some(&guest),
+            None,
+            &no_secret,
+            &|m| m.starts_with("anthropic/"),
+            None,
+        )
         .unwrap()
         .unwrap();
         assert!(parse(&text).roles.fast.is_none(), "{text}");
         // Unset: nothing is composed for it.
         cfg.background_model = None;
         assert_eq!(
-            compose_for_role(&cfg, None, None, &no_secret, &|_| true).unwrap(),
+            compose_for_role(&cfg, None, None, &no_secret, &|_| true, None).unwrap(),
             None
         );
     }
@@ -1598,7 +1652,9 @@ mod posture_tests {
         );
         // With nothing else to compose, for a role too.
         let guest = role("guest", &["read"]);
-        assert!(compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &|_| true).is_err());
+        assert!(
+            compose_for_role(&cfg, Some(&guest), Some(user), &no_secret, &|_| true, None).is_err()
+        );
         // A profile that is only defined activates nothing: the engine's business.
         let defined =
             "[[permissions.profiles.locked.rules]]\ntool = \"bash\"\nverdict = \"deny\"\n";
@@ -1745,22 +1801,36 @@ snapshots = "git"
         // that ka-engine sanitizes via `wire_prefix` (`my_srv__`).
         let user = "[[mcp]]\nname = \"my.srv\"\ncommand = \"srv\"\n\
                     [features]\nallow = [\"read\", \"mcp:my.srv\"]\n";
-        let text = compose_for_role(&cfg, Some(&dev), Some(user), &no_secret, &|_| true)
+        let text = compose_for_role(&cfg, Some(&dev), Some(user), &no_secret, &|_| true, None)
             .unwrap()
             .unwrap();
         let engine = parse(&text);
         assert_eq!(engine.features.allow, vec!["read", "mcp:my_srv"]);
         // An eager `<wire_prefix><tool>` entry under operator `mcp:my.srv` is admitted too.
         let eager_dev = role("dev", &["read", "my_srv__list"]);
-        let text = compose_for_role(&cfg, Some(&eager_dev), Some(user), &no_secret, &|_| true)
-            .unwrap()
-            .unwrap();
+        let text = compose_for_role(
+            &cfg,
+            Some(&eager_dev),
+            Some(user),
+            &no_secret,
+            &|_| true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(parse(&text).features.allow, vec!["read", "my_srv__list"]);
         // Empty operator `features.allow = []` is treated as unset, matching ka-engine.
         let empty_allow = "[[mcp]]\nname = \"my.srv\"\ncommand = \"srv\"\n[features]\nallow = []\n";
-        let text = compose_for_role(&cfg, Some(&dev), Some(empty_allow), &no_secret, &|_| true)
-            .unwrap()
-            .unwrap();
+        let text = compose_for_role(
+            &cfg,
+            Some(&dev),
+            Some(empty_allow),
+            &no_secret,
+            &|_| true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(parse(&text).features.allow, vec!["read", "mcp:my_srv"]);
     }
 

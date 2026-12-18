@@ -334,6 +334,11 @@ impl Runtime {
             user_layer.as_deref(),
             &|name| ka_agent_core::secret::resolve(name, &secrets_dir).map_err(|e| e.to_string()),
             &|model| ka_agent_store::model_allowed(&model_allow, model),
+            // The sandbox's writable root is this instance's attachments
+            // dir — the one the worker binds — never the daemon's default
+            // data root: under bubblewrap a root that does not exist on
+            // disk fails every sandboxed shell call at the bind.
+            Some(&self.sh.paths.attachments()),
         )
         .map_err(Error::Refused)?;
         let selector = match (&session.strand_path, session.strand_id.as_ref()) {
