@@ -1042,9 +1042,15 @@ async fn delegate_spend_is_metered() {
     })
     .await;
     let after = s.rt.status_report_for(&op()).unwrap();
+    // The child's declared cost lands on the parent. The parent's own
+    // turns are priced from the scenario's 25 tokens ($0.00001 each), and
+    // which of them has settled by either read is a race: the first
+    // turn's charge may land after `wait_idle`, the report turn may start
+    // before `after` is read. So a floor, not an equality.
+    let delta = after.spent_usd - before.spent_usd;
     assert!(
-        (after.spent_usd - before.spent_usd - 0.01).abs() < 1e-9,
-        "{} -> {}",
+        (0.01..0.02).contains(&delta),
+        "the child's cost was not metered: {} -> {}",
         before.spent_usd,
         after.spent_usd
     );
