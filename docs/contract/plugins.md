@@ -112,12 +112,19 @@ plugin's own directory and the per-call temp dir.
 - **Path components above** the granted trees are stat-able (metadata
   only), so an interpreter can resolve its real path; nothing below them
   can be listed or read.
+- **The `sh` launcher**: since macOS 15 `/bin/sh` is not a shell but a
+  selector — it lists `/`, stats `/private/var/select/sh` and execs the
+  shell that symlink names (`/bin/bash` by default). So the profile allows
+  the listing of `/` (names only; nothing under it opens) and the stat of
+  the selector. Denied the listing, the launcher aborts (`SIGABRT`, no
+  message); denied the selector, it runs anyway after a warning on stderr.
 - **Execution** (`process-exec`): the plugin's own files, `/usr/bin/env`,
-  `/bin/sh`, `/opt/homebrew`, `/usr/local`, `/Library/Frameworks` — the
-  whole list. `process-fork` is allowed (a shell runs its commands), so a
-  grandchild that detaches from stdio can outlive the call, as on Linux.
-  Not covered: `#!/bin/bash`, Xcode's `/usr/bin/python3` shim (it execs out
-  of `/Library/Developer`), Rosetta binaries.
+  `/bin/sh`, and the shells the selector can name — `/bin/bash`,
+  `/bin/zsh`, `/bin/dash` — then `/opt/homebrew`, `/usr/local`,
+  `/Library/Frameworks`: the whole list. `process-fork` is allowed (a shell
+  runs its commands), so a grandchild that detaches from stdio can outlive
+  the call, as on Linux. Not covered: Xcode's `/usr/bin/python3` shim (it
+  execs out of `/Library/Developer`), Rosetta binaries.
 - **`sysctl-read`** for the kernel facts runtimes read at start — except
   `kern.proc*`, other processes' arguments and environments, the daemon's
   among them.
@@ -175,9 +182,10 @@ escaped — keep both to plain paths.
   `/plugin` translation are pure functions, unit-tested on every OS (CI
   runs them on Linux).
 - `sandbox.rs` carries one live smoke test per backend: bubblewrap on CI
-  (Linux), Seatbelt under `cargo test -p ka-agent-plugins` on a Mac. The
-  Seatbelt profile is executed only there and by the doctor probe — until a
-  Mac passes both, the macOS plugin sandbox is compile-checked only.
+  (Linux), Seatbelt on the macOS CI job, under the real `sandbox-exec`
+  (`runs_a_script_plugin_under_seatbelt_and_sees_only_the_sandbox_view`),
+  and by the doctor probe. That job is what found the launcher's two needs
+  above; before it ran, the backend was compile-checked only.
 - `apps/ka-agent/tests/plugin_e2e.rs` is Linux-only: the probe's `/tmp`,
   `/plugin` and `/etc/passwd` checks assert the bubblewrap view.
 - Cross-checks on a non-Mac development machine:

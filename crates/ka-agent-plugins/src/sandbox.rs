@@ -270,6 +270,18 @@ impl Sandbox {
             "allow file-read-metadata",
             metadata_literals(&roots, self.data_root()),
         ));
+        // `/bin/sh` is a launcher since macOS 15: it reads the directory
+        // `/`, stats the variant selector `/private/var/select/sh` and execs
+        // the shell that selector names (`/bin/bash` by default). Denied the
+        // listing of `/` it aborts — SIGABRT, nothing on stderr; denied the
+        // selector it still runs, after a warning on stderr. The listing is
+        // names only (nothing under them opens), and the selector is a
+        // root-owned symlink.
+        profile.push_str(&rule("allow file-read-data", vec![literal("/")]));
+        profile.push_str(&rule(
+            "allow file-read-metadata",
+            vec![literal("/private/var/select/sh")],
+        ));
         profile.push_str("; The plugin's own directory, read-only (Linux: the /plugin mount).\n");
         profile.push_str(&rule("allow file-read*", vec![subpath(&plugin_root)]));
         profile.push_str(
@@ -281,12 +293,17 @@ impl Sandbox {
             "; Execution: the plugin's own files and the interpreters a plugin may legitimately \
              need.\n",
         );
+        // `/bin/sh` execs the shell the selector names, so that shell is
+        // executable too: the three a Mac's selector can point at.
         profile.push_str(&rule(
             "allow process-exec",
             [
                 subpath(&plugin_root),
                 literal("/usr/bin/env"),
                 literal("/bin/sh"),
+                literal("/bin/bash"),
+                literal("/bin/zsh"),
+                literal("/bin/dash"),
             ]
             .into_iter()
             .chain(trees(&INTERPRETER_TREES))
@@ -968,8 +985,8 @@ done
             );
         }
         assert!(!metadata.contains("/data"), "{metadata}");
-        // Execution: the plugin's own files, env, sh and the interpreter
-        // trees — the whole list, nothing more.
+        // Execution: the plugin's own files, env, the `sh` launcher and the
+        // shells it can exec, the interpreter trees — the whole list.
         let exec = lines
             .iter()
             .find(|l| l.starts_with("(allow process-exec"))
@@ -977,8 +994,30 @@ done
         assert_eq!(
             *exec,
             "(allow process-exec (subpath \"/data/plugins/probe\") (literal \"/usr/bin/env\") \
-             (literal \"/bin/sh\") (subpath \"/opt/homebrew\") (subpath \"/usr/local\") \
+             (literal \"/bin/sh\") (literal \"/bin/bash\") (literal \"/bin/zsh\") \
+             (literal \"/bin/dash\") (subpath \"/opt/homebrew\") (subpath \"/usr/local\") \
              (subpath \"/Library/Frameworks\"))",
+            "{profile}"
+        );
+        // What the `sh` launcher needs before it can exec anything (the
+        // macOS CI runner showed each denial): the listing of `/`, and the
+        // variant selector. Data on `/` and on nothing else above the trees.
+        assert!(
+            lines.contains(&"(allow file-read-data (literal \"/\"))"),
+            "{profile}"
+        );
+        assert!(
+            lines.contains(&"(allow file-read-metadata (literal \"/private/var/select/sh\"))"),
+            "{profile}"
+        );
+        let data_roots: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("(allow file-read-data"))
+            .collect();
+        assert_eq!(
+            data_roots,
+            ["(allow file-read-data (literal \"/\"))"],
             "{profile}"
         );
         // Other processes' environments stay unreadable, after the allow.
