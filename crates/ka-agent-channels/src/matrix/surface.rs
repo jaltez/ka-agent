@@ -693,20 +693,37 @@ impl Shared {
         let room = self.room();
         let turn = turn.to_string();
         let text = text.to_string();
+        // Both moves on the hold happen here, in `emit`'s order: chunk 1's
+        // entry must be in the map before chunk 2's `emit` returns. Inside
+        // the spawned task it was not, and on a loaded runner chunk 2's task
+        // ran first — chunk 2 sent alone as text, then chunk 1 spoken after
+        // the hold: a split answer turned into a voice note.
+        let held_here = voice::opens_answer(index);
+        let first = if held_here {
+            let settlement = inner.settle_stream(&text);
+            // A draft still being sent has no id yet to replace: it
+            // settles as text, as today.
+            if matches!(settlement, Settlement::Deferred) {
+                inner.text(settlement, &text);
+                return;
+            }
+            inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(turn.clone(), (text.clone(), settlement));
+            None
+        } else {
+            // A later chunk of a split answer is text; the held first
+            // chunk goes ahead of it.
+            inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&turn)
+        };
         tokio::spawn(async move {
-            if voice::opens_answer(index) {
-                let settlement = inner.settle_stream(&text);
-                // A draft still being sent has no id yet to replace: it
-                // settles as text, as today.
-                if matches!(settlement, Settlement::Deferred) {
-                    inner.text(settlement, &text);
-                    return;
-                }
-                inner
-                    .voice_held
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(turn.clone(), (text.clone(), settlement.clone()));
+            if held_here {
                 tokio::time::sleep(voice::CHUNK_HOLD).await;
                 // A later chunk took it: that chunk's task sends it.
                 let Some((held, settlement)) = inner
@@ -725,14 +742,7 @@ impl Shared {
                 inner.text(settlement, &held);
                 return;
             }
-            // A later chunk of a split answer is text; the held first
-            // chunk goes ahead of it.
-            if let Some((held, settlement)) = inner
-                .voice_held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&turn)
-            {
+            if let Some((held, settlement)) = first {
                 inner.text(settlement, &held);
             }
             inner.text(inner.settle_stream(&text), &text);
@@ -985,5 +995,70 @@ pub(super) async fn sender_loop(
         if stop {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::{AgentEvent, Envelope, MatrixConfig, MatrixSurface, Surface};
+
+    #[tokio::test]
+    async fn the_voice_hold_is_claimed_in_emit_order() {
+        let _out = crate::voice::TEST_OUT_LOCK.lock().await;
+        crate::voice::Out::global().sync_config(Some(&ka_agent_core::Voice {
+            provider: "local".into(),
+            base_url: Some("http://127.0.0.1:9".into()),
+            model: Some("m".into()),
+            out: true,
+            out_model: Some("tts-x".into()),
+            out_voice: Some("Ann".into()),
+        }));
+        let surface = MatrixSurface::new(
+            MatrixConfig {
+                homeserver: "http://127.0.0.1:9".into(),
+                user_id: "@bot:x".into(),
+                token: "tok-voice-hold".into(),
+                transcriber: None,
+            },
+            Some("!room:x".into()),
+        );
+        surface.set_voice_out();
+        let env = |index: u32, text: &str| {
+            Envelope::from(
+                1,
+                AgentEvent::FinalChunk {
+                    index,
+                    turn: "turn_hold".into(),
+                    text: text.into(),
+                },
+                Some("matrix:42"),
+            )
+        };
+        // No await between the two emits: nothing yields to chunk 1's
+        // spawned task, which is how chunk 2's task used to run first —
+        // chunk 2 sent alone, chunk 1 spoken as audio.
+        surface.emit(&env(1, "first chunk"));
+        assert!(
+            surface
+                .inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("turn_hold"),
+            "chunk 1's hold was not claimed when emit returned"
+        );
+        surface.emit(&env(2, "second chunk"));
+        assert!(
+            !surface
+                .inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("turn_hold"),
+            "chunk 2 did not take the hold"
+        );
+        crate::voice::Out::global().sync_config(None);
     }
 }

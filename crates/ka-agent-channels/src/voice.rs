@@ -27,6 +27,11 @@ pub const REPLY_MIME: &str = "audio/ogg";
 /// makes the whole answer text.
 pub const CHUNK_HOLD: Duration = Duration::from_millis(300);
 
+/// Serializes the unit tests that arm the process-wide [`Out::global`]:
+/// the Telegram and Matrix surface tests share this test binary.
+#[cfg(test)]
+pub(crate) static TEST_OUT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// How long one speech request may take.
 const SPEECH_TIMEOUT: Duration = Duration::from_secs(120);
 

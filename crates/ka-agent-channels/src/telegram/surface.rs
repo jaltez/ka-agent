@@ -477,14 +477,32 @@ impl SurfaceInner {
         let inner = Arc::clone(self);
         let turn = turn.to_string();
         let text = text.to_string();
+        let voicing = self.voice_out.load(Ordering::Acquire) && voice::Out::global().is_on();
+        // Both moves on the hold happen here, in `emit`'s order: chunk 1's
+        // entry must be in the map before chunk 2's `emit` returns. Inside
+        // the spawned task it was not, and on a loaded runner chunk 2's task
+        // ran first — chunk 2 sent alone as text, then chunk 1 spoken after
+        // the hold: a split answer turned into a voice note.
+        let first = if voicing && voice::opens_answer(index) {
+            inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(turn.clone(), text.clone());
+            None
+        } else if voicing && chat.is_some() {
+            inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&turn)
+        } else {
+            // No chat known: the hold's own task still owns the entry.
+            None
+        };
         tokio::spawn(async move {
-            if inner.voice_out.load(Ordering::Acquire) && voice::Out::global().is_on() {
+            if voicing {
                 if voice::opens_answer(index) {
-                    inner
-                        .voice_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(turn.clone(), text.clone());
                     tokio::time::sleep(voice::CHUNK_HOLD).await;
                     // A later chunk took it: that chunk's task sends it.
                     let alone = inner
@@ -503,13 +521,7 @@ impl SurfaceInner {
                     }
                 } else if let Some(chat) = chat {
                     // A split answer is text: the held first chunk goes
-                    // out ahead of this one. (With no chat, the hold's
-                    // own task still owns it.)
-                    let first = inner
-                        .voice_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&turn);
+                    // out ahead of this one.
                     if let Some(first) = first {
                         inner.send_chunk(Some(chat), &turn, 1, &first).await;
                     }
@@ -1385,6 +1397,64 @@ mod tests {
         assert_eq!(surface.inner.dest(&unknown), Some(200));
         assert_eq!(surface.inner.dest(&local), Some(200));
         surfaces_drop("token-apart");
+    }
+
+    #[tokio::test]
+    async fn the_voice_hold_is_claimed_in_emit_order() {
+        use super::{AgentEvent, Envelope, Surface, TelegramSurface};
+        let _out = crate::voice::TEST_OUT_LOCK.lock().await;
+        crate::voice::Out::global().sync_config(Some(&ka_agent_core::Voice {
+            provider: "local".into(),
+            base_url: Some("http://127.0.0.1:9".into()),
+            model: Some("m".into()),
+            out: true,
+            out_model: Some("tts-x".into()),
+            out_voice: Some("Ann".into()),
+        }));
+        let surface = TelegramSurface::new(
+            "http://127.0.0.1:9".into(),
+            "token-voice-hold".into(),
+            None,
+            None,
+        );
+        surface.set_chat_for("telegram:42", 7);
+        surface.set_voice_out();
+        let env = |index: u32, text: &str| {
+            Envelope::from(
+                1,
+                AgentEvent::FinalChunk {
+                    index,
+                    turn: "turn_hold".into(),
+                    text: text.into(),
+                },
+                Some("telegram:42"),
+            )
+        };
+        // No await between the two emits: nothing yields to chunk 1's
+        // spawned task, which is how chunk 2's task used to run first —
+        // chunk 2 sent alone, chunk 1 spoken as a voice note.
+        surface.emit(&env(1, "first chunk"));
+        assert!(
+            surface
+                .inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("turn_hold"),
+            "chunk 1's hold was not claimed when emit returned"
+        );
+        surface.emit(&env(2, "second chunk"));
+        assert!(
+            !surface
+                .inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("turn_hold"),
+            "chunk 2 did not take the hold"
+        );
+        crate::voice::Out::global().sync_config(None);
+        surfaces_drop("token-voice-hold");
     }
 
     fn surfaces_drop(token: &str) {
