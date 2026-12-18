@@ -326,12 +326,15 @@ impl Sandbox {
         Ok(profile)
     }
 
-    /// The macOS argument vector (pure, like [`Self::bwrap_argv`]):
-    /// `/usr/bin/sandbox-exec -p <profile> -- <command> <args>`, every
-    /// `/plugin` path translated to the plugin's real directory.
+    /// The macOS arguments after the launcher (pure, like
+    /// [`Self::bwrap_argv`], which leaves the program to the spawn as
+    /// well): `-p <profile> -- <command> <args>`, every `/plugin` path
+    /// translated to the plugin's real directory. [`Self::spawn_seatbelt`]
+    /// prefixes [`SANDBOX_EXEC`]; a vector that carried it too handed the
+    /// launcher its own name as the first option ("Exactly one of -f, -n,
+    /// -p must be specified").
     pub fn seatbelt_argv(&self, tmp: &Path) -> Result<Vec<String>, SandboxError> {
         let mut argv = vec![
-            SANDBOX_EXEC.to_string(),
             "-p".to_string(),
             self.seatbelt_profile(tmp)?,
             "--".to_string(),
@@ -1037,14 +1040,15 @@ done
         };
         let tmp = Path::new("/private/var/folders/nw/abc/T/ka-plugin-1");
         let argv = sandbox.seatbelt_argv(tmp).unwrap();
-        assert_eq!(argv[0], "/usr/bin/sandbox-exec");
-        assert_eq!(argv[1], "-p");
-        assert_eq!(argv[2], sandbox.seatbelt_profile(tmp).unwrap());
-        assert_eq!(argv[3], "--");
+        // The launcher is the spawn's, never the vector's: carrying it too
+        // handed sandbox-exec its own name as the first option.
+        assert_eq!(argv[0], "-p");
+        assert_eq!(argv[1], sandbox.seatbelt_profile(tmp).unwrap());
+        assert_eq!(argv[2], "--");
         // Only an argument that IS a /plugin path moves; a bare name and a
         // value merely containing one are the plugin's to interpret.
         assert_eq!(
-            &argv[4..],
+            &argv[3..],
             [
                 "/usr/bin/env",
                 "node",
