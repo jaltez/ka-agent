@@ -276,6 +276,11 @@ fn backup_then_restore_drill() {
         .output()
         .unwrap();
     assert!(link.status.success());
+    // A plain file with no subdirectory beside it: the shape of `notes/`,
+    // and the one a copy that assumed its destination existed dropped
+    // whatever the order `read_dir` came back in.
+    std::fs::create_dir_all(a.join("data/notes")).unwrap();
+    std::fs::write(a.join("data/notes/first.md"), "note survived").unwrap();
 
     // Backup …
     let cfg = write_config(&a);
@@ -296,6 +301,11 @@ fn backup_then_restore_drill() {
     assert!(
         backup_dir.join("config.toml").exists(),
         "config in the backup"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join("notes/first.md")).unwrap_or_default(),
+        "note survived",
+        "notes in the backup"
     );
 
     // … restore into a fresh root …
@@ -348,6 +358,11 @@ fn backup_then_restore_drill() {
     assert!(
         facts.contains("drill marker zulu"),
         "memory survived: {facts}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("data/notes/first.md")).unwrap_or_default(),
+        "note survived",
+        "notes survived the restore"
     );
 
     drive_instance(&b, "post-restore marker");

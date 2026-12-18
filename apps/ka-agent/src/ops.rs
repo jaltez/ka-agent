@@ -67,7 +67,11 @@ pub fn backup_to(out: Option<PathBuf>, keep: usize, config: PathBuf) -> std::pro
         let src = paths.root().join(dir);
         if src.exists() {
             let mut files = Vec::new();
-            copy_tree(&src, &staging.join(dir), &mut files);
+            if let Err(e) = copy_tree(&src, &staging.join(dir), &mut files) {
+                let _ = std::fs::remove_dir_all(&staging);
+                eprintln!("ka-agent: copy {dir}: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
         }
     }
     if config.exists()
@@ -197,7 +201,10 @@ pub fn restore_from(dir: PathBuf, force: bool) -> std::process::ExitCode {
                 let _ = std::fs::remove_dir_all(&dst);
             }
             let mut files = Vec::new();
-            copy_tree(&src, &dst, &mut files);
+            if let Err(e) = copy_tree(&src, &dst, &mut files) {
+                eprintln!("ka-agent: restore {name}: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
         }
     }
     // The restored store must open and report a known schema.
@@ -231,16 +238,18 @@ pub fn export(out: &std::path::Path) -> std::process::ExitCode {
     let mem = paths.root().join("memory");
     if mem.is_dir() {
         let dest = out.join("memory");
-        if std::fs::create_dir_all(&dest).is_ok() {
-            copy_tree(&mem, &dest, &mut manifest);
+        if let Err(e) = copy_tree(&mem, &dest, &mut manifest) {
+            eprintln!("ka-agent: export memory: {e}");
+            return std::process::ExitCode::FAILURE;
         }
     }
     // Notes
     let notes = paths.root().join("notes");
     if notes.is_dir() {
         let dest = out.join("notes");
-        if std::fs::create_dir_all(&dest).is_ok() {
-            copy_tree(&notes, &dest, &mut manifest);
+        if let Err(e) = copy_tree(&notes, &dest, &mut manifest) {
+            eprintln!("ka-agent: export notes: {e}");
+            return std::process::ExitCode::FAILURE;
         }
     }
     // State tables as JSONL
@@ -313,20 +322,32 @@ fn cell_to_json(cell: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-fn copy_tree(src: &std::path::Path, dest: &std::path::Path, manifest: &mut Vec<String>) {
-    if let Ok(entries) = std::fs::read_dir(src) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let rel = path.strip_prefix(src).unwrap_or(&path).to_path_buf();
-            let dest_path = dest.join(&rel);
-            if path.is_dir() {
-                std::fs::create_dir_all(&dest_path).ok();
-                copy_tree(&path, &dest_path, manifest);
-            } else if std::fs::copy(&path, &dest_path).is_ok() {
-                manifest.push(rel.display().to_string());
-            }
+/// Copy `src` into `dest`, creating `dest` first: the callers hand a
+/// destination that does not exist yet (`staging/memory`, a fresh
+/// `root/notes`), and a top-level file whose parent is absent was skipped
+/// silently — a `notes/` of plain files lost in full, and `memory/facts.md`
+/// kept only when `read_dir` happened to list `.git` or `projects` first.
+/// The first failure names the path and stops the caller's backup/restore.
+fn copy_tree(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    manifest: &mut Vec<String>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+        let path = entry.path();
+        let rel = path.strip_prefix(src).unwrap_or(&path).to_path_buf();
+        let dest_path = dest.join(&rel);
+        if path.is_dir() {
+            copy_tree(&path, &dest_path, manifest)?;
+        } else {
+            std::fs::copy(&path, &dest_path).map_err(|e| format!("{}: {e}", path.display()))?;
+            manifest.push(rel.display().to_string());
         }
     }
+    Ok(())
 }
 
 pub fn purge(confirm: bool) -> std::process::ExitCode {
@@ -431,5 +452,43 @@ pub fn transcript(session: Option<&str>, out: Option<PathBuf>) -> std::process::
             eprintln!("ka-agent: cannot write {}: {e}", target.display());
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::copy_tree;
+
+    #[test]
+    fn copy_tree_creates_the_destination_and_copies_top_level_files() {
+        let root = std::env::temp_dir().join(format!("ka-ops-copy-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(src.join("facts.md"), "top").unwrap();
+        std::fs::write(src.join("nested/deep.md"), "deep").unwrap();
+        // The destination does not exist: the `notes/` case of a backup and
+        // the fresh root of a restore, where a tree of plain files used to be
+        // dropped because `fs::copy` cannot create the parent.
+        let dest = root.join("dest");
+        let mut manifest = Vec::new();
+        copy_tree(&src, &dest, &mut manifest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("facts.md")).unwrap(),
+            "top"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("nested/deep.md")).unwrap(),
+            "deep"
+        );
+        manifest.sort();
+        assert!(manifest.contains(&"facts.md".to_string()), "{manifest:?}");
+        assert_eq!(manifest.len(), 2, "{manifest:?}");
+        // A source that disappears is named, not swallowed.
+        std::fs::remove_dir_all(&src).unwrap();
+        let err = copy_tree(&src, &root.join("dest2"), &mut Vec::new()).unwrap_err();
+        assert!(err.contains("src"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
