@@ -3346,19 +3346,13 @@ async fn a_split_answer_is_text_even_with_voice_out_on() {
     let tail = format!("{}{}", "b".repeat(1190), " the end");
     stack.surface.emit(&final_chunk(1, 1, "turn_long", &long));
     stack.surface.emit(&final_chunk(2, 2, "turn_long", &tail));
-    wait_until("the second chunk as text", Duration::from_secs(15), || {
+    // The two sends race each other: on a loaded runner the second chunk
+    // is captured first, so wait for both.
+    wait_until("both chunks as text", Duration::from_secs(15), || {
         !texts_with(&stack.server, "the end").is_empty()
+            && !texts_with(&stack.server, long.as_str()).is_empty()
     })
     .await;
-    assert!(
-        stack
-            .server
-            .captured()
-            .iter()
-            .filter(|c| c.method == "sendMessage")
-            .any(|c| c.body["text"].as_str().is_some_and(|t| t.contains(&long))),
-        "the first chunk is text too"
-    );
     assert!(
         stack
             .server
