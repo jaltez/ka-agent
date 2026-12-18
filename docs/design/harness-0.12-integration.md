@@ -39,7 +39,7 @@ binary or `ka-term`, unreachable without spawning it.
 | 2 | New hands at the re-pin | Only `tool_search` stays on; `cron`, `monitor`, `team`, `checkpoint`, `generate_image` are disabled with `tool:<name>` in the worker overlay (v0.13.0: `jobs`; v0.14.1: `external_agent`, while `code_map` goes through `__guard`). |
 | 3 | `` !`cmd` `` lines in a `SKILL.md` run `sh -c` at skill load | Reject the skill with a clear error at provisioning, import and proposal-accept; never attach one already present in an engine home. |
 | 4 | Several engine features are inert without `[roles] fast` (`auto_review` was a silent no-op before the re-pin) | Compose `[roles] fast` from `background_model` when it is set; `doctor` says so when it is not. With a fast role present `approvals.auto_review` is now live. |
-| 5 | Asks from unattended turns (cron, briefing, triggers) park a card for the TTL | Additive `Command::Prompt` field `prompt_policy: Option<"ask"\|"deny">` for that cycle only, added on the ka-harness side by the other session in a release after v0.12.2 (it is not in `f41ecf9`); the daemon then sends `deny` for scheduled sources. Until then unattended asks keep the card and the TTL. |
+| 5 | Asks from unattended turns (cron, briefing, triggers) park a card for the TTL | Closed daemon-side (2026-12-17): the runtime declines every ask of a scheduled turn on arrival — cron and briefing without a task contract; trigger fires already denied theirs — after the session-allow set and the durable rules (`runtime/events.rs`, `InstantDenial::Unattended`; `cron-and-refs.md`). A contracted cron's asks stay cards: its author asked to be asked. The engine-side `prompt_policy` field is no longer needed. |
 | 6 | Mid-size integrations | Now: hooks v2 (new events, `timeout_secs`) and `open_engine` assembling `Catalog::merged_embedded_with_runtime` over the runtime catalog. Not done: replacing the local models.dev merge. At `f41ecf9` `load_runtime_catalog` ignores a file whose version is not newer than ka-dialect's own, `fetch_models_dev` returns raw api.json, and the only converter is the unpublished `xtask models-sync`, whose policy drops the vendors the local registry adds — an upstream ask (a public models.dev → catalog refresh with a URL override). Later: `headers_helper`, `net_allow_domains`, `ka-passport`, `[virtual_models]`, code mode. |
 | 7 | Context / session commands | Now: `SessionDiff` (`/diff`), `ContextBreakdown` (`/context`), `SideQuestion` (`/btw`), idle recaps, `export --html`, strand `gc` with a retention policy. Later: `ForkStrand` (needs a new session row). |
 | 8 | Small config / sandbox tweaks | Now: `[features] allow` composed from `role.allow`, process group + tree kill in the daemon gates. |
@@ -111,8 +111,7 @@ lose per-profile isolation).
   process tree, shell-line skills refused at every entry point, contract
   docs and `examples/config/engine.toml` corrected.
 
-Open: the per-turn ask policy (needs the field the other session adds);
-the models.dev registry replacement (blocked upstream, decision 6);
+Open: the models.dev registry replacement (blocked upstream, decision 6);
 `ForkStrand`; the later list in §D.
 
 ## Landed in the v0.13.0 (`f41ecf9` → `82ec40d`) round (2026-12-09)
@@ -274,7 +273,9 @@ resources, rich `read` (PDF, archives), code mode, `TodoItem.confidence`,
 and `jobs` (escape cancellation; the reason for `background_after_ms = 0`)
 · `ka serve`, `ka acp`, `ka run --rpc` (no per-user isolation, no command
 allowlist, no exit 3, no per-submit `allowed_tools`, no scenario speaker)
-· `Command::Queue` · `remember`, `MemoryConsolidate`, the memory inbox ·
+· `Command::Queue` · `remember`, `MemoryConsolidate`, the memory inbox · the daemon's own
+delegate in place of `delegate`, `teams`, `.ka/agents`
+(`docs/contract/delegate.md`; the scout stays the read-only one) ·
 `ka-index`, `sessions_search`, `ka mcp-serve` · `[roles]`, `[[model_pins]]`
 versus the per-user ACL · strand `archive`/`retitle`/`set_pinned` (two
 authorities) · `checkpoint`/`RestoreCheckpoint` versus shadow-git ·
@@ -301,11 +302,19 @@ absent.
 1. Nested voices ran no hooks (pre-existing via `pathfinder`; multiplied by
    `delegate`, `tan`, `teams`, `code`) — closed upstream in `3db0550`.
 2. Child spend is not metered: the daemon counts only the parent
-   `TurnFinished.usage` (`runtime/events.rs:806`).
+   `TurnFinished.usage` (`runtime/events.rs:806`). Closed 2026-12-17:
+   `Runtime::charge_child` (`runtime/roles.rs`) meters every scout,
+   dream, delegate and preflight turn on the user who spawned it.
 3. Role toolset is not inherited by team members (`allowed_tools: None`).
+   The engine's `team` hand stays disabled for it; the daemon's own
+   children always submit `Some(role allow ∩ child allowlist)` — never
+   `None`, which on the wire is every tool (scout and delegate; dream and
+   preflight submit `Some([])`).
 4. `[[fallback]]` is profile-wide, not role-filtered; a 429 or auth error
    switches model with only a `Note` (`voice.rs:3053-3098`).
 5. `approvals.auto_review` was a no-op without `[roles] fast` — decision 4.
 6. `KA_SAFEMODE`, `KA_TTY`, `KA_DEBUG_SETTLE` are read in-process by
-   ka-engine and survive `WorkerEnv::sanitize`; safe mode also strips the
-   guard hooks. Keep to the five pinned variables.
+   ka-engine and survived `WorkerEnv::sanitize`; safe mode also strips
+   the guard hooks. Closed 2026-12-17: the worker inherits no `KA_*`
+   variable at all — every one it sees is pinned by the daemon
+   (`port/env.rs`, `is_inherited`).

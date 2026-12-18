@@ -278,6 +278,33 @@ fn scout_runs(store: &Store) -> Vec<ka_agent_store::RunRow> {
         .collect()
 }
 
+/// A child's turn is spend too (harness §G.2): the scout's usage lands on
+/// the parent's budget, where it used to be free.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn scout_spend_is_metered_on_the_parent() {
+    let (rt, _store, _rec, _root) = scout_runtime(
+        "metered",
+        |root| scenario_port(root, r#"{"text": "found it"}"#),
+        |cfg| cfg.scout.timeout_secs = 30,
+    );
+    let before = rt.status_report_for(&op()).unwrap();
+    rt.run_scout(&op(), "what changed?").await.unwrap();
+    let after = rt.status_report_for(&op()).unwrap();
+    assert!(
+        after.spent_usd > before.spent_usd,
+        "the scout's cost was not metered: {} -> {}",
+        before.spent_usd,
+        after.spent_usd
+    );
+    assert!(
+        after.spent_tokens >= before.spent_tokens + 10,
+        "the scout's tokens were not metered: {} -> {}",
+        before.spent_tokens,
+        after.spent_tokens
+    );
+}
+
 /// The child answers; the parent gets the header, the summary, and a
 /// `kind = scout` run row with the spend.
 #[cfg(unix)]

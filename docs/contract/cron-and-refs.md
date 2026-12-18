@@ -65,6 +65,12 @@ inside its bounds whatever else would waive the ask.
   outside task contract allowed_paths […]. Proceed anyway?` — and is
   denied where nobody can answer: a trigger fire's asks are denied, so a
   webhook or schedule trigger never writes outside its bounds.
+- Nobody is there for a schedule: every ask of a cron or briefing turn
+  that carries no contract is declined the moment it arrives — one
+  Notice to the creator, the row settled `Denied` — after the
+  session-allow set and the durable rules had their say (`ka-port.md`
+  §5). A contracted job's asks are its author's to answer, cards as
+  usual.
   `forbidden_paths` is denied in every mode and may be absolute.
   `require_human_approval` names tools or globs (`bash`, `github__*`,
   `bash:git push*`) that always ask. `outcome` is one line the model sees

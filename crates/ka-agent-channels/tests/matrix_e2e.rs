@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use ka_agent_channels::fake::{FAKE_MATRIX_BOT, FakeHomeserver};
+use ka_agent_channels::fake::{FAKE_MATRIX_BOT, FakeHomeserver, FakeSpeechServer};
 use ka_agent_channels::{Channel, MatrixChannel, MatrixConfig, MatrixSurface, pairing};
 use ka_agent_core::DaemonConfig;
 use ka_agent_port::WorkerPort;
@@ -1171,4 +1171,240 @@ async fn wait_for_event(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Voice out: with `voice.out` on, a settled answer on Matrix is uploaded
+// and posted as `m.audio` instead of text (docs/contract/matrix.md).
+// ---------------------------------------------------------------------------
+
+/// The voice tests share one process-wide switch (`voice::Out::global()`):
+/// each holds this for its whole run.
+static VOICE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn final_chunk(seq: u64, index: u32, turn: &str, text: &str) -> Envelope {
+    env(
+        seq,
+        AgentEvent::FinalChunk {
+            index,
+            turn: turn.into(),
+            text: text.into(),
+        },
+    )
+}
+
+/// Arm voice out for this process exactly as the daemon does at start:
+/// `[voice]` on a local server at `tts_base`, voice out on.
+fn arm_voice_out(tts_base: &str) {
+    let voice = ka_agent_core::Voice {
+        provider: "local".into(),
+        base_url: Some(tts_base.to_string()),
+        model: Some("whisper-1".into()),
+        out: true,
+        out_model: Some("tts-x".into()),
+        out_voice: Some("Ann".into()),
+    };
+    ka_agent_channels::voice::Transcriber::from_config(&voice, &std::collections::BTreeMap::new())
+        .unwrap();
+}
+
+fn audio_events(fake: &FakeHomeserver) -> Vec<ka_agent_channels::fake::SentEvent> {
+    fake.sent_events()
+        .into_iter()
+        .filter(|e| e.body["msgtype"] == "m.audio")
+        .collect()
+}
+
+/// Voice out on: the answer is one `m.audio` event carrying the provider's
+/// bytes (through the upload path) and no text; the fixture down: today's
+/// text plus exactly one Notice (a second failure adds none); back: audio
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_out_posts_the_answer_as_audio_and_falls_back_to_text_once() {
+    let _voice = VOICE_LOCK.lock().await;
+    let (tts, tts_base) = FakeSpeechServer::spawn(b"OggS-matrix-reply-bytes");
+    arm_voice_out(&tts_base);
+    let (stack, _dir) = spawn_stack(true).await;
+    stack.surface.set_voice_out();
+    stack.fake.push_room_message(ROOM, OPERATOR, "/status");
+    stack
+        .fake
+        .await_sent("queue", Duration::from_secs(10))
+        .expect("no /status reply");
+
+    stack
+        .surface
+        .emit(&final_chunk(1, 1, "turn_1", "**Spoken** reply"));
+    let audio = wait_for_event(&stack.fake, Duration::from_secs(10), |e| {
+        e.body["msgtype"] == "m.audio"
+    })
+    .await
+    .expect("the answer as one m.audio event");
+    assert_eq!(audio.room, ROOM);
+    assert_eq!(audio.event_type, "m.room.message");
+    assert_eq!(audio.body["body"], "reply.ogg");
+    assert_eq!(audio.body["filename"], "reply.ogg");
+    assert_eq!(audio.body["url"], "mxc://fake/1");
+    assert_eq!(audio.body["info"]["mimetype"], "audio/ogg");
+    assert_eq!(audio.body["info"]["size"], b"OggS-matrix-reply-bytes".len());
+    assert_eq!(
+        stack.fake.uploads(),
+        vec![("reply.ogg".to_string(), b"OggS-matrix-reply-bytes".to_vec())]
+    );
+    assert!(
+        stack
+            .fake
+            .sent_all()
+            .iter()
+            .all(|s| !s.contains("Spoken reply")),
+        "the answer must not also arrive as text: {:?}",
+        stack.fake.sent_all()
+    );
+    // The provider got the reply as plain text, in the shape it expects.
+    let req = tts.requests();
+    assert_eq!(req.len(), 1);
+    assert_eq!(
+        req[0].body,
+        json!({
+            "model": "tts-x",
+            "voice": "Ann",
+            "input": "Spoken reply",
+            "response_format": "opus",
+        })
+    );
+
+    // The fixture goes down: today's text answer, and one Notice.
+    tts.set_down(true);
+    stack
+        .surface
+        .emit(&final_chunk(2, 1, "turn_2", "second reply"));
+    stack
+        .fake
+        .await_sent("second reply", Duration::from_secs(10))
+        .expect("the text answer while the fixture is down");
+    let notice = stack
+        .fake
+        .await_sent("voice out unavailable: ", Duration::from_secs(10))
+        .expect("one Notice");
+    assert!(
+        notice.body["body"]
+            .as_str()
+            .unwrap()
+            .ends_with(" — replying in text"),
+        "{:?}",
+        notice.body
+    );
+    // A second failure adds no Notice.
+    stack
+        .surface
+        .emit(&final_chunk(3, 1, "turn_3", "third reply"));
+    stack
+        .fake
+        .await_sent("third reply", Duration::from_secs(10))
+        .expect("the third reply as text");
+    // Longer than any queued send: a Notice queued behind the text would
+    // have landed.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        stack
+            .fake
+            .sent_all()
+            .iter()
+            .filter(|s| s.starts_with("voice out unavailable: "))
+            .count(),
+        1,
+        "one Notice per run: {:?}",
+        stack.fake.sent_all()
+    );
+
+    // Back: audio again.
+    tts.set_down(false);
+    stack
+        .surface
+        .emit(&final_chunk(4, 1, "turn_4", "fourth reply"));
+    let f = &stack.fake;
+    wait_until("the second m.audio", Duration::from_secs(10), || {
+        audio_events(f).len() == 2
+    })
+    .await;
+    assert!(
+        stack
+            .fake
+            .sent_all()
+            .iter()
+            .all(|s| !s.contains("fourth reply"))
+    );
+    stack.stop().await;
+}
+
+/// With a draft streamed, the spoken reply replaces it: one `m.audio`, the
+/// draft redacted, and no final edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spoken_reply_replaces_the_streamed_draft() {
+    let _voice = VOICE_LOCK.lock().await;
+    let (tts, tts_base) = FakeSpeechServer::spawn(b"OggS-matrix-reply-bytes");
+    arm_voice_out(&tts_base);
+    let (stack, _dir) = spawn_stack(true).await;
+    stack.surface.set_voice_out();
+    stack.fake.push_room_message(ROOM, OPERATOR, "/status");
+    stack
+        .fake
+        .await_sent("queue", Duration::from_secs(10))
+        .expect("no /status reply");
+    stack.surface.emit(&env(
+        1,
+        AgentEvent::TurnStarted {
+            turn: "turn_draft".into(),
+            source: "console".into(),
+        },
+    ));
+    let streamed = "s".repeat(120);
+    stack
+        .surface
+        .emit(&env(2, AgentEvent::Delta { text: streamed }));
+    let draft = wait_for_event(&stack.fake, Duration::from_secs(10), |e| {
+        e.body["msgtype"] == "m.text"
+            && e.body["body"]
+                .as_str()
+                .is_some_and(|b| b.starts_with("sss"))
+    })
+    .await
+    .expect("the streamed draft");
+
+    stack
+        .surface
+        .emit(&final_chunk(3, 1, "turn_draft", "the settled answer"));
+    wait_for_event(&stack.fake, Duration::from_secs(10), |e| {
+        e.body["msgtype"] == "m.audio"
+    })
+    .await
+    .expect("the answer as m.audio");
+    let f = &stack.fake;
+    wait_until("the draft redacted", Duration::from_secs(10), || {
+        !f.redactions().is_empty()
+    })
+    .await;
+    assert_eq!(
+        stack.fake.redactions(),
+        vec![(ROOM.to_string(), draft.event_id)]
+    );
+    assert!(
+        stack
+            .fake
+            .sent_events()
+            .iter()
+            .all(|e| e.body["m.relates_to"]["rel_type"] != "m.replace"),
+        "no final edit of the draft: {:?}",
+        stack.fake.sent_events()
+    );
+    assert!(
+        stack
+            .fake
+            .sent_all()
+            .iter()
+            .all(|s| !s.contains("the settled answer")),
+        "the answer is not posted as text"
+    );
+    assert_eq!(tts.requests()[0].body["input"], "the settled answer");
+    stack.stop().await;
 }

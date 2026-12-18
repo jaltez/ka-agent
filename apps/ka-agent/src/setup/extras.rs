@@ -65,7 +65,7 @@ impl Setup {
                     "Server base URL (OpenAI-compatible)",
                     Some("http://127.0.0.1:8000/v1"),
                 )?),
-                model: None,
+                ..ka_agent_core::Voice::default()
             },
             _ => return Ok(()),
         };

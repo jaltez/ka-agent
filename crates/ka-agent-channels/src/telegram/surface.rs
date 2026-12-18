@@ -19,6 +19,8 @@ use ka_agent_runtime::event::AgentEvent;
 use ka_agent_runtime::surface::Surface;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
+
+use crate::voice;
 // ---------------------------------------------------------------------------
 // Surface (outbound, throttled)
 // ---------------------------------------------------------------------------
@@ -87,6 +89,16 @@ pub(super) struct SurfaceInner {
     /// The daemon's store for outbox requeue of undeliverable final
     /// chunks; `None` in tests.
     pub(super) store: Option<Arc<ka_agent_store::Store>>,
+    /// Voice out is wired for this surface (`set_voice_out`): settled
+    /// answers are then spoken while `voice::Out::global()` is on.
+    voice_out: AtomicBool,
+    /// Voice out: the first chunk of a settling answer on hold for
+    /// [`voice::CHUNK_HOLD`] (the runtime may still emit the next one, and
+    /// only a one-chunk answer is spoken) — turn id → its text.
+    voice_held: Mutex<HashMap<String, String>>,
+    /// A reply could not be spoken this run and the Notice went out: the
+    /// next failures are silent until a reply is spoken again.
+    voice_noted: AtomicBool,
 }
 
 /// A pending approval as posted to one chat.
@@ -194,6 +206,9 @@ impl SurfaceInner {
             draft_in_flight: AtomicBool::new(false),
             tracked: Mutex::new(VecDeque::new()),
             store: None,
+            voice_out: AtomicBool::new(false),
+            voice_held: Mutex::new(HashMap::new()),
+            voice_noted: AtomicBool::new(false),
         }
     }
 
@@ -440,13 +455,147 @@ impl SurfaceInner {
         let Some(chat) = self.dest(env) else {
             return;
         };
+        self.post_in(chat, kind, text, now_ms());
+    }
+
+    /// Post one tracked message to a chat already resolved.
+    fn post_in(self: &Arc<Self>, chat: i64, kind: TrackedKind, text: String, at_ms: i64) {
         let inner = Arc::clone(self);
-        let at_ms = now_ms();
         tokio::spawn(async move {
             if let Some(message_id) = inner.send_rich(chat, &text).await {
                 inner.track_at(chat, kind, message_id, at_ms);
             }
         });
+    }
+
+    /// One chunk of a settled answer (`AgentEvent::FinalChunk`). With voice
+    /// out on, an answer that is this one chunk is spoken as a voice note
+    /// instead ([`Self::speak`]); voice out off, a later chunk of a split
+    /// answer, or any speech failure sends today's text message.
+    fn final_chunk(self: &Arc<Self>, env: &Envelope, index: u32, turn: &str, text: &str) {
+        let chat = self.dest(env);
+        let inner = Arc::clone(self);
+        let turn = turn.to_string();
+        let text = text.to_string();
+        tokio::spawn(async move {
+            if inner.voice_out.load(Ordering::Acquire) && voice::Out::global().is_on() {
+                if voice::opens_answer(index) {
+                    inner
+                        .voice_held
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(turn.clone(), text.clone());
+                    tokio::time::sleep(voice::CHUNK_HOLD).await;
+                    // A later chunk took it: that chunk's task sends it.
+                    let alone = inner
+                        .voice_held
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&turn)
+                        .is_some();
+                    if !alone {
+                        return;
+                    }
+                    if let Some(chat) = chat
+                        && inner.speak(chat, &text).await
+                    {
+                        return;
+                    }
+                } else if let Some(chat) = chat {
+                    // A split answer is text: the held first chunk goes
+                    // out ahead of this one. (With no chat, the hold's
+                    // own task still owns it.)
+                    let first = inner
+                        .voice_held
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&turn);
+                    if let Some(first) = first {
+                        inner.send_chunk(Some(chat), &turn, 1, &first).await;
+                    }
+                }
+            }
+            inner.send_chunk(chat, &turn, index, &text).await;
+        });
+    }
+
+    /// Today's delivery of one final chunk: the text message, and the
+    /// outbox requeue when it could not be sent.
+    async fn send_chunk(&self, chat: Option<i64>, turn: &str, index: u32, text: &str) {
+        let sent = match chat {
+            Some(chat) => self.send_rich(chat, text).await,
+            None => None,
+        };
+        if sent.is_none()
+            && let Some(store) = self.store.as_ref()
+        {
+            // The send failed (flood control after the retry, no chat
+            // known yet, network) or was never attempted: mark the outbox
+            // row `failed` so the channel's retry pass redelivers it within
+            // a poll cycle — and the startup drain after a restart. No
+            // row (private session): there was nothing to mark; the loss
+            // window is the one between the runtime's handoff and this
+            // send.
+            let chunk_index = index.saturating_sub(1);
+            if let Err(e) =
+                store.mark_chunk_failed(&ka_agent_core::TurnId(turn.to_string()), chunk_index)
+            {
+                eprintln!("telegram: fail chunk {turn}/{}: {e}", chunk_index + 1);
+            }
+        }
+    }
+
+    /// Speak `text` into `chat` as one voice note: `true` when it went
+    /// out. A failure answers `false` — the text follows — after one
+    /// Notice per daemon run names the reason ([`Self::voice_unavailable`]).
+    async fn speak(self: &Arc<Self>, chat: i64, text: &str) -> bool {
+        let spoken = match voice::Out::global().speak(&voice::speech_text(text)).await {
+            Ok(bytes) => {
+                match self
+                    .client
+                    .send_media(
+                        chat,
+                        "sendVoice",
+                        "voice",
+                        voice::REPLY_FILE,
+                        Some(voice::REPLY_MIME),
+                        bytes,
+                        "",
+                    )
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.voice_unavailable(chat, format!("sendVoice: {e}"));
+                        false
+                    }
+                }
+            }
+            Err(reason) => {
+                self.voice_unavailable(chat, reason);
+                false
+            }
+        };
+        if spoken {
+            self.voice_noted.store(false, Ordering::Release);
+        }
+        spoken
+    }
+
+    /// A reply that could not be spoken: the first failure of a run posts
+    /// one tracked Notice into `chat`, naming the reason; the rest of the
+    /// run only logs, until a reply is spoken again.
+    fn voice_unavailable(self: &Arc<Self>, chat: i64, reason: String) {
+        eprintln!("telegram: voice out unavailable: {reason}; replying in text");
+        if self.voice_noted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.post_in(
+            chat,
+            TrackedKind::Notice,
+            format!("voice out unavailable: {reason} — replying in text"),
+            now_ms(),
+        );
     }
 
     /// Record one bot-sent message for later cleanup (bounded ring),
@@ -816,6 +965,12 @@ impl TelegramSurface {
     pub fn set_streaming(&self, on: bool) {
         self.inner.drafts.store(on, Ordering::Release);
     }
+
+    /// Speak settled answers as voice notes while `voice.out` is on
+    /// (`crate::voice::Out`); the daemon wires this once at start.
+    pub fn set_voice_out(&self) {
+        self.inner.voice_out.store(true, Ordering::Release);
+    }
 }
 
 impl Surface for TelegramSurface {
@@ -844,37 +999,11 @@ impl Surface for TelegramSurface {
                 inner.post_tracked(env, TrackedKind::Notice, text.clone());
             }
             // Streamed as a Bot API draft (throttled, plain text); the
-            // final chunks still carry the rendered answer.
+            // final chunks still carry the rendered answer — or, with
+            // voice out on, a one-chunk answer is spoken instead.
             AgentEvent::Delta { text } => inner.push_delta(env, text),
             AgentEvent::FinalChunk { index, turn, text } => {
-                let chat = inner.dest(env);
-                let text = text.clone();
-                let turn = turn.clone();
-                let chunk_index = index.saturating_sub(1);
-                let inner = Arc::clone(inner);
-                tokio::spawn(async move {
-                    let sent = match chat {
-                        Some(chat) => inner.send_rich(chat, &text).await,
-                        None => None,
-                    };
-                    if sent.is_none()
-                        && let Some(store) = inner.store.as_ref()
-                    {
-                        // The send failed (flood control after the retry,
-                        // no chat known yet, network) or was never
-                        // attempted: mark the outbox row `failed` so the
-                        // channel's retry pass redelivers it within a
-                        // poll cycle — and the startup drain after a
-                        // restart. No row (private session): there was
-                        // nothing to mark; the loss window is the one
-                        // between the runtime's handoff and this send.
-                        if let Err(e) = store
-                            .mark_chunk_failed(&ka_agent_core::TurnId(turn.clone()), chunk_index)
-                        {
-                            eprintln!("telegram: fail chunk {turn}/{}: {e}", chunk_index + 1);
-                        }
-                    }
-                });
+                inner.final_chunk(env, *index, turn, text);
             }
             // Stops typing and deletes the progress message; cost lives
             // in /status.

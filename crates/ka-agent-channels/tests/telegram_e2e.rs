@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use ka_agent_channels::fake::FakeBotServer;
+use ka_agent_channels::fake::{FakeBotServer, FakeSpeechServer};
 use ka_agent_channels::{TelegramChannel, TelegramConfig, TelegramSurface};
 use ka_agent_core::DaemonConfig;
 use ka_agent_core::config::Telegram as TelegramSettings;
@@ -3044,5 +3044,371 @@ async fn update_command_refuses_without_hook_and_dispatches_with_one() {
             Duration::from_secs(5),
         )
         .expect("install reply flows");
+    stop(&mut stack).await;
+}
+
+// ---------------------------------------------------------------------------
+// Voice out: with `voice.out` on, a settled answer on Telegram is spoken
+// as one voice note instead of the text message (docs/contract/telegram.md).
+// ---------------------------------------------------------------------------
+
+/// The voice tests share one process-wide switch (`voice::Out::global()`):
+/// each holds this for its whole run.
+static VOICE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `[voice]` on a local server at `tts_base`, voice out on.
+fn voice_config(tts_base: &str) -> ka_agent_core::Voice {
+    ka_agent_core::Voice {
+        provider: "local".into(),
+        base_url: Some(tts_base.to_string()),
+        model: Some("whisper-1".into()),
+        out: true,
+        out_model: Some("tts-x".into()),
+        out_voice: Some("Ann".into()),
+    }
+}
+
+/// Arm voice out for this process exactly as the daemon does at start.
+fn arm_voice_out(voice: &ka_agent_core::Voice) {
+    ka_agent_channels::voice::Transcriber::from_config(voice, &std::collections::BTreeMap::new())
+        .unwrap();
+}
+
+fn final_chunk(seq: u64, index: u32, turn: &str, text: &str) -> Envelope {
+    env(
+        seq,
+        AgentEvent::FinalChunk {
+            index,
+            turn: turn.into(),
+            text: text.into(),
+        },
+    )
+}
+
+/// Text messages whose text contains `needle`.
+fn texts_with(server: &FakeBotServer, needle: &str) -> Vec<String> {
+    server
+        .captured()
+        .iter()
+        .filter(|c| c.method == "sendMessage")
+        .filter_map(|c| c.body["text"].as_str())
+        .filter(|t| t.contains(needle))
+        .map(str::to_string)
+        .collect()
+}
+
+async fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Voice out on: the answer is one `sendVoice` carrying the provider's
+/// bytes and no text message; the fixture down: today's text plus exactly
+/// one Notice (a second failure adds none); back: voice again.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_out_speaks_the_answer_and_falls_back_to_text_once() {
+    let _voice = VOICE_LOCK.lock().await;
+    let (tts, tts_base) = FakeSpeechServer::spawn(b"OggS-fixture-reply-bytes");
+    arm_voice_out(&voice_config(&tts_base));
+    let mut stack = spawn_channel(vec![42], "tok-voice").await;
+    stack.surface.set_chat(7);
+    stack.surface.set_voice_out();
+
+    stack
+        .surface
+        .emit(&final_chunk(1, 1, "turn_1", "**Spoken** reply with `code`"));
+    let note = stack
+        .server
+        .await_capture(|c| c.method == "sendVoice", Duration::from_secs(10))
+        .expect("the answer as one voice note");
+    let raw = note.raw.as_deref().unwrap();
+    assert_eq!(note.path, "/bottok-voice/sendVoice");
+    assert!(raw.contains("OggS-fixture-reply-bytes"), "{raw}");
+    assert!(
+        raw.contains("name=\"voice\"; filename=\"reply.ogg\""),
+        "{raw}"
+    );
+    assert!(raw.contains("Content-Type: audio/ogg"), "{raw}");
+    // The provider got the reply as plain text, in the shape it expects.
+    let req = tts.requests();
+    assert_eq!(req.len(), 1);
+    assert_eq!(
+        req[0].body,
+        json!({
+            "model": "tts-x",
+            "voice": "Ann",
+            "input": "Spoken reply with code",
+            "response_format": "opus",
+        })
+    );
+    assert!(
+        req[0].head.starts_with("POST /v1/audio/speech "),
+        "{}",
+        req[0].head
+    );
+    assert!(
+        texts_with(&stack.server, "Spoken reply").is_empty(),
+        "the answer must not also arrive as text"
+    );
+
+    // The fixture goes down: today's text answer, and one Notice.
+    tts.set_down(true);
+    stack
+        .surface
+        .emit(&final_chunk(2, 1, "turn_2", "second reply"));
+    wait_until(
+        "the text answer while the fixture is down",
+        Duration::from_secs(10),
+        || !texts_with(&stack.server, "second reply").is_empty(),
+    )
+    .await;
+    let notices = |server: &FakeBotServer| texts_with(server, "voice out unavailable: ");
+    wait_until("one notice", Duration::from_secs(10), || {
+        notices(&stack.server).len() == 1
+    })
+    .await;
+    assert!(
+        notices(&stack.server)[0].starts_with("voice out unavailable: speech: ")
+            && notices(&stack.server)[0].ends_with(" — replying in text"),
+        "{:?}",
+        notices(&stack.server)
+    );
+    // A second failure adds no Notice.
+    stack
+        .surface
+        .emit(&final_chunk(3, 1, "turn_3", "third reply"));
+    wait_until("third reply as text", Duration::from_secs(10), || {
+        !texts_with(&stack.server, "third reply").is_empty()
+    })
+    .await;
+    // Longer than the send spacing: a Notice queued behind the text
+    // would have landed.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(notices(&stack.server).len(), 1, "one Notice per run");
+
+    // Back: voice again.
+    tts.set_down(false);
+    stack
+        .surface
+        .emit(&final_chunk(4, 1, "turn_4", "fourth reply"));
+    wait_until("the second voice note", Duration::from_secs(10), || {
+        stack
+            .server
+            .captured()
+            .iter()
+            .filter(|c| c.method == "sendVoice")
+            .count()
+            == 2
+    })
+    .await;
+    assert!(texts_with(&stack.server, "fourth reply").is_empty());
+    stop(&mut stack).await;
+}
+
+/// `/voice out off` flips the live switch through `config set`: the next
+/// answer is text, the poller is the same one, and the file says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_out_off_is_text_at_once_without_a_restart() {
+    let _voice = VOICE_LOCK.lock().await;
+    let (_tts, tts_base) = FakeSpeechServer::spawn(b"OggS-fixture");
+    let voice = voice_config(&tts_base);
+    arm_voice_out(&voice);
+    let mut stack = spawn_channel(vec![42], "tok-voice-off").await;
+    stack.surface.set_chat(7);
+    stack.surface.set_voice_out();
+    // The daemon's config: `[voice]` in a file the router can edit.
+    let cfg_path = stack.db_path.parent().unwrap().join("ka-agent.toml");
+    let file_voice = format!(
+        "[voice]\nprovider = \"local\"\nbase_url = {base:?}\nmodel = \"whisper-1\"\nout = true\nout_model = \"tts-x\"\nout_voice = \"Ann\"\n",
+        base = voice.base()
+    );
+    std::fs::write(&cfg_path, &file_voice).unwrap();
+    stack.runtime.set_config_path(cfg_path.clone());
+    let mut cfg = (*stack.runtime.config()).clone();
+    cfg.voice = Some(voice.clone());
+    stack.runtime.reload_config(cfg, false).await;
+
+    stack
+        .surface
+        .emit(&final_chunk(1, 1, "turn_1", "spoken while on"));
+    stack
+        .server
+        .await_capture(|c| c.method == "sendVoice", Duration::from_secs(10))
+        .expect("spoken while on");
+
+    // Bare `/voice` shows the state; `out off` writes it.
+    stack.server.push_text_message(1, 7, 42, "/voice");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("voice out: on"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the voice state");
+    stack.server.push_text_message(2, 7, 42, "/voice out off");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("voice out off —"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the toggle's reply");
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("out = false"),
+        "config set voice.out false"
+    );
+    assert!(!stack.runtime.config().voice.clone().unwrap().out);
+    assert!(!ka_agent_channels::voice::Out::global().is_on());
+    // The next answer is text, on the same poller.
+    stack
+        .surface
+        .emit(&final_chunk(2, 1, "turn_2", "plain while off"));
+    wait_until("text while off", Duration::from_secs(10), || {
+        !texts_with(&stack.server, "plain while off").is_empty()
+    })
+    .await;
+    assert_eq!(
+        stack
+            .server
+            .captured()
+            .iter()
+            .filter(|c| c.method == "sendVoice")
+            .count(),
+        1,
+        "no new voice note"
+    );
+    assert!(!stack.handle.is_finished(), "the channel was not restarted");
+
+    // And back on, the same way.
+    stack.server.push_text_message(3, 7, 42, "/voice out on");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("voice out on —"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the toggle's reply");
+    assert!(ka_agent_channels::voice::Out::global().is_on());
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("out = true"),
+        "config set voice.out true"
+    );
+    stack
+        .surface
+        .emit(&final_chunk(3, 1, "turn_3", "spoken again"));
+    wait_until("voice again", Duration::from_secs(10), || {
+        stack
+            .server
+            .captured()
+            .iter()
+            .filter(|c| c.method == "sendVoice")
+            .count()
+            == 2
+    })
+    .await;
+    assert!(texts_with(&stack.server, "spoken again").is_empty());
+    stop(&mut stack).await;
+}
+
+/// An answer the runtime splits into several messages (over the 3800
+/// chunk cap) is text: both chunks, no voice note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_answer_is_text_even_with_voice_out_on() {
+    let _voice = VOICE_LOCK.lock().await;
+    let (tts, tts_base) = FakeSpeechServer::spawn(b"OggS-fixture");
+    arm_voice_out(&voice_config(&tts_base));
+    let mut stack = spawn_channel(vec![42], "tok-voice-split").await;
+    stack.surface.set_chat(7);
+    stack.surface.set_voice_out();
+    let long = "a".repeat(3800);
+    let tail = format!("{}{}", "b".repeat(1190), " the end");
+    stack.surface.emit(&final_chunk(1, 1, "turn_long", &long));
+    stack.surface.emit(&final_chunk(2, 2, "turn_long", &tail));
+    wait_until("the second chunk as text", Duration::from_secs(15), || {
+        !texts_with(&stack.server, "the end").is_empty()
+    })
+    .await;
+    assert!(
+        stack
+            .server
+            .captured()
+            .iter()
+            .filter(|c| c.method == "sendMessage")
+            .any(|c| c.body["text"].as_str().is_some_and(|t| t.contains(&long))),
+        "the first chunk is text too"
+    );
+    assert!(
+        stack
+            .server
+            .captured()
+            .iter()
+            .all(|c| c.method != "sendVoice"),
+        "a split answer is never spoken"
+    );
+    assert!(
+        tts.requests().is_empty(),
+        "nothing was sent to the speech provider"
+    );
+    stop(&mut stack).await;
+}
+
+/// Without `[voice]`, `/voice out on` is refused and names the setup.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_out_needs_the_voice_provider() {
+    let mut stack = spawn_channel(vec![42], "tok-voice-none").await;
+    stack.server.push_text_message(1, 7, 42, "/voice out on");
+    let reply = stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("ka-agent setup voice"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the refusal");
+    assert!(
+        reply.body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("voice out needs")
+    );
+    stack.server.push_text_message(2, 7, 42, "/voice");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("voice is not set up"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the state names the setup too");
     stop(&mut stack).await;
 }

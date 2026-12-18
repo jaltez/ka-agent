@@ -66,15 +66,21 @@ pub(super) fn violations(s: &Snap) -> Vec<&'static str> {
 }
 
 fn snap(sh: &Arc<Shared>, st: &UserHandle) -> Snap {
-    let (status, asks, live_port, sid, turn_id) = {
+    // A delegate child keeps a session busy without a worker of its own
+    // (`runtime/delegate.rs`): for the busy-without-worker invariant it
+    // stands in for one.
+    let (status, asks, sid, turn_id) = {
         let g = st.lock();
         (
             g.session.status,
             g.live.as_ref().map_or(0, |l| l.pending_asks.len()),
-            g.live.is_some(),
             g.session.id.clone(),
             g.live.as_ref().and_then(|l| l.current_turn.clone()),
         )
+    };
+    let live_port = {
+        let g = st.lock();
+        g.live.is_some() || super::delegate::delegates_live(sh, &g.session.id)
     };
     let turn = turn_id
         .as_ref()

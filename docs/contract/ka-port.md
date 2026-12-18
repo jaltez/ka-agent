@@ -200,6 +200,16 @@ because the engine takes an index as it comes.
   **decline** (`deny` on a permission ask; fail closed) and records the
   expiry in the audit log;
 - `abort` while awaiting an ask is allowed and cancels the cycle;
+- an ask from a turn a schedule started (cron, briefing — a trigger
+  fire never reaches this arm) is declined the moment it arrives when
+  no task contract is bound: nobody is there to answer, and a card would
+  only park the session until its TTL. The session-allow set and the
+  durable rules still answer first; a contracted cron's asks stay cards
+  (`cron-and-refs.md`, "Task contracts");
+- the engine's grant-only ask ("sandbox grant for `…`") is declined the
+  moment it arrives while the session's effective mode is `allow`: no
+  card, the command runs confined (`grants.md`, "`mode = "allow"` keeps
+  the sandbox").
 - an `ask` that arrives when no turn is open (the engine reported `idle`
   before its gate, or the turn already finished) is answered its
   **decline** immediately and recorded as a settled approval: no surface

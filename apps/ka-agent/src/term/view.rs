@@ -33,6 +33,9 @@ pub struct View {
     pub private: bool,
     /// The engine is rate-limited and retrying in-engine — `⏳ rate-limited`.
     pub throttled: bool,
+    /// A delegate child of this session is running (its own tool row is
+    /// open): `⧖ delegate running`, after the parent's turn is over too.
+    pub delegate_running: bool,
     pub focused: bool,
     pub verbose: bool,
     pub width: usize,
@@ -105,6 +108,7 @@ impl View {
             mode: "ask".into(),
             private: false,
             throttled: false,
+            delegate_running: false,
             focused: true,
             verbose: false,
             width,
@@ -141,6 +145,9 @@ impl View {
         }
         if self.throttled {
             parts.push("⏳ rate-limited".into());
+        }
+        if self.delegate_running {
+            parts.push("⧖ delegate running".into());
         }
         match (self.spent_today, self.daily_cap) {
             (spent, Some(cap)) => parts.push(format!("${spent:.2}/{cap:.2}")),
@@ -393,6 +400,9 @@ pub fn absorb(view: &mut View, ev: &AgentEvent, thinking: bool) -> Vec<String> {
         AgentEvent::ToolStarted { tool, id, detail } => {
             view.tool_count += 1;
             view.saw_answer = false;
+            if tool == "delegate" {
+                view.delegate_running = true;
+            }
             view.activity = if view.tool_count > 1 {
                 format!("▸ {} tools running", view.tool_count)
             } else {
@@ -417,6 +427,9 @@ pub fn absorb(view: &mut View, ev: &AgentEvent, thinking: bool) -> Vec<String> {
             } else {
                 String::new()
             };
+            if tool == "delegate" {
+                view.delegate_running = false;
+            }
             let detail = view.tool_details.remove(id).unwrap_or_default();
             let mut out = vec![if *ok {
                 tool_done_line(tool, *ms)
@@ -504,6 +517,10 @@ pub fn absorb(view: &mut View, ev: &AgentEvent, thinking: bool) -> Vec<String> {
         // announced by its footer. Paused/Degraded also light the badge.
         AgentEvent::Session { status } => {
             view.session = status.clone();
+            // An idle session has no delegate left to wait for.
+            if status == "Idle" {
+                view.delegate_running = false;
+            }
             return match status.as_str() {
                 "Paused" => {
                     vec!["· ⏸ paused — /resume to continue (budget or provider key)".into()]
@@ -577,6 +594,58 @@ mod tests {
         let short = v.status_line();
         assert!(short.width() <= 20, "{short}");
         assert!(short.ends_with('…'), "{short}");
+    }
+
+    /// A delegate child outlives the turn that started it: its tool row
+    /// keeps the status line saying so (and the activity line live) until
+    /// the child reports.
+    #[test]
+    fn a_running_delegate_shows_in_the_status_line_after_the_turn() {
+        let mut v = View::new("Ka".into(), 120);
+        absorb(
+            &mut v,
+            &AgentEvent::TurnStarted {
+                turn: "t1".into(),
+                source: "console".into(),
+            },
+            false,
+        );
+        absorb(
+            &mut v,
+            &AgentEvent::ToolStarted {
+                id: "delegate:run_1".into(),
+                tool: "delegate".into(),
+                detail: "write the note".into(),
+            },
+            false,
+        );
+        absorb(
+            &mut v,
+            &AgentEvent::TurnFinished {
+                stop: "done".into(),
+                cost_usd: 0.0,
+                tokens: 0,
+                ms: 10,
+                text: "delegating".into(),
+            },
+            false,
+        );
+        let line = v.status_line();
+        assert!(line.contains("⧖ delegate running"), "{line}");
+        absorb(
+            &mut v,
+            &AgentEvent::ToolFinished {
+                id: "delegate:run_1".into(),
+                tool: "delegate".into(),
+                ok: true,
+                ms: 9000,
+                error: None,
+                output: None,
+            },
+            false,
+        );
+        let line = v.status_line();
+        assert!(!line.contains("delegate running"), "{line}");
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod rules;
 mod schedule;
 mod session;
 mod update;
+mod voice;
 mod watch;
 /// The interactive pickers (`/model`, `/mode`, `/effort`) exported for
 /// the surfaces that render them natively (Telegram's keyboards build
@@ -405,6 +406,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         reach: Reach::Everywhere,
         run: session::run_effort,
+    },
+    CommandSpec {
+        name: "voice",
+        args: "[out on|off]",
+        summary: "voice notes in, spoken replies out (Telegram and Matrix)",
+        example: "/voice out on",
+        telegram: true,
+        aliases: &[],
+        reach: Reach::Everywhere,
+        run: voice::run_voice,
     },
     CommandSpec {
         name: "undo",

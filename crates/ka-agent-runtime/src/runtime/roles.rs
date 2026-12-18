@@ -556,6 +556,27 @@ impl Runtime {
         }
     }
 
+    /// Meter a child's spend on the user who spawned it (harness §G.2).
+    /// The turn pump counted only the parent `TurnFinished.usage`, so a
+    /// scout, dream, delegate or preflight turn was free. Records and
+    /// persists exactly what the pump records; the verdict is left to the
+    /// parent's own settle — pausing mid-turn would strand a tool call
+    /// that is waiting on the child.
+    pub(super) fn charge_child(&self, who: &Principal, cost_usd: f64, tokens: u64) {
+        if cost_usd <= 0.0 && tokens == 0 {
+            return;
+        }
+        let Some(st) = self.user_handle(&who.username) else {
+            return;
+        };
+        let budget = {
+            let mut g = st.lock();
+            g.budget.record(cost_usd, tokens, ka_agent_core::now_ms());
+            g.budget.clone()
+        };
+        self.persist_budget(&who.username, &budget);
+    }
+
     /// One user's reasoning effort (`/effort`; cleared by `/new`).
     pub fn effort_for(&self, username: &str) -> Option<String> {
         self.user_handle(username)

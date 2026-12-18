@@ -76,6 +76,17 @@ is implemented.
 - Acceptance: e2e with a TTS fixture endpoint: `voice.out = true` → the settled answer arrives as a `sendVoice` carrying the fixture bytes and no duplicate text message; fixture down → today's text answer plus exactly one Notice; `/voice out off` restores text-only without a channel restart.
 - Priority: P1 · effort M · risk 2
 
+- As built (2026-12): `[voice]` gained `out`/`out_model`/`out_voice` (Live).
+  `voice::Out` holds the provider's speech endpoint (armed by
+  `Transcriber::from_config`) and the live switches; `Speech::synthesize`
+  is the one `POST {base}/audio/speech`. Telegram sends one `sendVoice`
+  (`reply.ogg`), Matrix uploads and posts `m.audio` (redacting a streamed
+  draft); only a one-chunk answer is spoken, `voice::speech_text` strips
+  the Markdown, any failure is text plus one Notice per run. `/voice` shows
+  the state, `/voice out on|off` runs through `ops::config_set` (admin);
+  `ops::reload`/`ops::config_set` re-sync the switches. Contracts:
+  `docs/contract/telegram.md`, `docs/contract/matrix.md`.
+
 ### 5 `/history summarize`
 - Research basis: memory amnesia is the top churn driver (https://kilo.ai/openclaw/vs-hermes, https://medium.com/@sathishkraju/i-switched-from-openclaw-to-hermes-agent-heres-what-nobody-told-me-5f33a746b6ca), and Hermes' specific edge is "search-and-summarize" memory — FTS5 retrieval plus LLM summarization that recalls months of history without exceeding the model's context (https://getclaw.sh/blog/openclaw-vs-hermes-agent-feature-comparison-founders-2026). ka-agent has the FTS half (`/history` AND search); the summarize half is missing.
 - Adaptation: `/history summarize <query>` and `/history summarize last <N>` as a branch of the history handler (`crates/ka-agent-channels/src/commands/memory.rs:142` `run_history`): run the existing FTS query (`runtime.history_search`, `memory.rs:179`) or take the last-N episodes, expand the matched turns as context reusing the `@turn:` expansion (`crates/ka-agent-channels/src/refs.rs:68,162`), and submit one turn on the background model (already accounted separately via `turns.model`) whose answer streams back normally with `source = "history"`; the reply opens with `summary of N turns:`. No new state; nothing enters stable memory outside the existing candidate→card flow.
@@ -105,6 +116,23 @@ is implemented.
 - Adaptation: new `crates/ka-agent-channels/src/whatsapp/` following the Matrix skeleton (channel + surface + client: `matrix/{channel,surface,client}.rs`); `ka-agent pair whatsapp` prints the QR code (the `pair.rs` deep-link precedent); identity gating identical to Telegram/Matrix — one bot, one operator per ADR-0001; text inbound becomes turns, voice notes go through the existing transcriber (`voice.rs`), documents through the attachment flow; `[whatsapp]` config section mirroring `[matrix]`.
 - Acceptance: e2e against a wacli-protocol fake: QR pairing links the operator identity; an inbound text becomes a turn (👀 + reply); an inbound voice note becomes a transcribed turn; an unlinked sender receives nothing.
 - Priority: P2 · effort L · risk 2
+
+- As built (2026-12): `crates/ka-agent-channels/src/whatsapp/` (channel,
+  surface, client) over the `wacli` CLI — a linked WhatsApp Web device,
+  i.e. the operator's own account. The daemon supervises one
+  `wacli --store <data>/whatsapp sync --follow --events --webhook
+  http://127.0.0.1:<web port>/api/whatsapp/wacli --webhook-secret …`
+  child (restart with backoff, killed with its tree), receives each
+  message through that loopback route (HMAC `X-Wacli-Signature`, loopback
+  peer only, id dedup, own sends echoed back are dropped), and answers
+  ONLY in the self-chat — the linked JID — through `wacli send`
+  (delegated over the store's socket); every other chat is dropped before
+  its content is parsed. Keys: `whatsapp.enabled`, `whatsapp.binary`,
+  `whatsapp.store`, `whatsapp.download_media`. Pairing:
+  `ka-agent pair whatsapp` runs `wacli auth` with the QR passed through.
+  Tests: `channels/tests/whatsapp_e2e.rs` (a fake `wacli` script),
+  `web/tests/whatsapp_route.rs`. Contract: `docs/contract/whatsapp.md`.
+  Not done: a run against a real wacli binary and account.
 
 ### 10 Skill usage stats + proposal nudge
 - Research basis: Hermes' auto-generated skills — "when Hermes solves a complex problem, it can write a reusable skill document… over weeks this builds a custom skill library tuned to your actual workflows" — are its loudest differentiator (https://getclaw.sh/blog/openclaw-vs-hermes-agent-feature-comparison-founders-2026; https://hundredtabs.com/blog/hermes-agent-vs-openclaw names self-improvement Hermes' win). ka-agent already has the `skill_propose` card; missing are the model knowing *when* to propose and the operator seeing what is actually used.

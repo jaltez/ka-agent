@@ -2,7 +2,8 @@
 // durable queue, retry and stop. Split from runtime.rs (moves only).
 use super::approvals::answer_ask;
 use super::contract;
-use super::events::is_scheduled;
+use super::delegate;
+use super::events::{is_scheduled, turn_open};
 use super::scheduler::record_trigger_run;
 use super::worker::rt_on_engine_closed;
 use super::*;
@@ -197,7 +198,7 @@ fn context_line(sh: &Shared, source: &str) -> String {
 }
 
 /// The pure form (unit-tested): one `<ctx .../>` line for `now` + source.
-fn ctx_line(now: &jiff::Zoned, source: &str) -> String {
+pub(super) fn ctx_line(now: &jiff::Zoned, source: &str) -> String {
     let tz = now.time_zone().iana_name().unwrap_or("UTC").to_string();
     let day = match now.weekday() {
         jiff::civil::Weekday::Monday => "Mon",
@@ -368,15 +369,19 @@ pub(super) async fn drain_queue(
         }
     }
     // Queued messages cross channels too: the transcript sees them the same
-    // as directly-submitted ones (drain bypasses handle_message).
-    sh.emit_tagged(
-        AgentEvent::Inbound {
-            source: item.source.clone(),
-            text: item.text.clone(),
-        },
-        None,
-        private,
-    );
+    // as directly-submitted ones (drain bypasses handle_message). A
+    // delegate's report is runtime-authored, not something anyone said: no
+    // echo.
+    if !delegate::is_report(&item.text) {
+        sh.emit_tagged(
+            AgentEvent::Inbound {
+                source: item.source.clone(),
+                text: item.text.clone(),
+            },
+            None,
+            private,
+        );
+    }
     publish_turn_context(
         &sh.store,
         &item.source,
@@ -1282,10 +1287,15 @@ impl Runtime {
                 | SessionStatus::AwaitingApproval
                 | SessionStatus::Stopping => false,
                 SessionStatus::Paused => {
+                    // A delegate child still works in the workspace: the
+                    // message waits for its report, whatever the budget.
+                    let held = delegate::delegates_live(&self.sh, &g.session.id);
                     // A budget pause lifts itself when the day window rolls
                     // (the verdict is recomputed from the recorded window);
                     // an auth pause needs /resume.
-                    if g.budget.verdict() == ka_agent_core::BudgetVerdict::Exceeded {
+                    if held {
+                        false
+                    } else if g.budget.verdict() == ka_agent_core::BudgetVerdict::Exceeded {
                         self.sh.emit_from(
                             AgentEvent::Notice {
                                 text: "paused: today's budget is reached — /resume works again once the \
@@ -1332,6 +1342,13 @@ impl Runtime {
             self.persist_session_status(&who.username, &sid, status);
         }
         if !submit_now {
+            // A delegate child keeping the session busy is no turn of the
+            // session's own: an interrupt word has nothing to abort, and
+            // nothing steers into a parent engine whose workspace the child
+            // is working in.
+            let sid = st.lock().session.id.clone();
+            let delegates = delegate::delegates_live(&self.sh, &sid);
+            let delegate_only = delegates && !turn_open(&self.sh, st);
             match self.session_status_for(who) {
                 SessionStatus::Running => {
                     let live = self.live_port_for(who);
@@ -1346,6 +1363,7 @@ impl Runtime {
                     // at the turn boundary). `interrupts = "off"` keeps the
                     // steer/queue split below untouched.
                     if !scheduled
+                        && !delegate_only
                         && self.cfg().interrupts == "on"
                         && live.is_some()
                         && is_bare_interrupt(text)
@@ -1372,6 +1390,7 @@ impl Runtime {
                     // of its own, not for the reply it would join.
                     let running = self.current_turn_source_for(who);
                     let steerable = !scheduled
+                        && !delegates
                         && contract.is_none()
                         && self.cfg().busy_messages == "steer"
                         && live.is_some()
@@ -1411,6 +1430,23 @@ impl Runtime {
                             .confined(contract.clone());
                     self.sh.store.enqueue(&item)?;
                     let n = self.sh.store.queue_len(&st.lock().session.id)?;
+                    self.sh
+                        .emit_from(AgentEvent::Queue { depth: n as u32 }, Some(source));
+                    self.sh.emit_from(
+                        AgentEvent::Notice {
+                            text: format!("queued (#{n})"),
+                        },
+                        Some(source),
+                    );
+                }
+                SessionStatus::Paused if delegates => {
+                    // Paused behind a delegate child: the message waits
+                    // for its report like any message behind a busy turn.
+                    let item = QueueItem::new(sid.clone(), text.to_string(), source)
+                        .narrowed(tool_override.clone())
+                        .confined(contract.clone());
+                    self.sh.store.enqueue(&item)?;
+                    let n = self.sh.store.queue_len(&sid)?;
                     self.sh
                         .emit_from(AgentEvent::Queue { depth: n as u32 }, Some(source));
                     self.sh.emit_from(
@@ -1997,6 +2033,24 @@ impl Runtime {
     /// (SEED.md §3.8).
     pub async fn stop_turn(&self, who: &Principal, source: &str) -> Result<(), Error> {
         let st = self.ensure_user(who)?;
+        // `/stop` aborts the parent's turn only. A delegate child keeping
+        // the session busy is not a turn of the session's own: there is
+        // nothing to abort, and the child runs on to its report (`/new`
+        // ends it).
+        let sid = st.lock().session.id.clone();
+        if delegate::delegates_live(&self.sh, &sid) && !turn_open(&self.sh, &st) {
+            let running = delegate::short_runs(&self.sh, &sid).join(", ");
+            self.sh.emit_from(
+                AgentEvent::Notice {
+                    text: format!(
+                        "delegate {running} still running — /stop ends the parent turn only; its \
+                         report follows (/new ends it)"
+                    ),
+                },
+                Some(source),
+            );
+            return Ok(());
+        }
         let port = {
             let mut g = st.lock();
             let status = g.session.status;

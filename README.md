@@ -109,11 +109,30 @@ call asks first (the card names the tool). `secret:<name>` values come from
 config file. `ka-agent status` shows a `tools:` line with what is on, and
 `ka-agent doctor` checks the keys and secrets they need.
 
+### Delegating work
+
+```sh
+ka-agent config set delegate.enabled true
+```
+
+The model can then hand a bounded task to a **delegate child** — a second
+engine on a fresh strand, inside the same session's posture. It may read
+and write the workspace (bash only when the task asks for it, and never
+beyond what the role allows), every question it raises is an approval card
+on your surfaces, every approved write checkpoints, and its report comes
+back as the next turn. Your session stays busy until it reports, so two
+engines never work one workspace at once. `scout.enabled` is the read-only
+counterpart (research only, no writes). Contract:
+`docs/contract/delegate.md`.
+
 ### Permissions, grants and self-protection
 
 Out of the box the engine works inside its workspace behind approval
-cards (`ask`); `/mode allow` drops the cards for the session. Wider or
-narrower reach is a `[grants]` block in `ka-agent.toml`:
+cards (`ask`); `/mode allow` drops the cards for the session — the sandbox
+stays, so a command that needs paths beyond the workspace and its grants
+fails inside it instead of asking (`sandbox = "off"` and `grants.full` are
+what turn it off). Wider or narrower reach is a `[grants]` block in
+`ka-agent.toml`:
 
 ```toml
 [grants]
@@ -137,6 +156,7 @@ engine's own catastrophic-command hardstops still ask. Details:
 ```sh
 ka-agent pair telegram        # prints /pair XXXX-XXXX to send your bot
 ka-agent pair matrix          # same idea for Matrix
+ka-agent pair whatsapp        # your own account as a linked device (scan the QR)
 ```
 
 Pairing happens once; the bot then answers only you (unknown senders stay
@@ -145,6 +165,15 @@ exact `identity link` command). Telegram setup needs a bot token from
 @BotFather — the wizard asks for it and verifies it; Matrix asks for a bot
 account and logs in once. Photos and files sent on Telegram land in
 `<workspace>/attachments/` with an `@reference` you can paste back.
+
+**WhatsApp** is your own account, linked as a second device through
+[wacli](https://github.com/openclaw/wacli): `ka-agent pair whatsapp` shows
+the QR to scan under Linked devices. Ka Agent answers only in your
+self-chat ("Message yourself"); every other chat is never answered or
+read. It needs the web panel on (wacli posts to its loopback port), and
+wacli keeps a size-capped copy of your recent history under
+`<data>/whatsapp` (0700). No streaming drafts there: answers arrive once.
+Contract: `docs/contract/whatsapp.md`.
 
 On the phone, replies stream in as they are written (Telegram drafts),
 every message you send gets a 👀 receipt, and Matrix shows formatted text.
@@ -158,6 +187,14 @@ ka-agent setup voice     # OpenAI or Groq Whisper, or a local Whisper server
 
 The voice note is transcribed, shown back to you (`🎙 “…”`), and handled
 like typed text.
+
+Replies can be spoken too: `/voice out on` (or `ka-agent config set
+voice.out true`) and a settled answer arrives on Telegram as a voice note,
+on Matrix as audio — the same `[voice]` provider speaks it (`tts-1`/`alloy`
+on OpenAI, `playai-tts`/`Celeste-PlayAI` on Groq, or your local server's
+with `voice.out_model`/`voice.out_voice`). A long answer, a card, or a
+provider outage arrives as text with one notice saying why; `/voice` shows
+the state and `/voice out off` is text again, live.
 
 ## Daily briefing
 
@@ -175,6 +212,9 @@ standup notes`, `every mon,wed,fri at 18:00 …`, `every month on the 1st at 9
 …` — from chat or from the shell (`ka-agent cron add …`, `cron list`, `cron
 pause|resume|run|runs <id>`). Every fire is recorded; a job that cannot run
 (no model, budget reached) is paused or skipped without spending anything.
+A cron or briefing turn has nobody to answer a card, so its asks are
+declined at once; a job that should wait for you carries a contract
+(below).
 `ka-agent config set notify.quiet_hours '"22:00-07:00"'` keeps scheduled
 prompts quiet at night (reminders still ring).
 
@@ -353,6 +393,7 @@ access = "allow"
 [runtime]
 max_workers = 8                      # live engines at once (LRU idle eviction)
 # sandbox_engine = true              # bubblewrap per worker (measured, opt-in)
+# sandbox_members = true            # bubblewrap for non-admin users only (the team case)
 
 [retention]
 # turns_days = 365                   # 0 = keep forever (default)
@@ -494,11 +535,13 @@ nginx, Tailscale) and links use the public URL. Design and deployment:
 ## Platforms
 
 Linux first-class (plugins use bubblewrap; services use systemd user units)
-and macOS (launchd; plugins need Linux). Windows x86_64 builds and runs:
-the admin endpoint is a named pipe, workers are killed with `taskkill /T`,
-the service is a Task Scheduler entry, and the terminal chat uses the console
-API (line mode where raw mode is unavailable); plugins stay Linux-only.
-Details: `docs/contract/windows.md`.
+and macOS (launchd; plugins run under Seatbelt, via the `sandbox-exec` that
+ships with the system — compile-checked so far, not yet run on a Mac).
+Windows x86_64 builds and runs: the admin endpoint is a named pipe, workers
+are killed with `taskkill /T`, the service is a Task Scheduler entry, and the
+terminal chat uses the console API (line mode where raw mode is unavailable);
+plugins are refused there. Details: `docs/contract/windows.md` and
+`docs/contract/plugins.md`.
 
 ---
 
@@ -511,7 +554,7 @@ no I/O), `ka-agent-store` (SQLite, audit chain, FTS5), `ka-agent-port` (the
 `ka-agent-runtime` (sessions, queue, approvals, budgets, worker supervisor,
 scheduler), `ka-agent-memory` (git-backed Markdown compiled into the
 engine's `MEMORY.md`), `ka-agent-channels` (Telegram + Matrix + shared
-router), `ka-agent-web`, `ka-agent-plugins` (signed archives, bubblewrap
+router), `ka-agent-web`, `ka-agent-plugins` (signed archives, the plugin
 sandbox). `docs/contract/` is one behavior contract per subsystem; `doctor`
 embeds their hash so support can compare builds.
 
@@ -548,3 +591,8 @@ end).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Security
+
+Report vulnerabilities privately; the trust model and the scope are in
+[SECURITY.md](SECURITY.md).

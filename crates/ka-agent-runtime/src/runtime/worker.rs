@@ -151,6 +151,7 @@ impl Runtime {
                 current_turn_delivery: None,
                 turn_started_at: None,
                 tool_started: HashMap::new(),
+                tool_calls: HashMap::new(),
                 tool_excerpt: HashMap::new(),
                 tools: Vec::new(),
                 title: None,
@@ -165,6 +166,7 @@ impl Runtime {
                 contract: None,
                 contract_load: None,
                 engine_idle: true,
+                boundary: Arc::new(tokio::sync::Notify::new()),
             });
         }
         tokio::spawn(drive(
@@ -301,6 +303,7 @@ impl Runtime {
                 // Agent commit attribution (A14): per-username, only
                 // when the operator configured `[git]`.
                 git: git_identity(cfg, &who.username),
+                no_bridge: false,
             };
             let user_layer = cfg
                 .engine_layer_path()
@@ -355,15 +358,21 @@ impl Runtime {
 
     /// The worker command for a user: the daemon binary's hidden `__worker`,
     /// or that binary under the engine bubblewrap profile when
-    /// `runtime.sandbox_engine` is on (ADR-0003: measured, off by default).
-    fn worker_command(&self, username: &str) -> (std::path::PathBuf, Vec<String>) {
+    /// `runtime.sandbox_engine` is on, or `runtime.sandbox_members` is on
+    /// and the user is not the admin (ADR-0003: measured, off by default).
+    pub(super) fn worker_command(&self, username: &str) -> (std::path::PathBuf, Vec<String>) {
         let exe = if self.sh.port.binary.as_os_str().is_empty() {
             std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("ka-agent"))
         } else {
             self.sh.port.binary.clone()
         };
         let args = vec!["__worker".to_string()];
-        if !self.cfg().runtime.sandbox_engine {
+        let cfg = self.cfg();
+        // `sandbox_engine` wraps every worker; `sandbox_members` only those
+        // of users who are not the admin.
+        let wrap = cfg.runtime.sandbox_engine
+            || (cfg.runtime.sandbox_members && !self.is_admin_user(username));
+        if !wrap {
             return (exe, args);
         }
         let Some(bwrap) = which("bwrap") else {
@@ -429,6 +438,17 @@ impl Runtime {
         full.push(exe_in_sandbox.to_string_lossy().into_owned());
         full.extend(args);
         (bwrap, full)
+    }
+
+    /// Whether `username` acts as the admin: a user row with the admin
+    /// role, or no row at all (the operator before a first message).
+    fn is_admin_user(&self, username: &str) -> bool {
+        self.sh
+            .store
+            .get_user(username)
+            .ok()
+            .flatten()
+            .is_none_or(|user| user.role == ka_agent_core::ADMIN_ROLE)
     }
 
     /// Session workspaces the sandboxed worker needs that live outside the
@@ -685,7 +705,14 @@ pub(super) async fn rt_on_engine_closed(sh: &Arc<Shared>, st: &UserHandle, port:
         }
         let degraded = !deliberate && g.crashes.len() >= cfg.worker_restart.crash_max as usize;
         let from = g.session.status;
-        let target = if degraded {
+        // A delegate child of this session keeps it busy until it ends
+        // (`runtime/delegate.rs`): its end settles the status and
+        // starts a worker for what is queued. Going idle here would let
+        // the next message open a second engine in the child's
+        // workspace.
+        let target = if super::delegate::delegates_live(sh, &g.session.id) {
+            from
+        } else if degraded {
             SessionStatus::Degraded
         } else {
             SessionStatus::Idle
@@ -797,5 +824,126 @@ mod git_tests {
         assert_eq!(name_b, "ka-agent (bob)");
         assert_eq!(email_b, "shared@ka-agent.local");
         assert_ne!(name_a, name_b);
+    }
+}
+
+/// `worker_command`'s wrap decision (ADR-0003): `sandbox_engine` wraps
+/// every worker, `sandbox_members` only those of users who are not the
+/// admin.
+#[cfg(all(test, unix))]
+mod sandbox_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use std::sync::Arc;
+
+    use ka_agent_core::{DaemonConfig, OPERATOR_USER};
+    use ka_agent_port::WorkerPort;
+    use ka_agent_store::{Store, UserRow};
+
+    use crate::{Envelope, Paths, Runtime, Surface};
+
+    struct NoSurface;
+
+    impl Surface for NoSurface {
+        fn emit(&self, _env: &Envelope) {}
+    }
+
+    /// A runtime with a fake binary, a `member` user (`alice`), an `admin`
+    /// user (`bob`) and the operator. Skips (returns `None`) where
+    /// bubblewrap is not installed.
+    fn runtime(
+        tag: &str,
+        tune: impl FnOnce(&mut DaemonConfig),
+    ) -> Option<(Runtime, std::path::PathBuf)> {
+        super::which("bwrap")?;
+        let root =
+            std::env::temp_dir().join(format!("ka-worker-sandbox-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Store::open(&root.join("state.db")).unwrap());
+        for (username, role) in [("alice", "member"), ("bob", "admin")] {
+            store
+                .ensure_user(&UserRow {
+                    username: username.to_string(),
+                    display_name: username.to_string(),
+                    pw_hash: None,
+                    role: role.to_string(),
+                    quota_daily_usd: None,
+                    disabled: false,
+                    created_ms: ka_agent_core::now_ms(),
+                    created_by: None,
+                })
+                .unwrap();
+        }
+        let mut cfg = DaemonConfig {
+            workspace: root.join("ws"),
+            ..DaemonConfig::default()
+        };
+        tune(&mut cfg);
+        let binary = root.join("ka-agent");
+        let rt = Runtime::new(
+            cfg,
+            Paths::new(root.clone()),
+            store,
+            WorkerPort {
+                binary: binary.clone(),
+                scenario_override: None,
+            },
+            Arc::new(NoSurface),
+        )
+        .unwrap();
+        Some((rt, binary))
+    }
+
+    fn is_bwrap(cmd: &(std::path::PathBuf, Vec<String>)) -> bool {
+        cmd.0.file_name().is_some_and(|n| n == "bwrap")
+    }
+
+    #[test]
+    fn off_by_default_wraps_nobody() {
+        let Some((rt, binary)) = runtime("off", |_| {}) else {
+            return;
+        };
+        for user in ["alice", "bob", OPERATOR_USER] {
+            let cmd = rt.worker_command(user);
+            assert_eq!(cmd.0, binary, "{user}");
+            assert_eq!(cmd.1, vec!["__worker".to_string()], "{user}");
+        }
+    }
+
+    #[test]
+    fn sandbox_members_wraps_only_non_admin_users() {
+        let Some((rt, binary)) = runtime("members", |cfg| {
+            cfg.runtime.sandbox_members = true;
+        }) else {
+            return;
+        };
+        let alice = rt.worker_command("alice");
+        assert!(
+            is_bwrap(&alice),
+            "a member runs bare: {}",
+            alice.0.display()
+        );
+        assert!(
+            alice.1.last().is_some_and(|a| a == "__worker"),
+            "the worker is still the command: {:?}",
+            alice.1
+        );
+        for user in ["bob", OPERATOR_USER] {
+            let cmd = rt.worker_command(user);
+            assert_eq!(cmd.0, binary, "{user}");
+            assert_eq!(cmd.1, vec!["__worker".to_string()], "{user}");
+        }
+    }
+
+    #[test]
+    fn sandbox_engine_wraps_everybody() {
+        let Some((rt, _binary)) = runtime("engine", |cfg| {
+            cfg.runtime.sandbox_engine = true;
+        }) else {
+            return;
+        };
+        for user in ["alice", "bob", OPERATOR_USER] {
+            assert!(is_bwrap(&rt.worker_command(user)), "{user}");
+        }
     }
 }

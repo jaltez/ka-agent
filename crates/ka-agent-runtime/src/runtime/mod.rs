@@ -33,7 +33,9 @@ mod checkpoint;
 mod child_turn;
 mod config;
 mod contract;
+mod delegate;
 mod dream;
+mod dream_auto;
 mod events;
 mod identity;
 mod intake;
@@ -44,6 +46,8 @@ pub mod memory_rerank;
 pub mod memory_vectors;
 mod policy;
 mod roles;
+#[cfg(test)]
+mod sandbox_spike;
 mod scheduler;
 mod scout;
 mod session_ops;
@@ -125,6 +129,11 @@ struct Live {
     /// When each in-flight tool call started (its `ToolFinished` reports
     /// the elapsed time).
     tool_started: HashMap<String, Instant>,
+    /// The in-flight calls by id: (tool, argument summary). The engine
+    /// starts every call of one response together, so the call an ask is
+    /// about is found among these, not only in the latest one started
+    /// (`events::call_behind`).
+    tool_calls: HashMap<String, (String, String)>,
     /// The last output excerpt per tool call id (≤ 300 chars): the error
     /// line of a failed call.
     tool_excerpt: HashMap<String, String>,
@@ -173,6 +182,11 @@ struct Live {
     /// it loads, `None` to lift — and the turn waiting for that answer
     /// before it submits.
     contract_load: Option<(Option<ka_agent_core::TaskContract>, contract::Waiter)>,
+    /// Wakes the pump at a cycle boundary it would otherwise sleep
+    /// through: a delegate child of this session ended while the engine
+    /// was already idle (`runtime/delegate.rs`), and the queued work —
+    /// the child's report first — drains from the pump, like every drain.
+    boundary: Arc<tokio::sync::Notify>,
 }
 
 /// One user's conversational state: what `Inner` carried when the daemon
@@ -236,6 +250,11 @@ pub type KbSyncFn = Arc<dyn Fn() + Send + Sync>;
 
 /// A no-agent cron handler: input is the spec text, output the digest text.
 pub type NoAgentFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// A host hook called with the configuration after every reload — the file
+/// watcher, `config set`, the web panel and the CLI all land in the same
+/// swap, so a host-side copy of a live key never goes stale.
+pub type ConfigHookFn = Arc<dyn Fn(&DaemonConfig) + Send + Sync>;
 
 /// The host-provided self-update entry (`/update`): `true` = check only,
 /// `false` = install. Returns the operator-facing reply, or an error
@@ -307,12 +326,24 @@ struct Shared {
     /// Exact tool names that never ask (the app computes this from the
     /// tool registry and sets it at host start).
     auto_allow: Mutex<Vec<String>>,
-    /// Live scout children (v4 F13): they hold a pool slot without a
-    /// `users` entry, so the worker cap sums them here.
+    /// Host hooks run with the new configuration after every reload.
+    config_hooks: Mutex<Vec<ConfigHookFn>>,
+    /// Live scout and delegate children (v4 F13): they hold a pool slot
+    /// without a `users` entry, so the worker cap sums them here.
     scouts_live: Mutex<usize>,
     /// The scout concurrency queue (`[scout] max_concurrent`), rebuilt when
     /// the configured width changes.
     scout_sem: Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
+    /// A delegate child's live asks (`runtime/delegate.rs`): each card the
+    /// child is blocked on, with the engine ask and the child's own port —
+    /// the one a settle answers through.
+    delegate_asks: Mutex<HashMap<ApprovalId, delegate::DelegateAsk>>,
+    /// Live delegate children per session: they keep their session busy,
+    /// and `/new` kills them.
+    delegates: Mutex<HashMap<SessionId, Vec<delegate::DelegateLive>>>,
+    /// The delegate concurrency permits (`[delegate] max_concurrent`),
+    /// rebuilt when the configured width changes.
+    delegate_sem: Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
     /// Per-channel poll health, set by the channel tasks: a dead phone
     /// link must show in `status`, not only in the journal (F8).
     channel_health: Mutex<HashMap<String, crate::status::ChannelHealth>>,
@@ -645,8 +676,12 @@ impl Runtime {
                 persona_mtime: Mutex::new(None),
                 started_ms: ka_agent_core::now_ms(),
                 auto_allow: Mutex::new(Vec::new()),
+                config_hooks: Mutex::new(Vec::new()),
                 scouts_live: Mutex::new(0),
                 scout_sem: Mutex::new(None),
+                delegate_asks: Mutex::new(HashMap::new()),
+                delegates: Mutex::new(HashMap::new()),
+                delegate_sem: Mutex::new(None),
                 channel_health: Mutex::new(HashMap::new()),
                 live_model: Mutex::new(None),
                 update_available: Mutex::new(None),
@@ -921,6 +956,16 @@ impl Runtime {
         }
     }
 
+    /// Run `hook` with the configuration after every reload, whatever path
+    /// reloaded it (the file watcher included).
+    pub fn on_config_reload(&self, hook: ConfigHookFn) {
+        self.sh
+            .config_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
     /// Register the host's `/update` implementation (the app binary; the
     /// release machinery lives there, not in the runtime).
     pub fn set_updater(&self, f: UpdateFn) {
@@ -999,7 +1044,7 @@ impl Runtime {
         // the port, and swap the session — nothing can submit onto or
         // enqueue against the ended session once the guard releases.
         let st = self.ensure_user(who)?;
-        let (superseded, live_port, session) = {
+        let (superseded, live_port, delegates, session) = {
             let mut g = st.lock();
             if let Some(live) = g.live.as_mut() {
                 live.deliberate_close = true;
@@ -1012,6 +1057,9 @@ impl Runtime {
             g.session_mode = None;
             g.effort = None;
             let superseded = g.session.private.then(|| g.session.id.clone());
+            // The session's live delegates die with it: the fresh
+            // conversation owns none of them, and never their reports.
+            let delegates = delegate::take_session(&self.sh, &g.session.id);
             let live_port = g.live.take().map(|l| l.port);
             let mut s = Session::new_for_user(
                 self.workspace_for_user(&who.username, &who.role),
@@ -1021,7 +1069,7 @@ impl Runtime {
             s.private = private;
             g.session = s;
             g.restart_attempt = 0;
-            (superseded, live_port, g.session.clone())
+            (superseded, live_port, delegates, g.session.clone())
         };
         // A private conversation ends here: destroy its queued text,
         // approval cards, strand and ephemeral attachments.
@@ -1030,6 +1078,9 @@ impl Runtime {
         }
         if let Some(port) = live_port {
             port.kill().await;
+        }
+        for live in delegates {
+            live.port.kill().await;
         }
         self.sh.store.insert_session(&session)?;
         // A message racing this `/new` can still have enqueued onto the
@@ -1095,6 +1146,14 @@ impl Runtime {
         let mut g = st.lock();
         if g.session.status != SessionStatus::Paused {
             return Ok(false);
+        }
+        // A delegate child still works in this session's workspace: an
+        // idle session would let the next message start a second engine
+        // there. Its report ends the wait.
+        if delegate::delegates_live(&self.sh, &g.session.id) {
+            return Err(Error::Refused(
+                "a delegate is still running — /resume works once it reports".into(),
+            ));
         }
         if g.budget.verdict() == ka_agent_core::BudgetVerdict::Exceeded {
             return Err(Error::Refused(

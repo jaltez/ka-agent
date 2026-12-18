@@ -4,6 +4,13 @@
 /// A one-line, human label for a tool call (SEED.md §5.4 wording).
 pub fn tool_label(tool: &str, detail: &str) -> String {
     let detail = detail.trim();
+    // A delegate child's own calls reach the parent's surfaces as
+    // `delegate:<tool>`: the call's label, said to be the child's.
+    if let Some(inner) = tool.strip_prefix("delegate:")
+        && !inner.is_empty()
+    {
+        return format!("{} (delegate)", tool_label(inner, detail));
+    }
     match tool {
         "web_search" => "searching the web".into(),
         "web_fetch" => format!(
@@ -14,7 +21,8 @@ pub fn tool_label(tool: &str, detail: &str) -> String {
         "write" | "edit" => format!("editing {}", file_name(detail)),
         "bash" => "running a command".into(),
         "context" => "editing context".into(),
-        "pathfinder" | "delegate" => "delegating research".into(),
+        "pathfinder" => "delegating research".into(),
+        "delegate" | "kagent__delegate" => "delegating (supervised child)".into(),
         "scout" | "kagent__scout" => "scouting (read-only)".into(),
         "kagent__memory_propose" => "noting a memory".into(),
         "kagent__remind" => "setting a reminder".into(),
@@ -79,7 +87,19 @@ mod tests {
         assert_eq!(tool_label("bash", "cargo build"), "running a command");
         assert_eq!(tool_label("context", "inspect"), "editing context");
         assert_eq!(tool_label("pathfinder", "x"), "delegating research");
-        assert_eq!(tool_label("delegate", "x"), "delegating research");
+        assert_eq!(tool_label("delegate", "x"), "delegating (supervised child)");
+        assert_eq!(
+            tool_label("kagent__delegate", "x"),
+            "delegating (supervised child)"
+        );
+        assert_eq!(
+            tool_label("delegate:bash", "cargo test"),
+            "running a command (delegate)"
+        );
+        assert_eq!(
+            tool_label("delegate:write", "src/lib.rs"),
+            "editing lib.rs (delegate)"
+        );
         assert_eq!(tool_label("scout", "x"), "scouting (read-only)");
         assert_eq!(tool_label("kagent__scout", "x"), "scouting (read-only)");
         assert_eq!(

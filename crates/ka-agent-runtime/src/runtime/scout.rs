@@ -77,21 +77,21 @@ fn scout_reply(text: &str, max_chars: usize) -> String {
     format!("{SCOUT_HEADER}\n{}", escape_summary(text, max_chars))
 }
 
-/// A claimed pool slot. Scouts live outside the `users` map (they are not a
-/// conversation), so the pool cap counts them through `Shared::scouts_live`;
-/// dropping the claim frees the slot.
-struct ScoutSlot {
+/// A claimed pool slot. Scouts and delegates live outside the `users` map
+/// (they are not a conversation), so the pool cap counts them through
+/// `Shared::scouts_live`; dropping the claim frees the slot.
+pub(super) struct ChildSlot {
     sh: Arc<Shared>,
 }
 
-impl ScoutSlot {
-    fn claim(sh: &Arc<Shared>) -> Self {
+impl ChildSlot {
+    pub(super) fn claim(sh: &Arc<Shared>) -> Self {
         *sh.scouts_live.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Self { sh: Arc::clone(sh) }
     }
 }
 
-impl Drop for ScoutSlot {
+impl Drop for ChildSlot {
     fn drop(&mut self) {
         let mut live = self
             .sh
@@ -238,7 +238,7 @@ impl Runtime {
                     "all {cap} engine workers are busy — scout not started"
                 )));
             }
-            ScoutSlot::claim(&self.sh)
+            ChildSlot::claim(&self.sh)
         };
 
         let cfg = self.cfg();
@@ -246,6 +246,7 @@ impl Runtime {
         // with a fresh strand and read-only permissions: same partition, no
         // inherited conversation, no inherited writes.
         let (mut req, _parent_session, _private) = self.prepare_open(who, &state, &cfg)?;
+        req.env.no_bridge = true;
         req.strand = StrandSelector::New;
         req.mode = Some("readonly".to_string());
         let allowed = scout_tools(self.role_toolset(&who.role).as_deref());
@@ -317,6 +318,12 @@ impl Runtime {
                         stop = word;
                         cost_usd = cost;
                         tokens = count;
+                        // A child's turn is spend too: metered on the
+                        // parent (harness §G.2).
+                        Runtime {
+                            sh: Arc::clone(&sh),
+                        }
+                        .charge_child(&who_run, cost, count);
                     }
                     // Never the closing one (`ChildTurn`): the engine
                     // settling ahead of the turn.

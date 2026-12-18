@@ -38,6 +38,10 @@ static CONTRACT_DOCS: &[(&str, &[u8])] = &[
         include_bytes!("../../../docs/contract/cron-and-refs.md"),
     ),
     (
+        "delegate.md",
+        include_bytes!("../../../docs/contract/delegate.md"),
+    ),
+    (
         "grants.md",
         include_bytes!("../../../docs/contract/grants.md"),
     ),
@@ -74,6 +78,10 @@ static CONTRACT_DOCS: &[(&str, &[u8])] = &[
     (
         "web-ui.md",
         include_bytes!("../../../docs/contract/web-ui.md"),
+    ),
+    (
+        "whatsapp.md",
+        include_bytes!("../../../docs/contract/whatsapp.md"),
     ),
     (
         "worker-protocol.md",
@@ -475,6 +483,75 @@ pub fn doctor(
                 )),
             }
         }
+        // WhatsApp (wacli linked device): the binary, the store, the auth
+        // state and the running sync child.
+        let wa_store = ka_agent_channels::whatsapp::store_dir(cfg, paths.root());
+        if cfg.whatsapp.enabled || wa_store.join("session.db").exists() {
+            let binary = cfg.whatsapp.binary.clone();
+            if ka_agent_channels::whatsapp::binary_on_path(&binary) {
+                rep.ok(format!("whatsapp: wacli {binary:?} found"));
+            } else {
+                rep.fail(format!(
+                    "whatsapp: {binary:?} not found — install it: {} (or set whatsapp.binary)",
+                    ka_agent_channels::whatsapp::INSTALL_URL
+                ));
+            }
+            if wa_store.is_dir() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&wa_store)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(0);
+                    if mode & 0o077 == 0 {
+                        rep.ok(format!(
+                            "whatsapp: store {} is private ({mode:03o})",
+                            wa_store.display()
+                        ));
+                    } else {
+                        rep.warn(&format!(
+                            "whatsapp: store {} is mode {mode:03o} — it mirrors your \
+                             account's messages; chmod 700 it",
+                            wa_store.display()
+                        ));
+                    }
+                }
+            } else if cfg.whatsapp.enabled {
+                rep.fail(format!(
+                    "whatsapp: no store at {} — run: ka-agent pair whatsapp",
+                    wa_store.display()
+                ));
+            }
+            let linked = match wacli_auth_status(&binary, &wa_store) {
+                Ok(status) => status,
+                Err(e) => {
+                    rep.warn(&format!("whatsapp: auth state unknown: {e}"));
+                    ka_agent_channels::whatsapp::AuthStatus::default()
+                }
+            };
+            match (cfg.whatsapp.enabled, &linked.linked_jid) {
+                (true, Some(jid)) => rep.ok(format!("whatsapp: linked as {jid} (self-chat only)")),
+                (true, None) => {
+                    rep.fail("whatsapp: not linked — run: ka-agent pair whatsapp".into())
+                }
+                (false, Some(jid)) => rep.info(&format!(
+                    "whatsapp: linked as {jid}; channel off (whatsapp.enabled = false)"
+                )),
+                (false, None) => rep.info("whatsapp: not linked (channel off)"),
+            }
+            if cfg.whatsapp.enabled {
+                let pid = ka_agent_store::Store::open(&paths.state_db())
+                    .ok()
+                    .and_then(|s| s.meta_get("whatsapp.sync_pid").ok().flatten())
+                    .and_then(|p| p.parse::<u32>().ok());
+                match pid.filter(|p| process_alive(*p)) {
+                    Some(pid) => rep.ok(format!("whatsapp: sync child running (pid {pid})")),
+                    None => rep.warn(
+                        "whatsapp: no sync child — restart the agent (ka-agent service restart)",
+                    ),
+                }
+            }
+        }
         // Web.
         if cfg.web.enabled {
             let url_in_meta = paths
@@ -862,6 +939,62 @@ const BUNDLE_TURNS: usize = 10;
 /// The compiled identity the engine reads (`IDENTITY.md` in the operator's
 /// synthetic HOME), else the persona compiled on the fly. Read-only: a
 /// missing persona file is not created here (doctor creates nothing).
+/// `wacli --store DIR auth status --json` under a wall-clock bound (the
+/// CLI doctor is synchronous; wacli takes no store lock for it).
+fn wacli_auth_status(
+    binary: &str,
+    store_dir: &Path,
+) -> Result<ka_agent_channels::whatsapp::AuthStatus, String> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(binary)
+        .arg("--store")
+        .arg(store_dir)
+        .args(["auth", "status", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("auth status timed out".into());
+            }
+        }
+    };
+    let mut out = Vec::new();
+    use std::io::Read;
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut out);
+    }
+    if !status.success() {
+        return Err(format!("auth status exited {status}"));
+    }
+    ka_agent_channels::whatsapp::parse_auth_status(&out)
+}
+
+/// Whether a pid has a live process (`kill -0`, the tool the workspace
+/// uses instead of libc).
+fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        // No signal tool on Windows: trust the recorded pid.
+        return true;
+    }
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn bundle_identity(paths: &Paths) -> Option<String> {
     let compiled = paths.engine_home().join(".config/ka/IDENTITY.md");
     if let Ok(text) = std::fs::read_to_string(&compiled) {

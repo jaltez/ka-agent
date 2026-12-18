@@ -431,6 +431,9 @@ fn attached_extras(paths: &Paths, config: &Path) -> Vec<String> {
         if cfg.matrix.enabled {
             channels.push("Matrix");
         }
+        if cfg.whatsapp.enabled {
+            channels.push("WhatsApp");
+        }
         if !channels.is_empty() {
             out.push(format!("also on: {}", channels.join(", ")));
         }

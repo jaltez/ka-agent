@@ -88,6 +88,9 @@ struct Setup {
     telegram_user: Option<String>,
     matrix: Option<(String, String)>, // homeserver, user_id (bot)
     matrix_operator: Option<String>,
+    /// WhatsApp linked in the wizard: wacli's QR was scanned here, so the
+    /// write enables the channel and the greeting goes to the self-chat.
+    whatsapp_linked: bool,
     /// Web search chosen in setup: provider and, when newly entered, its key.
     search: Option<(String, Option<String>)>,
     /// Daily briefing time chosen in setup (`HH:MM`).
@@ -529,6 +532,7 @@ pub async fn run(args: SetupArgs) -> std::process::ExitCode {
         telegram_user: None,
         matrix: None,
         matrix_operator: None,
+        whatsapp_linked: false,
         search: None,
         briefing: None,
         voice: None,

@@ -53,6 +53,9 @@ impl Setup {
         if let Some((v, _)) = &self.voice {
             println!("voice     : {}", v.provider);
         }
+        if self.whatsapp_linked {
+            println!("whatsapp  : yes (your own account, self-chat only)");
+        }
         // `--yes` never reads input: the summary IS the confirmation.
         if !self.args.yes && !prompt::yes_no("Save this setup?", true)? {
             println!("nothing was written");
@@ -181,6 +184,10 @@ impl Setup {
             ka_agent_core::config_file::set(&self.args.config, "matrix.enabled", "true")
                 .map_err(|e| e.to_string())?;
         }
+        if self.whatsapp_linked {
+            ka_agent_core::config_file::set(&self.args.config, "whatsapp.enabled", "true")
+                .map_err(|e| e.to_string())?;
+        }
         // The instance opens now so the first `run` or `chat` starts from a
         // complete store and compiled memory (like the old init did).
         let store = Store::open(&self.paths.state_db()).map_err(|e| e.to_string())?;
@@ -238,6 +245,15 @@ impl Setup {
         if channel == Some("telegram") {
             self.pair_telegram().await?;
             paired = true;
+        }
+        // WhatsApp: one greeting in the self-chat the wizard just linked.
+        if self.whatsapp_linked {
+            let cfg = ka_agent_core::DaemonConfig::load(&self.args.config).unwrap_or_default();
+            let store_dir = ka_agent_channels::whatsapp::store_dir(&cfg, self.paths.root());
+            match crate::pair::wacli_greet(&cfg.whatsapp.binary, &store_dir) {
+                Ok(jid) => println!("✓ Ka Agent said hello in your self-chat ({jid})"),
+                Err(e) => println!("the WhatsApp greeting did not go out: {e}"),
+            }
         }
         let _ = self.step_service()?;
         self.step_first_reply().await?;
@@ -386,6 +402,9 @@ impl Setup {
         }
         if self.matrix.is_some() {
             out.push_str("  your Matrix room\n");
+        }
+        if self.whatsapp_linked {
+            out.push_str("  your WhatsApp self-chat (Message yourself)\n");
         }
         out.push_str("  ka-agent dashboard   in the browser\n\nTry:\n");
         out.push_str("  \"remind me at 18:30 to call mum\"\n");

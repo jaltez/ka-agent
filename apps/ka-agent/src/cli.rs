@@ -150,7 +150,7 @@ pub(crate) enum Command {
     /// Issue a one-time pairing code for a channel (`ka-agent pair telegram`).
     #[command(hide = true)]
     Pair {
-        /// telegram | matrix | web
+        /// telegram | matrix | web | whatsapp
         channel: String,
         /// Config path.
         #[arg(short, long)]

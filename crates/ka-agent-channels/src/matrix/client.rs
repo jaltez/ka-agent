@@ -280,6 +280,38 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Upload Opus-in-Ogg `bytes` and post them as `m.audio` → the event
+    /// id: a spoken reply, through the same upload path as a file.
+    pub(super) async fn send_audio(&self, room: &str, bytes: Vec<u8>) -> Result<String, String> {
+        let size = bytes.len();
+        let url = self
+            .upload(crate::voice::REPLY_FILE, crate::voice::REPLY_MIME, bytes)
+            .await?;
+        let content = json!({
+            "msgtype": "m.audio",
+            "body": crate::voice::REPLY_FILE,
+            "filename": crate::voice::REPLY_FILE,
+            "url": url,
+            "info": { "size": size, "mimetype": crate::voice::REPLY_MIME },
+        });
+        self.send_event(room, "m.room.message", &content).await
+    }
+
+    /// Redact one of the bot's own events (the streamed draft a spoken
+    /// reply replaces).
+    pub(super) async fn redact(&self, room: &str, event_id: &str) -> Result<(), String> {
+        let txn = format!("kagent-{}", self.txn.fetch_add(1, Ordering::Relaxed));
+        let url = endpoint(
+            &self.base,
+            &[
+                "_matrix", "client", "v3", "rooms", room, "redact", event_id, &txn,
+            ],
+        )?;
+        self.request(reqwest::Method::PUT, url, Some(&json!({})))
+            .await
+            .map(|_| ())
+    }
+
     pub(super) async fn send_split(&self, room: &str, text: &str) {
         for chunk in split_reply(text) {
             if let Err(e) = self.send(room, &chunk).await {

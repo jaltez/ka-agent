@@ -290,14 +290,30 @@ operator accepts stable-memory writes.
 
 ## Dream extraction (B2)
 
-- **Config**: `[memory.dream] enabled` (default `false`), `idle_hours`
-  (3), `min_turns` (10), `max_candidates` (5), `timeout_secs` (120).
-  `/memory dream` runs one pass when enabled; automatic idle scheduling is
-  not wired yet, so the command is the trigger.
+- **Config**: `[memory.dream] enabled` (default `false`), `auto`
+  (default `false`), `idle_hours` (3), `min_turns` (10), `max_candidates`
+  (5), `timeout_secs` (120). `/memory dream` runs one pass when enabled.
 - **Eligibility**: the newest non-private, non-archived session of the
   caller, idle for at least `idle_hours`, with at least `min_turns`
   eligible turns. A processed session is remembered in
   `memory.dream.<user>.<session>`; new turns make it eligible again.
+- **Automatic passes**: with `enabled` and `auto` both on, the
+  maintenance tick applies the same eligibility to every user with
+  conversational state and starts one pass for the first eligible session.
+  A pass nobody asked for also keeps the B15c gates: it does not start
+  while the user's budget verdict is `Warn` or `Exceeded`, their newest
+  `rate_limit` turn is under 30 minutes old, the session has fewer than
+  `[memory] extraction_min_turns` recorded turns, or no engine-worker slot
+  is free. At most one automatic child runs per daemon at a time; a second
+  eligible user waits for a later tick. The pass stages candidates exactly
+  as the command's does — nothing is accepted or removed — and writes the
+  same processed marker and `runs` row, plus one audit row (`dream.auto`,
+  actor `runtime`, with the user, the session and the outcome:
+  `succeeded: …` or `failed: …`). A tick never starts two passes for one
+  session. A failed pass writes no marker; it stamps the session
+  (`memory.dream.failed.<user>.<session>`) and the tick leaves that
+  session alone for 30 minutes — a failure that repeats writes a failed
+  row twice an hour, not one every tick. A success clears the stamp.
 - **Input**: the daemon assembles up to 8 KB of user messages and
   assistant final text from the session's turns. Tool output is never
   included. Scheduled-source turns are excluded through `turn_origins`
@@ -313,7 +329,7 @@ operator accepts stable-memory writes.
   memory (under the existing 6 KB budget) and the excerpt, not the store.
   A child ask is denied fail-closed and audited; the child dies with the
   pass. A `runs` row (`kind = memory_dream`) and an audit row
-  (`memory.dream`) record the pass.
+  (`memory.dream`; `dream.auto` for an automatic pass) record the pass.
 - **Output**: lines of the form
   `FACT: <text> | FILE: facts|preferences|environment|profile |
   SUPERSEDES: <exact existing bullet or -> | VALID_UNTIL: <YYYY-MM-DD or ->`.

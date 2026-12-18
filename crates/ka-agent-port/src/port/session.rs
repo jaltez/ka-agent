@@ -172,6 +172,17 @@ impl PortSession {
         self.take_events()
     }
 
+    /// The worker's pid — also its process group id, since the port spawns
+    /// every worker with `process_group(0)` — so a caller can account for
+    /// the whole tree. `None` once the child was reaped.
+    pub async fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|child| child.id())
+    }
+
     /// The session's event stream (take-once; a second call returns a
     /// closed receiver).
     pub fn take_events(&self) -> Receiver<PortEvent> {

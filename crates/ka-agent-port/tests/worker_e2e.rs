@@ -42,6 +42,7 @@ impl Env {
             guard_read: Vec::new(),
             guard_grants: Default::default(),
             git: None,
+            no_bridge: false,
         }
     }
 

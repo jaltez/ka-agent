@@ -1540,6 +1540,7 @@ impl Runtime {
             self.run_kb_sync();
             self.check_watchdog().await;
             self.watch_persona().await;
+            self.dream_auto_tick();
             // Bounded launchd/redirect logs (journal systems rotate alone).
             let _ = self.sh.paths.rotate_log(5 * 1024 * 1024);
             if let Err(e) = self.announce_memory_proposals() {
@@ -2263,6 +2264,7 @@ impl Runtime {
             Ok(v) => v,
             Err(_) => return PreflightVerdict::Run,
         };
+        req.env.no_bridge = true;
         // Scratch engine-home: a fresh dir whose only content is a link to
         // the provider keys (the gate must reach the model, nothing else).
         let scratch = self
@@ -2382,6 +2384,8 @@ impl Runtime {
             started_ms: started,
             ended_ms: Some(now),
         });
+        // The gate's turn is spend too: metered on the creator (§G.2).
+        self.charge_child(who, cost, tokens);
         let verdict = text.trim_start();
         if settled && verdict.starts_with("[SKIP]") {
             PreflightVerdict::Skip(

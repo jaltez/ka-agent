@@ -77,6 +77,9 @@ pub mod actions {
     pub const MEMORY_ACCEPT: &str = "memory.accept";
     pub const MEMORY_EDIT: &str = "memory.edit";
     pub const MEMORY_DREAM: &str = "memory.dream";
+    /// A dream pass the maintenance tick started by itself
+    /// (`memory.dream.auto`): the user, the session and the outcome.
+    pub const MEMORY_DREAM_AUTO: &str = "dream.auto";
     pub const BUDGET_PAUSE: &str = "budget.pause";
     pub const IDENTITY_LINK: &str = "identity.link";
     pub const IDENTITY_UNLINK: &str = "identity.unlink";

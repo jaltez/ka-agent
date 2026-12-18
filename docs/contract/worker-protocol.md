@@ -143,11 +143,14 @@ user config layer resolves through it, bypassing `HOME` (finding F-2).
 | `XDG_STATE_HOME` | `<instance>/engine-state` (spills, trust, jobs) |
 | `XDG_CACHE_HOME` | `<instance>/engine-home/.cache` (pinned; feeds the sandbox allowlist) |
 | `KA_DATA_DIR` | `<instance>/ka` (strands, waypoints) |
+| `KA_AGENT_NO_BRIDGE` | `1` for a daemon-run child only (scout, dream, preflight, delegate): that worker opens without the `kagent` bridge — its toolset never holds a bridge tool, and the bridge's handshake would queue behind the tool call that started the child |
 
 Additionally, any ambient variable whose name contains `KEY`, `TOKEN`,
-`SECRET`, `PASSWORD` or `AUTH` is **stripped**; provider credentials are
-injected per session from Ka Agent's secret store, only when the session's
-model needs them.
+`SECRET`, `PASSWORD` or `AUTH` is **stripped**, and no ambient `KA_*`
+variable is inherited at all (ka-engine reads `KA_SAFEMODE`, `KA_TTY` and
+`KA_DEBUG_SETTLE` in-process): every `KA_*` a worker sees is one the
+daemon pins. Provider credentials are injected per session from Ka
+Agent's secret store, only when the session's model needs them.
 
 ## 3. Exit codes
 

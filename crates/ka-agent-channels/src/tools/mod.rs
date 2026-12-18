@@ -17,6 +17,7 @@ use ka_agent_store::Store;
 use serde_json::Value;
 
 pub mod assistant;
+pub mod delegate;
 pub mod github;
 pub mod history;
 pub mod http;
@@ -234,6 +235,13 @@ pub static BUILTINS: &[ToolSpec] = &[
         run: scout::run,
     },
     ToolSpec {
+        name: "delegate",
+        description: "Start one supervised child that works inside the workspace and may write there (read, glob, grep, write, edit; add bash with tools). It sees only the task, never this conversation. The call returns at once; the child's questions go to the operator as approval cards and its report comes back as your next turn — meanwhile keep the conversation going, and do not edit the same files until it reports.",
+        schema: delegate::task_schema,
+        effect: Effect::Spawn,
+        run: delegate::run,
+    },
+    ToolSpec {
         name: "cron_list",
         description: "List the scheduled agent jobs (crons, shell watchers included) and the triggers (webhook and schedule), with their next fire time; given an id, that job's last runs instead.",
         schema: schedule::list_schema,
@@ -256,10 +264,13 @@ pub fn auto_allowed(effect: Effect) -> bool {
     matches!(effect, Effect::Read | Effect::Propose | Effect::LocalWrite)
 }
 
-/// Every tool the engine may see: built-ins plus enabled plugins.
+/// Every tool the engine may see: built-ins plus enabled plugins. The
+/// delegate is offered only while `[delegate] enabled` is on.
 pub async fn list(ctx: &ToolCtx) -> Vec<Value> {
+    let delegate_enabled = ctx.runtime.config().delegate.enabled;
     let mut out: Vec<Value> = BUILTINS
         .iter()
+        .filter(|t| t.name != "delegate" || delegate_enabled)
         .map(|t| {
             serde_json::json!({
                 "name": t.name,

@@ -3,10 +3,12 @@
 use super::MatrixConfig;
 use super::client::Client;
 use crate::commands;
+use crate::voice;
 use ka_agent_runtime::Envelope;
 use ka_agent_runtime::event::AgentEvent;
 use ka_agent_runtime::surface::Surface;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, watch};
@@ -37,6 +39,18 @@ pub(super) enum Outbound {
         id: String,
         text: String,
     },
+}
+
+/// How a settled turn's final text reaches the room.
+#[derive(Debug, Clone)]
+enum Settlement {
+    /// Edit the streamed draft in place.
+    Edit { event_id: String, room: String },
+    /// A first draft send is in flight: the pump settles this text after
+    /// it records the draft id, under the same gate.
+    Deferred,
+    /// Nothing was streamed: the text is its own message.
+    Message,
 }
 
 /// The reply being streamed in the current turn.
@@ -92,6 +106,17 @@ pub(super) struct Shared {
     typing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The daemon's store: admin-room lookup for admin-only events.
     store: Option<Arc<ka_agent_store::Store>>,
+    /// Voice out is wired for this surface (`set_voice_out`): settled
+    /// answers are then spoken while `voice::Out::global()` is on.
+    voice_out: AtomicBool,
+    /// Voice out: the first chunk of a settling answer on hold for
+    /// [`voice::CHUNK_HOLD`] (the runtime may still emit the next one, and
+    /// only a one-chunk answer is spoken) — turn id → its text and how
+    /// that text would be delivered.
+    voice_held: Mutex<HashMap<String, (String, Settlement)>>,
+    /// A reply could not be spoken this run and the Notice went out: the
+    /// next failures are silent until a reply is spoken again.
+    voice_noted: AtomicBool,
 }
 
 /// The Matrix surface: notices, answers and approval cards go to the room
@@ -124,6 +149,9 @@ impl MatrixSurface {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             typing: Mutex::new(None),
             store: None,
+            voice_out: AtomicBool::new(false),
+            voice_held: Mutex::new(HashMap::new()),
+            voice_noted: AtomicBool::new(false),
         });
         Self {
             client,
@@ -139,6 +167,12 @@ impl MatrixSurface {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.store = Some(store);
         }
+    }
+
+    /// Speak settled answers as `m.audio` while `voice.out` is on
+    /// (`crate::voice::Out`); the daemon wires this once at start.
+    pub fn set_voice_out(&self) {
+        self.inner.voice_out.store(true, Ordering::Release);
     }
 
     /// Take the outbound queue (once): the channel's sender task drains it,
@@ -584,47 +618,41 @@ impl Shared {
         self.client.typing(room, &self.user, 0).await;
     }
 
-    /// The final chunk: when a message was streamed, edit it in place with
-    /// the rendered final text (and stop typing). `false` when there is
-    /// nothing to edit — the caller sends the chunk as a message.
-    fn finish(self: &Arc<Self>, text: &str) -> bool {
-        enum Settle {
-            Edit {
-                event_id: String,
-                room: String,
-            },
-            /// A first send is in flight: the pump settles this text after
-            /// it records the draft id, under the same gate.
-            Deferred,
-            /// Nothing was streamed: the caller sends the chunk.
-            Message,
-        }
+    /// The turn settled: stop the stream and say how its final text is
+    /// delivered. A message that was streamed is edited in place.
+    fn settle_stream(self: &Arc<Self>, text: &str) -> Settlement {
         let current_room = self.room();
         let decision = {
             let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
             s.active = false;
             match s.event_id.take() {
                 Some(event_id) => match s.room.clone().or(current_room) {
-                    Some(room) => Settle::Edit { event_id, room },
+                    Some(room) => Settlement::Edit { event_id, room },
                     None => {
                         s.event_id = Some(event_id);
-                        Settle::Message
+                        Settlement::Message
                     }
                 },
                 None if s.sending => {
                     s.pending_final = Some(text.to_string());
-                    Settle::Deferred
+                    Settlement::Deferred
                 }
-                None => Settle::Message,
+                None => Settlement::Message,
             }
         };
         // `notify_one` keeps a permit: a wakeup racing the pump's own
         // `notified()` is never lost (`notify_waiters` drops it).
         self.wake.notify_one();
-        match decision {
-            Settle::Message => false,
-            Settle::Deferred => true,
-            Settle::Edit { event_id, room } => {
+        decision
+    }
+
+    /// Deliver a settlement as text: the edit is spawned here; `false` for
+    /// `Message` — the caller sends the text as its own message.
+    fn deliver(self: &Arc<Self>, settlement: Settlement, text: &str) -> bool {
+        match settlement {
+            Settlement::Message => false,
+            Settlement::Deferred => true,
+            Settlement::Edit { event_id, room } => {
                 self.stop_typing(false);
                 let inner = Arc::clone(self);
                 let text = text.to_string();
@@ -635,6 +663,131 @@ impl Shared {
                 true
             }
         }
+    }
+
+    /// The final chunk as text: a streamed draft is edited in place with
+    /// the rendered final text (and typing stops); nothing streamed is its
+    /// own message.
+    fn text(self: &Arc<Self>, settlement: Settlement, text: &str) {
+        if !self.deliver(settlement, text) {
+            self.stop_typing(true);
+            let _ = self.tx.send(Outbound::Text {
+                room: None,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    /// One chunk of a settled answer (`AgentEvent::FinalChunk`). With voice
+    /// out on, an answer that is this one chunk is spoken — uploaded and
+    /// posted as `m.audio`, the streamed draft redacted — instead of text
+    /// ([`Self::speak`]); voice out off, a later chunk of a split answer,
+    /// or any speech failure delivers today's text.
+    fn final_chunk(self: &Arc<Self>, index: u32, turn: &str, text: &str) {
+        let inner = Arc::clone(self);
+        if !self.voice_out.load(Ordering::Acquire) || !voice::Out::global().is_on() {
+            inner.text(inner.settle_stream(text), text);
+            return;
+        }
+        // Where a text chunk would land (`enqueue` sends to the current room).
+        let room = self.room();
+        let turn = turn.to_string();
+        let text = text.to_string();
+        tokio::spawn(async move {
+            if voice::opens_answer(index) {
+                let settlement = inner.settle_stream(&text);
+                // A draft still being sent has no id yet to replace: it
+                // settles as text, as today.
+                if matches!(settlement, Settlement::Deferred) {
+                    inner.text(settlement, &text);
+                    return;
+                }
+                inner
+                    .voice_held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(turn.clone(), (text.clone(), settlement.clone()));
+                tokio::time::sleep(voice::CHUNK_HOLD).await;
+                // A later chunk took it: that chunk's task sends it.
+                let Some((held, settlement)) = inner
+                    .voice_held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&turn)
+                else {
+                    return;
+                };
+                if let Some(room) = room
+                    && inner.speak(&room, &held, &settlement).await
+                {
+                    return;
+                }
+                inner.text(settlement, &held);
+                return;
+            }
+            // A later chunk of a split answer is text; the held first
+            // chunk goes ahead of it.
+            if let Some((held, settlement)) = inner
+                .voice_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&turn)
+            {
+                inner.text(settlement, &held);
+            }
+            inner.text(inner.settle_stream(&text), &text);
+        });
+    }
+
+    /// Speak `text` into its room: upload it and post it as `m.audio`, and
+    /// redact the streamed draft it replaces (`Edit`). `true` when it went
+    /// out. A failure answers `false` — the text follows — after one Notice
+    /// per daemon run names the reason ([`Self::voice_unavailable`]).
+    async fn speak(self: &Arc<Self>, room: &str, text: &str, settlement: &Settlement) -> bool {
+        // A streamed draft is answered where it sits.
+        let room = match settlement {
+            Settlement::Edit { room, .. } => room.clone(),
+            _ => room.to_string(),
+        };
+        let spoken = match voice::Out::global().speak(&voice::speech_text(text)).await {
+            Ok(bytes) => match self.client.send_audio(&room, bytes).await {
+                Ok(_) => {
+                    if let Settlement::Edit { event_id, .. } = settlement
+                        && let Err(e) = self.client.redact(&room, event_id).await
+                    {
+                        eprintln!("matrix: redact the streamed draft: {e}");
+                    }
+                    self.client.typing(&room, &self.user, 0).await;
+                    true
+                }
+                Err(e) => {
+                    self.voice_unavailable(&room, format!("m.audio: {e}"));
+                    false
+                }
+            },
+            Err(reason) => {
+                self.voice_unavailable(&room, reason);
+                false
+            }
+        };
+        if spoken {
+            self.voice_noted.store(false, Ordering::Release);
+        }
+        spoken
+    }
+
+    /// A reply that could not be spoken: the first failure of a run posts
+    /// one Notice into `room`, naming the reason; the rest of the run only
+    /// logs, until a reply is spoken again.
+    fn voice_unavailable(self: &Arc<Self>, room: &str, reason: String) {
+        eprintln!("matrix: voice out unavailable: {reason}; replying in text");
+        if self.voice_noted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.send(Outbound::Text {
+            room: Some(room.to_string()),
+            text: format!("voice out unavailable: {reason} — replying in text"),
+        });
     }
 
     /// An `AgentEvent::File`: upload it and post `m.image`/`m.file`.
@@ -695,12 +848,11 @@ impl Surface for MatrixSurface {
                     &format!("approval {} → {status}", ka_agent_core::ids::short_id(id)),
                 );
             }
-            AgentEvent::FinalChunk { text, .. } => {
-                if !self.inner.finish(text) {
-                    // Nothing was streamed: the chunk is the whole message.
-                    self.inner.stop_typing(true);
-                    self.enqueue(text);
-                }
+            // The final chunk: a streamed draft is edited in place, else
+            // the chunk is its own message — or, with voice out on, a
+            // one-chunk answer is spoken instead.
+            AgentEvent::FinalChunk { index, turn, text } => {
+                self.inner.final_chunk(*index, turn, text);
             }
             AgentEvent::Error {
                 class,

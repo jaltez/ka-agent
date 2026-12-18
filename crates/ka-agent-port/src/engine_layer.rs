@@ -174,13 +174,16 @@ pub fn compose_for_role(
         "auto" => backend.is_some(),
         _ => false,
     };
-    // The pinned engine (ka `crates/ka-engine/src/voice.rs`, the
-    // `Gate::Allow` arm of the bash gate: "grant-only ask") poses a
-    // "sandbox grant for `…`" ask even when the permission gate returned
-    // `Gate::Allow` — so `mode = "allow"` and `grants.full` must keep the
-    // sandbox off entirely, or bash would still ask outside the
-    // workspace.
-    let sandbox_on = detected && cfg.mode != "allow" && !cfg.grants.full;
+    // `mode = "allow"` keeps the sandbox. The pinned engine (ka
+    // `crates/ka-engine/src/voice.rs`, the `Gate::Allow` arm of the bash
+    // gate: "grant-only ask") poses a "sandbox grant for `…`" ask even
+    // when the permission gate returned `Gate::Allow`; the runtime
+    // declines that ask the moment it arrives under `allow` (events.rs,
+    // `InstantDenial::SandboxLocked`), so no card appears and the command
+    // runs confined — a write outside the workspace and its grants fails
+    // instead of happening unapproved. Only `grants.full`, the explicit
+    // break-glass, turns the sandbox off.
+    let sandbox_on = detected && !cfg.grants.full;
     // Allow-dir grants ride the sandbox allowlist and engine rules.
     let grant_dirs: Vec<&ka_agent_core::config::PathGrant> = cfg
         .grants
@@ -1167,30 +1170,24 @@ mod step25_tests {
     }
 
     #[test]
-    fn allow_and_full_modes_keep_the_sandbox_off() {
+    fn allow_keeps_the_sandbox_and_full_drops_it() {
         // The pinned engine asks for sandbox grants even under Gate::Allow
-        // (voice.rs ~2720), so allow/full must not compose [sandbox] at all.
+        // (voice.rs, the bash gate). `allow` keeps the sandbox composed —
+        // the runtime declines that grant-only ask on arrival — and only
+        // `grants.full` turns the sandbox off.
         let mut cfg = ka_agent_core::DaemonConfig {
             sandbox: "fs".into(),
             mode: "allow".into(),
-            ..Default::default()
-        };
-        let layer = compose(&cfg, None, &no_secret).unwrap();
-        assert!(layer.is_none(), "no extras -> pass-through: {layer:?}");
-        // With an extra the layer exists but carries no sandbox table.
-        cfg.effort = Some("low".into());
-        let parsed: toml::Value =
-            toml::from_str(&compose(&cfg, None, &no_secret).unwrap().unwrap()).unwrap();
-        assert!(parsed.get("sandbox").is_none());
-
-        let mut full = ka_agent_core::DaemonConfig {
-            sandbox: "fs".into(),
             effort: Some("low".into()),
             ..Default::default()
         };
-        full.grants.full = true;
         let parsed: toml::Value =
-            toml::from_str(&compose(&full, None, &no_secret).unwrap().unwrap()).unwrap();
+            toml::from_str(&compose(&cfg, None, &no_secret).unwrap().unwrap()).unwrap();
+        assert_eq!(parsed["sandbox"]["mode"].as_str(), Some("fs"));
+
+        cfg.grants.full = true;
+        let parsed: toml::Value =
+            toml::from_str(&compose(&cfg, None, &no_secret).unwrap().unwrap()).unwrap();
         assert!(parsed.get("sandbox").is_none());
     }
 

@@ -34,6 +34,9 @@ pub struct Request {
     cookies: HashMap<String, String>,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// The TCP peer is this host (127.0.0.1/::1): the only peer the
+    /// wacli webhook lane answers.
+    peer_loopback: bool,
 }
 
 impl Request {
@@ -254,6 +257,7 @@ pub async fn parse_request(socket: &mut tokio::net::TcpStream) -> Option<Request
                 cookies,
                 headers,
                 body,
+                peer_loopback: socket.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()),
             });
         }
     }
@@ -789,6 +793,9 @@ pub struct WebServer {
     pub runtime: Runtime,
     pub store: Arc<Store>,
     pub bus: Arc<EventBus>,
+    /// The WhatsApp channel's loopback webhook (`POST /api/whatsapp/wacli`);
+    /// `None` = the channel is off and the path is not served.
+    pub wacli: Option<Arc<ka_agent_channels::whatsapp::WacliIngress>>,
 }
 
 impl WebServer {
@@ -807,7 +814,14 @@ impl WebServer {
             runtime,
             store,
             bus,
+            wacli: None,
         }
+    }
+
+    /// Serve the wacli webhook lane (the WhatsApp channel's ingress).
+    pub fn with_wacli(mut self, ingress: Arc<ka_agent_channels::whatsapp::WacliIngress>) -> Self {
+        self.wacli = Some(ingress);
+        self
     }
 
     pub async fn run(&self, shutdown: tokio::sync::watch::Receiver<bool>) -> Result<(), WebError> {
@@ -852,6 +866,7 @@ impl WebServer {
                     let runtime = self.runtime.clone();
                     let store = Arc::clone(&self.store);
                     let bus = Arc::clone(&self.bus);
+                    let wacli = self.wacli.clone();
                     tokio::spawn(async move {
                         let _slot = slot;
                         // One deadline for head and body alike: a dribbling
@@ -873,7 +888,7 @@ impl WebServer {
                                 serve_token_events(&req, &store, bus, socket).await;
                                 return;
                             }
-                            let resp = route(&req, &auth, &runtime, &store, &bus).await;
+                            let resp = route(&req, &auth, &runtime, &store, &bus, wacli.as_ref()).await;
                             write_response(&mut socket, resp).await;
                         }
                     });
@@ -889,6 +904,7 @@ async fn route(
     runtime: &Runtime,
     store: &Arc<Store>,
     bus: &Arc<EventBus>,
+    wacli: Option<&Arc<ka_agent_channels::whatsapp::WacliIngress>>,
 ) -> Response {
     if req.path == "/healthz" {
         return Response::html("ok".into());
@@ -1015,6 +1031,16 @@ async fn route(
     // auth; `web.api_token` presented to a hook is just a wrong bearer.
     if let Some(prefix) = req.path.strip_prefix("/api/hook/") {
         return hook_route(prefix, req, runtime, store).await;
+    }
+    // The WhatsApp channel's lane: wacli posts every live message here
+    // (contract: whatsapp.md). Its own HMAC is the only auth — the panel
+    // cookie and the shared bearer are wrong keys for it — and it is
+    // answered for loopback peers only. Off: the path does not exist.
+    if req.path == ka_agent_channels::whatsapp::WEBHOOK_PATH {
+        return match wacli {
+            Some(ingress) => wacli_route(req, ingress),
+            None => Response::not_found(),
+        };
     }
     if req.path.starts_with("/api/") {
         return api_route(req, runtime, store, bus).await;
@@ -1958,6 +1984,35 @@ async fn hook_route(
             "application/json",
             format!("{{\"error\":{}}}", serde_json::Value::String(e.to_string())),
         ),
+    }
+}
+
+/// `POST /api/whatsapp/wacli`: hand the body to the WhatsApp ingress.
+/// The ingress verifies `X-Wacli-Signature` in constant time and reads
+/// `Chat` before anything else; a non-self chat is a 200 with nothing
+/// done, so the operator's correspondence never even yields an error
+/// log line. 503 while the channel is down (wacli only warns).
+fn wacli_route(
+    req: &Request,
+    ingress: &Arc<ka_agent_channels::whatsapp::WacliIngress>,
+) -> Response {
+    const MAX_BODY: usize = 1024 * 1024;
+    if !req.peer_loopback {
+        return Response::forbidden("loopback only");
+    }
+    if req.method != "POST" {
+        return Response::base(405, "text/plain", "method not allowed\n".into());
+    }
+    if req.body.len() > MAX_BODY {
+        return api_json(413, "body over 1 MiB");
+    }
+    use ka_agent_channels::whatsapp::Verdict;
+    match ingress.accept(&req.body, req.headers_get("x-wacli-signature")) {
+        Verdict::Accepted | Verdict::Duplicate | Verdict::Dropped => {
+            Response::json("{\"ok\":true}".to_string())
+        }
+        Verdict::NotReady => api_json(503, "whatsapp channel not running"),
+        Verdict::Unauthorized => Response::forbidden("bad X-Wacli-Signature"),
     }
 }
 

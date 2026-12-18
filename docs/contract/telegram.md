@@ -23,7 +23,7 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   reach the engine. The bot-command menu registers `/help /status /new
   /stop /resume /model /mode /remember /forget /memory /history /remind
   /reminders /cron /watch /calendar /skills /skill /approvals /y /n /steer
-  /cleanup /update` (the shared table's `telegram` flag); `/persona
+  /cleanup /update /voice` (the shared table's `telegram` flag); `/persona
   /effort /undo /queue /tools` also work from the phone but stay out of
   the menu, and `/quit` refuses from any remote channel. `/watch` creates
   webhook and schedule triggers from the phone; a shell watcher (`/watch
@@ -193,6 +193,12 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   exactly like typed text. Without `[voice]`: one reply naming
   `ka-agent setup voice`, nothing submitted. Failures are a visible
   `! [voice] …`.
+- `/voice`: the `[voice]` state (transcription model and provider, and
+  whether replies are spoken). `/voice out on|off` flips `voice.out`
+  through the live `config set` path — the next reply follows, no
+  channel restart (see Voice out below). Without `[voice]`, `/voice out
+  on` is refused naming `ka-agent setup voice`. The toggle is a config
+  write: the operator's (an admin's), refused for any other role.
 - Callback `m:<short>:y|n` settles a memory proposal card (below).
 - Bad token (getMe 401/404): one `! [auth]` message to the known chat, then
   the channel exits (the daemon exits). Network errors: 1 s→60 s backoff.
@@ -232,7 +238,8 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   pre-RBAC behavior, which could be a subject's).
 - Final answer: the `final_chunk` envelope (carrying its `turn` id)
   sends one message per chunk (runtime chunks ≤3800 chars at paragraph
-  boundaries); the surface closes unbalanced ``` fences per chunk and
+  boundaries), or one voice note when voice out speaks it (below); the
+  surface closes unbalanced ``` fences per chunk and
   spaces sends ≥1 s (official per-chat guidance ~1/s). Every
   `sendMessage`/`sendMessageHTML` tolerates 429 flood control: sleep
   `retry_after` (clamped 1..=60 s) and retry exactly once — a second
@@ -243,6 +250,31 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   fallback for an over-long render splits at paragraph boundaries
   (hard-break at 4000 chars) and sends the pieces sequentially; notices
   and error cards are bounded by construction and never split.
+- Voice out (`voice.out`, default off): with `[voice]` configured, a
+  settled answer that is **one** final chunk is spoken instead of sent.
+  `POST {voice.base_url}/audio/speech` with `{model: voice.out_model,
+  voice: voice.out_voice, input, response_format: "opus"}` — the
+  provider's key from the engine `.env`, exactly where transcription
+  takes it; the model and voice default per provider (`tts-1`/`alloy`
+  on OpenAI, `playai-tts`/`Celeste-PlayAI` on Groq) and are required
+  for a local server. The Opus bytes go out as one `sendVoice`
+  (multipart part `voice`, `reply.ogg`, `audio/ogg`, no caption). The
+  speech input is plain text: the Markdown the renderer would have sent,
+  stripped of its markers (`voice::speech_text` — headings, bullets,
+  bold and code lose their markers, a link keeps its text, a fenced
+  block keeps its lines). The first chunk is held 300 ms so a later
+  chunk of the same answer is seen first. **Text, not speech**: an
+  answer the runtime splits into several chunks (anything over its
+  3800-character chunk cap, i.e. nothing near Telegram's 4000-character
+  message cap is ever spoken), anything that is not a final chunk
+  (cards, notices, reminders, error cards, files), and
+  any failure — a non-2xx answer, a transport error, empty audio, no
+  speech model or voice, a refused `sendVoice` — which sends today's
+  text message instead. A failure posts exactly one Notice per daemon
+  run on the channel (`voice out unavailable: <reason> — replying in
+  text`, tracked like any notice, into the chat that asked), then
+  silence until a reply is spoken again. The terminal and the TUI never
+  speak: their replies stay text with `voice.out` on.
 - Approval cards (SEED.md §5.5): question + detail (first 20 lines) +
   expiry as a relative time (`expires in 14m` — wall-clock timezones are
   never guessed), inline keyboard `✅ Allow` / `⛔ Deny`,

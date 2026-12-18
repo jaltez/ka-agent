@@ -96,7 +96,10 @@ pub(super) async fn decide(
     // rule minted from a phone would outlive the glance many times over.
     let always = allow && (prefix == "always" || prefix.ends_with(" always"));
     if always {
-        if source.starts_with("telegram:") || source.starts_with("matrix:") {
+        if source.starts_with("telegram:")
+            || source.starts_with("matrix:")
+            || source.starts_with("whatsapp:")
+        {
             return Outcome::Reply(
                 "always-rules are only offered in the terminal and the web panel".into(),
             );
@@ -120,7 +123,10 @@ pub(super) async fn decide(
     // glance it was given with).
     let session = allow && (prefix == "session" || prefix.ends_with(" session"));
     if session {
-        if source.starts_with("telegram:") || source.starts_with("matrix:") {
+        if source.starts_with("telegram:")
+            || source.starts_with("matrix:")
+            || source.starts_with("whatsapp:")
+        {
             return Outcome::Reply(
                 "allow-for-session is only offered in the terminal and the web panel".into(),
             );

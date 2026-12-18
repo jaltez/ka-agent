@@ -1,6 +1,10 @@
 // Event pump, one per live worker: port events -> that user's state + store +
 // surface, turn lifecycle, final-answer chunking. Split from runtime.rs
 // (moves only).
+use std::sync::atomic::AtomicUsize;
+
+use ka_agent_core::RunId;
+
 use super::approvals::{PendingAsk, answer_ask, ask_options, session_allow_key};
 use super::contract::Outcome;
 use super::intake::drain_queue;
@@ -73,6 +77,48 @@ pub fn split_final_text(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// How the engine words its grant-only ask (the bash gate's `Gate::Allow`
+/// arm): the permission gate already allowed the call; only the paths it
+/// needs beyond the sandbox policy are left to decide.
+const SANDBOX_GRANT_ASK: &str = "sandbox grant for `";
+
+/// Why an ask is declined the moment it arrives instead of parking a card
+/// until its TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstantDenial {
+    /// A schedule started the turn (cron, briefing) and no task contract
+    /// promised somebody would answer: nobody is there, so a card would
+    /// only park the session for `approval_ttl_secs` and deny anyway.
+    Unattended,
+    /// `mode = "allow"` keeps the OS sandbox: the engine's grant-only ask
+    /// is declined and the command runs confined, so nothing outside the
+    /// workspace and its grants happens without a grant.
+    SandboxLocked,
+}
+
+/// Which instant denial (if any) applies to an ask on `who`'s session.
+fn instant_denial(
+    sh: &Arc<Shared>,
+    st: &UserHandle,
+    who: &Principal,
+    sandbox_grant: bool,
+) -> Option<InstantDenial> {
+    let unattended = {
+        let g = st.lock();
+        g.live
+            .as_ref()
+            .is_some_and(|l| is_scheduled(l.current_turn_source.as_deref()) && l.contract.is_none())
+    };
+    if unattended {
+        return Some(InstantDenial::Unattended);
+    }
+    let mode = Runtime { sh: Arc::clone(sh) }.effective_mode_for(&who.username);
+    if sandbox_grant && mode == "allow" {
+        return Some(InstantDenial::SandboxLocked);
+    }
+    None
+}
+
 /// The engine phrases every gated call as "run `<command>`?"; tools without
 /// a command (MCP servers, bridge tools) come out as "run ``?". Name the
 /// call instead so the operator knows what they are allowing.
@@ -131,6 +177,13 @@ pub(super) fn rt_maybe_idle(sh: &Arc<Shared>, st: &UserHandle) {
         )
     };
     if status == SessionStatus::Idle || ask_pending {
+        return;
+    }
+    // A delegate child is the session's own work too: until it ends nothing
+    // goes idle (`runtime/delegate.rs`) — but the row still mirrors the
+    // memory status at the boundary, or the invariant reads a skew.
+    if super::delegate::delegates_live(sh, &sid) {
+        rt_persist_status(sh, st);
         return;
     }
     // No turn recorded, but an inbound message set the session `running`: its
@@ -199,6 +252,516 @@ impl TurnAnnouncements {
     }
 }
 
+/// Where one worker's events go: the source of the turn they belong to and
+/// the conversation's privacy — one stamping for every event of a cycle,
+/// and for a delegate child's events with it.
+#[derive(Clone)]
+pub(super) struct Stamp {
+    source: Option<String>,
+    private: bool,
+}
+
+impl Stamp {
+    /// The session's current turn: a delegate child's events are delivered
+    /// as its parent's own.
+    pub(super) fn of(st: &UserHandle) -> Self {
+        let g = st.lock();
+        let live = g.live.as_ref();
+        Self {
+            source: live
+                .and_then(|l| l.current_turn_delivery.clone())
+                .or_else(|| live.and_then(|l| l.current_turn_source.clone())),
+            private: g.session.private,
+        }
+    }
+
+    pub(super) fn emit(&self, sh: &Shared, ev: AgentEvent) {
+        sh.emit_tagged(ev, self.source.as_deref(), self.private);
+    }
+}
+
+/// An engine ask as it arrives, borrowed from the event.
+pub(super) struct ArrivingAsk<'a> {
+    pub ask_id: &'a str,
+    pub question: &'a str,
+    pub detail: Option<&'a str>,
+    pub options: &'a [String],
+}
+
+/// A delegate child posing an ask (`runtime/delegate.rs`).
+pub(super) struct DelegateRef {
+    pub run: RunId,
+    pub denied: Arc<AtomicUsize>,
+}
+
+/// The worker that posed an arriving ask.
+pub(super) struct Asking<'a> {
+    /// Its port: the session's own worker (`None` when none is live), or
+    /// the delegate child's.
+    pub port: Option<&'a Arc<PortSession>>,
+    /// The call behind the ask (the engine's latest on that worker).
+    pub last_call: Option<(String, String)>,
+    /// The turn the ask belongs to: its approval row's, and its checkpoint
+    /// row's when no card exists.
+    pub turn: TurnId,
+    /// `Some` when a delegate child posed it.
+    pub delegate: Option<DelegateRef>,
+}
+
+/// The call behind an arriving ask. A question with no command of its own
+/// (`run ``?`: an MCP or bridge tool) belongs to the newest call still
+/// running that is not bash — the engine starts every call of one
+/// response together and asks for the first of them after the last
+/// started, so the latest call started is not always the asking one. Any
+/// other question goes by the latest call, as before.
+pub(super) fn call_behind(
+    bare_question: &str,
+    last_call: Option<(String, String)>,
+    started: &HashMap<String, Instant>,
+    calls: &HashMap<String, (String, String)>,
+) -> Option<(String, String)> {
+    if !bare_question.contains("``") {
+        return last_call;
+    }
+    started
+        .iter()
+        .filter(|(id, _)| {
+            calls
+                .get(id.as_str())
+                .is_some_and(|(tool, _)| tool != "bash")
+        })
+        .max_by_key(|(_, at)| *at)
+        .and_then(|(id, _)| calls.get(id).cloned())
+        .or(last_call)
+}
+
+/// Whether `st`'s session still has a cycle of its own in flight: its turn
+/// record is not terminal — or none is recorded yet and a message set the
+/// session `running`, its prompt still being handed over. A delegate
+/// child's liveness is not a cycle of the session's own.
+pub(super) fn turn_open(sh: &Shared, st: &UserHandle) -> bool {
+    let g = st.lock();
+    match g.live.as_ref().and_then(|l| l.current_turn.clone()) {
+        Some(tid) => sh
+            .store
+            .get_turn(&tid)
+            .ok()
+            .flatten()
+            .is_some_and(|t| !t.status.is_terminal()),
+        None => g.session.status == SessionStatus::Running,
+    }
+}
+
+/// The one ask path, for every card the session's operator decides — the
+/// session's own worker raises it (`drive`) or a delegate child does
+/// (`runtime/delegate.rs`): session-allow first, then D9 routing, the
+/// durable rules, the instant denials, and otherwise a card that parks the
+/// session until a decision or the TTL; an ask nobody can act on is denied
+/// at once. The ask is armed where its worker's settle sites look and is
+/// always answered through the port that posed it.
+pub(super) async fn ask_arrival(
+    sh: &Arc<Shared>,
+    st: &UserHandle,
+    who: &Principal,
+    ask: ArrivingAsk<'_>,
+    asking: Asking<'_>,
+    stamp: &Stamp,
+) {
+    let Asking {
+        port,
+        last_call,
+        turn,
+        delegate,
+    } = asking;
+    let asking_port = port.cloned();
+    let ask_id = ask.ask_id.to_string();
+    let question = ask.question.to_string();
+    let detail = ask.detail.map(str::to_string);
+    let options = ask.options.to_vec();
+    let (sid, ttl) = {
+        let g = st.lock();
+        (g.session.id.clone(), cfg_of(sh).approval_ttl_secs)
+    };
+    // Answered by shape (core `is_permission_ask`). Only the engine's
+    // fixed allow/always/deny triple is a permission ask — the one kind
+    // the session-allow set and the durable rules may pre-answer. Every
+    // other ask on this event (the engine's continue/stop session guards,
+    // a checkpoint confirmation, an MCP elicitation) is decided card by
+    // card, on its own options: allow takes the first, deny answers the
+    // decline (always the last).
+    let permission = is_permission_ask(&options);
+    // A contract ask (ka's `CONTRACT — …`) is decided by a person every
+    // time: neither the session-allow set nor a rule answers it, which is
+    // what a contract is for.
+    let contract_ask = ka_agent_core::TaskContract::is_contract_ask(&question);
+    // The engine's grant-only ask: the permission gate already allowed
+    // this call; only its needs beyond the sandbox are left to decide.
+    let sandbox_grant = question.starts_with(SANDBOX_GRANT_ASK);
+    let question = if permission {
+        readable_question(&question, last_call.as_ref())
+    } else {
+        question
+    };
+    // Allowed for this session already: answer at once, no card (still
+    // audited).
+    let ask_detail = detail.clone();
+    let key = session_allow_key(&question, ask_detail.as_deref());
+    let pre_allowed = !contract_ask && permission && st.lock().session_allow.contains(&key);
+    if pre_allowed && let Some(port) = asking_port.as_ref() {
+        // The one Allow settle site (B7): the session-allow set answers
+        // before any card exists — `answer_allow` with no approval row.
+        let rt = Runtime { sh: Arc::clone(sh) };
+        if rt
+            .answer_allow(
+                st,
+                who,
+                None,
+                PendingAsk {
+                    id: &ask_id,
+                    options: &options,
+                    port,
+                    turn: turn.clone(),
+                },
+                "Allow (session)",
+                "operator",
+            )
+            .await
+            .is_ok()
+        {
+            stamp.emit(
+                sh,
+                AgentEvent::Note {
+                    text: format!("✓ allowed for this session: {question}"),
+                },
+            );
+            return;
+        }
+    }
+    // Card text: every renderer offers a fixed allow/deny pair, so an ask
+    // with its own options carries them in its question — which one allow
+    // picks, which one deny answers. A delegate's card names its child.
+    let shown = if permission {
+        question.clone()
+    } else {
+        ask_with_options(&question, &options)
+    };
+    let shown = match &delegate {
+        Some(delegate) => format!(
+            "{}{shown}",
+            super::delegate::card_prefix(delegate.run.as_str())
+        ),
+        None => shown,
+    };
+    let kind = ApprovalKind::KaAsk {
+        ask_id: ask_id.clone(),
+        question: shown.clone(),
+        detail: detail.clone(),
+        options: options.clone(),
+    };
+    // D9: self-scope stays on the acting user's surface; anything shared,
+    // over quota or listed in `escalate` goes to the admin queue with the
+    // reason on the card.
+    let spec = (who.role != ka_agent_core::ADMIN_ROLE)
+        .then(|| Runtime { sh: Arc::clone(sh) }.effective_role(&who.role));
+    let budget_exceeded = st.lock().budget.verdict() == BudgetVerdict::Exceeded;
+    let user_root = sh.paths.user_root(&who.username);
+    let ctx = AskContext {
+        role: &who.role,
+        spec: spec.as_ref(),
+        user_root: &user_root,
+        budget_exceeded,
+        tool: last_call.as_ref().map(|(t, _)| t.as_str()),
+        question: &question,
+        detail: detail.as_deref(),
+    };
+    let routing = policy::route(&ctx);
+    let escalate_reason = routing.err();
+    let escalated = escalate_reason.is_some();
+    let mut approval =
+        Approval::new(sid, turn.clone(), kind, ttl as i64).routed_to(&who.username, escalated);
+    if let Some(reason) = &escalate_reason {
+        // The reason rides the card: the admin decides knowing why it did
+        // not stay with the user.
+        approval.kind = ApprovalKind::KaAsk {
+            ask_id,
+            question: format!("{shown}\n[escalated: {reason}]"),
+            detail,
+            options: options.clone(),
+        };
+    }
+    let card = ApprovalCard::from_approval(&approval);
+    if let Err(e) = sh.store.insert_approval(&approval) {
+        stamp.emit(
+            sh,
+            AgentEvent::Error {
+                class: "internal".into(),
+                retryable: retryable_class("internal"),
+                message: format!("approval persist: {e}"),
+            },
+        );
+    }
+    // Declined on arrival when nobody can or should wait for it — decided
+    // before the card arms anything, applied after the session-allow set
+    // and the rules had their say.
+    let instant = instant_denial(sh, st, who, sandbox_grant);
+    // An ask is only actionable while its session can hold a card.
+    // A `/stop` that aborted the parent's turn does not reach a delegate's
+    // card: with that turn over, the stop is over — the session runs again
+    // for the child's sake. So is a park with no card left (an expiry
+    // while a delegate holds the session): it would refuse the next card.
+    let resumed = {
+        let mut g = st.lock();
+        if g.session.status == SessionStatus::AwaitingApproval
+            && g.live
+                .as_ref()
+                .is_none_or(|live| live.pending_asks.is_empty())
+        {
+            g.session.transition(SessionStatus::Running).ok();
+        }
+        let stopped = delegate.is_some()
+            && g.session.status == SessionStatus::Stopping
+            && g.live
+                .as_ref()
+                .and_then(|l| l.current_turn.as_ref())
+                .is_none_or(|tid| {
+                    sh.store
+                        .get_turn(tid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|t| t.status.is_terminal())
+                });
+        if stopped {
+            g.session.transition(SessionStatus::Idle).ok();
+            g.session.transition(SessionStatus::Running).ok();
+        }
+        stopped
+    };
+    if resumed {
+        rt_persist_status(sh, st);
+    }
+    let awaiting = {
+        let mut g = st.lock();
+        let from = g.session.status;
+        g.session
+            .transition(SessionStatus::AwaitingApproval)
+            .map_err(|t| illegal_session(from, t))
+            .is_ok()
+    };
+    // Armed where its worker's settle sites look.
+    if awaiting {
+        if let Some(delegate) = &delegate {
+            // A delegate always brings its own port.
+            if let Some(port) = asking_port.as_ref() {
+                super::delegate::register_ask(
+                    sh,
+                    &approval.id,
+                    super::delegate::DelegateAsk {
+                        run: delegate.run.clone(),
+                        ask_id: approval_ask_id(&approval),
+                        port: Arc::clone(port),
+                        last_call: last_call.clone(),
+                        denied: Arc::clone(&delegate.denied),
+                    },
+                );
+            }
+        } else if let Some(live) = st.lock().live.as_mut() {
+            live.pending_asks
+                .insert(approval.id.clone(), approval_ask_id(&approval));
+        }
+    }
+    if awaiting {
+        // Durable rules (v4 B7): evaluated AFTER D9 routing and the
+        // awaiting transition, and only on non-escalated permission asks —
+        // a rule answers exactly the asks the acting user themselves
+        // decide, never the admin queue's, and never an ask with its own
+        // options.
+        if !escalated
+            && permission
+            && !contract_ask
+            && let Some(port) = asking_port.as_ref()
+        {
+            let rt = Runtime { sh: Arc::clone(sh) };
+            let mode = rt.effective_mode_for(&who.username);
+            let hit = sh
+                .store
+                .rules_for_subject(&who.username)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| {
+                    ka_agent_core::config::mode_rank(&mode)
+                        .zip(ka_agent_core::config::mode_rank(&r.mode))
+                        .is_some_and(|(cur, born)| cur <= born)
+                        && r.shape.matches(
+                            &question,
+                            ask_detail.as_deref(),
+                            last_call.as_ref().map(|(t, d)| (t.as_str(), d.as_str())),
+                        )
+                });
+            if let Some(rule) = hit {
+                let label = format!("Allow (rule {})", rule.id);
+                let note = format!("✓ rule {}: {question}", rule.shape.label());
+                let ask = approval_ask_id(&approval);
+                if rt
+                    .answer_allow(
+                        st,
+                        who,
+                        Some((&approval, ApprovalStatus::Approved)),
+                        PendingAsk {
+                            id: &ask,
+                            options: &options,
+                            port,
+                            turn: turn.clone(),
+                        },
+                        &label,
+                        "runtime",
+                    )
+                    .await
+                    .is_ok()
+                {
+                    rt_persist_status(sh, st);
+                    stamp.emit(sh, AgentEvent::Note { text: note });
+                    return;
+                }
+            }
+        }
+        if instant.is_none() {
+            rt_persist_status(sh, st);
+            if let Some(card) = card {
+                if escalated {
+                    // The admin queue: no turn source, so every operator
+                    // surface sees it.
+                    sh.emit_tagged(card.to_event(), None, stamp.private);
+                    stamp.emit(
+                        sh,
+                        AgentEvent::Notice {
+                            text: format!(
+                                "waiting for the operator to approve ({})",
+                                escalate_reason.unwrap_or_default()
+                            ),
+                        },
+                    );
+                } else {
+                    // The acting user's own card, on their surface.
+                    sh.emit_tagged(card.to_event(), stamp.source.as_deref(), stamp.private);
+                }
+            }
+            return;
+        }
+        // An instant denial: nothing waits. Lift what the arming armed —
+        // no pending ask, the session never parked — and let the deny
+        // path below answer the engine and settle the row.
+        {
+            let mut g = st.lock();
+            if let Some(live) = g.live.as_mut() {
+                live.pending_asks.remove(&approval.id);
+            }
+            if g.session.status == SessionStatus::AwaitingApproval {
+                let from = g.session.status;
+                g.session
+                    .transition(SessionStatus::Running)
+                    .map_err(|t| illegal_session(from, t))
+                    .ok();
+            }
+        }
+        super::delegate::forget_ask(sh, &approval.id, true);
+    }
+    if let Some(port) = asking_port.as_ref() {
+        let _ = answer_ask(
+            port,
+            approval_ask_id(&approval),
+            ApprovalDecision::Deny,
+            ask_options(&approval),
+        )
+        .await;
+    }
+    if let Err(e) = sh.store.decide_approval(
+        &approval.id,
+        ApprovalStatus::Denied,
+        ka_agent_core::now_ms(),
+    ) {
+        stamp.emit(
+            sh,
+            AgentEvent::Error {
+                class: "internal".into(),
+                retryable: retryable_class("internal"),
+                message: format!("ask deny persist: {e}"),
+            },
+        );
+    }
+    let (deny_reason, notice) = match instant {
+        None => (
+            "deny: the turn this ask belongs to already finished".to_string(),
+            "ask auto-denied: its turn already finished (nothing to approve)".to_string(),
+        ),
+        Some(InstantDenial::Unattended) => (
+            "deny: a schedule started this turn and no task contract promised an answer — nobody can approve".to_string(),
+            format!(
+                "ask auto-denied: a scheduled turn has nobody to answer ({question}) — bind a contract (--allow/--confirm), grant the path, or ask for it in chat"
+            ),
+        ),
+        Some(InstantDenial::SandboxLocked) => (
+            "deny: allow mode keeps the sandbox — the grant-only ask was declined and the command runs confined".to_string(),
+            format!(
+                "sandbox kept in allow mode: {question} — add a [[grants.path]] entry to write there, or ask for it in ask mode"
+            ),
+        ),
+    };
+    let mut rec = AuditRecord::new(
+        "runtime",
+        audit_actions::APPROVAL_DECIDE,
+        approval.id.as_str(),
+        Some(deny_reason),
+    )
+    .with_user(&who.username)
+    .with_role(&who.role);
+    let _ = sh.store.append_audit(&mut rec);
+    stamp.emit(sh, AgentEvent::Notice { text: notice });
+    invariants::check_and_report(sh, st);
+}
+
+/// A delegate child ended while the pump had nothing to deliver
+/// (`Live::boundary`): the cycle boundary is the pump's to close, like
+/// every boundary. Nothing drains while a delegate is live — two engines
+/// never work one workspace — so once the last one ended and the
+/// session's own turn is over, the queued work (the child's report first)
+/// drains here, or the session settles.
+async fn delegate_boundary(sh: &Arc<Shared>, who: &Principal, st: &UserHandle) {
+    let (sid, ask_pending, status) = {
+        let g = st.lock();
+        (
+            g.session.id.clone(),
+            g.live.as_ref().is_some_and(|l| !l.pending_asks.is_empty()),
+            g.session.status,
+        )
+    };
+    if ask_pending || turn_open(sh, st) || super::delegate::delegates_live(sh, &sid) {
+        return;
+    }
+    match status {
+        // Work queued behind an idle session is the fairness drain's.
+        SessionStatus::Idle => Runtime { sh: Arc::clone(sh) }.spawn_drain(),
+        // Nothing runs in these.
+        SessionStatus::Paused | SessionStatus::Degraded => return,
+        SessionStatus::Running => {}
+        // A `/stop` that outlived its turn is over, and so is a card park
+        // with no card left: the session runs again.
+        SessionStatus::Stopping | SessionStatus::AwaitingApproval => {
+            {
+                let mut g = st.lock();
+                if g.session.transition(SessionStatus::Idle).is_ok() {
+                    g.session.transition(SessionStatus::Running).ok();
+                }
+            }
+            rt_persist_status(sh, st);
+            sh.emit(AgentEvent::Session {
+                status: format!("{:?}", st.lock().session.status),
+            });
+        }
+    }
+    // The report leads the queue; nothing queued is a plain no-op.
+    drain_queue(sh, who, st, true).await;
+    rt_maybe_idle(sh, st);
+}
 /// The per-worker event loop: maps port events onto one user's state, store
 /// and surface (SEED.md §3.7: only events after our own submission are live
 /// output; the delivery boundary is `idle`).
@@ -213,18 +776,36 @@ pub(super) async fn drive(
     let mut last_ctx_pct: Option<u64> = None;
     // The runtime turn whose start was already announced.
     let mut announcements = TurnAnnouncements::default();
-    while let Some(ev) = rx.recv().await {
-        // Port identity: a superseded worker (`/new`, idle reap, cap
-        // eviction) can still flush events while its kill is in flight. They
-        // belong to a session that is no longer live — drop them instead of
-        // folding them into the current one.
-        let is_current = {
-            let g = st.lock();
-            g.live
-                .as_ref()
-                .is_some_and(|live| Arc::ptr_eq(&live.port, &port))
+    // A delegate child's end wakes the pump here when the engine was
+    // already idle: the boundary it closes is the pump's own.
+    let boundary = st
+        .lock()
+        .live
+        .as_ref()
+        .map(|live| Arc::clone(&live.boundary))
+        .unwrap_or_default();
+    // Port identity: a superseded worker (`/new`, idle reap, cap eviction)
+    // can still flush events while its kill is in flight. They belong to a
+    // session that is no longer live — drop them instead of folding them
+    // into the current one.
+    let is_current = || {
+        let g = st.lock();
+        g.live
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(&live.port, &port))
+    };
+    loop {
+        let ev = tokio::select! {
+            ev = rx.recv() => ev,
+            _ = boundary.notified() => {
+                if is_current() {
+                    delegate_boundary(&sh, &who, &st).await;
+                }
+                continue;
+            }
         };
-        if !is_current {
+        let Some(ev) = ev else { break };
+        if !is_current() {
             continue;
         }
         // Turn-scoped events carry the source they belong to: surfaces with
@@ -386,6 +967,8 @@ pub(super) async fn drive(
                 if let Some(live) = g.live.as_mut() {
                     live.last_call = Some((tool.clone(), detail.clone()));
                     live.tool_started.insert(id.clone(), Instant::now());
+                    live.tool_calls
+                        .insert(id.clone(), (tool.clone(), detail.clone()));
                 }
                 drop(g);
                 emit(AgentEvent::ToolStarted { id, tool, detail });
@@ -393,9 +976,10 @@ pub(super) async fn drive(
             PortEvent::CallFinished { tool, id, ok } => {
                 let started = {
                     let mut g = st.lock();
-                    g.live
-                        .as_mut()
-                        .and_then(|live| live.tool_started.remove(&id))
+                    g.live.as_mut().and_then(|live| {
+                        live.tool_calls.remove(&id);
+                        live.tool_started.remove(&id)
+                    })
                 };
                 let excerpt = {
                     let g = st.lock();
@@ -482,247 +1066,48 @@ pub(super) async fn drive(
                 detail,
                 options,
             } => {
-                let (sid, turn_id, ttl, last_call) = {
+                // The one ask path (`ask_arrival`), for an ask this
+                // session's own worker posed.
+                let (port, last_call, turn) = {
                     let g = st.lock();
+                    let live = g.live.as_ref();
                     (
-                        g.session.id.clone(),
-                        g.live
-                            .as_ref()
-                            .and_then(|l| l.current_turn.clone())
+                        live.map(|l| Arc::clone(&l.port)),
+                        live.and_then(|l| {
+                            call_behind(
+                                &question,
+                                l.last_call.clone(),
+                                &l.tool_started,
+                                &l.tool_calls,
+                            )
+                        }),
+                        live.and_then(|l| l.current_turn.clone())
                             .unwrap_or_else(TurnId::generate),
-                        cfg_of(&sh).approval_ttl_secs,
-                        g.live.as_ref().and_then(|l| l.last_call.clone()),
                     )
                 };
-                // Answered by shape (core `is_permission_ask`). Only the
-                // engine's fixed allow/always/deny triple is a permission
-                // ask — the one kind the session-allow set and the durable
-                // rules may pre-answer. Every other ask on this event (the
-                // engine's continue/stop session guards, a checkpoint
-                // confirmation, an MCP elicitation) is decided card by
-                // card, on its own options: allow takes the first, deny
-                // answers the decline (always the last).
-                let permission = is_permission_ask(&options);
-                // A contract ask (ka's `CONTRACT — …`) is decided by a
-                // person every time: neither the session-allow set nor a
-                // rule answers it, which is what a contract is for.
-                let contract_ask = ka_agent_core::TaskContract::is_contract_ask(&question);
-                let question = if permission {
-                    readable_question(&question, last_call.as_ref())
-                } else {
-                    question
+                let stamp = Stamp {
+                    source: stamp.clone(),
+                    private,
                 };
-                // Allowed for this session already: answer at once, no card
-                // (still audited).
-                let ask_detail = detail.clone();
-                let key = session_allow_key(&question, ask_detail.as_deref());
-                let pre_allowed =
-                    !contract_ask && permission && st.lock().session_allow.contains(&key);
-                if pre_allowed {
-                    // The one Allow settle site (B7): the session-allow
-                    // set answers before any card exists — `answer_allow`
-                    // with no approval row.
-                    let rt = Runtime {
-                        sh: Arc::clone(&sh),
-                    };
-                    if rt
-                        .answer_allow(
-                            &st,
-                            &who,
-                            None,
-                            PendingAsk {
-                                id: &ask_id,
-                                options: &options,
-                            },
-                            "Allow (session)",
-                            "operator",
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        emit(AgentEvent::Note {
-                            text: format!("✓ allowed for this session: {question}"),
-                        });
-                    }
-                    continue;
-                }
-                // Card text: every renderer offers a fixed allow/deny pair,
-                // so an ask with its own options carries them in its
-                // question — which one allow picks, which one deny answers.
-                let shown = if permission {
-                    question.clone()
-                } else {
-                    ask_with_options(&question, &options)
-                };
-                let kind = ApprovalKind::KaAsk {
-                    ask_id: ask_id.clone(),
-                    question: shown.clone(),
-                    detail: detail.clone(),
-                    options: options.clone(),
-                };
-                // D9: self-scope stays on the acting user's surface;
-                // anything shared, over quota or listed in `escalate` goes to
-                // the admin queue with the reason on the card.
-                let spec = (who.role != ka_agent_core::ADMIN_ROLE).then(|| {
-                    Runtime {
-                        sh: Arc::clone(&sh),
-                    }
-                    .effective_role(&who.role)
-                });
-                let budget_exceeded = st.lock().budget.verdict() == BudgetVerdict::Exceeded;
-                let user_root = sh.paths.user_root(&who.username);
-                let ctx = AskContext {
-                    role: &who.role,
-                    spec: spec.as_ref(),
-                    user_root: &user_root,
-                    budget_exceeded,
-                    tool: last_call.as_ref().map(|(t, _)| t.as_str()),
-                    question: &question,
-                    detail: detail.as_deref(),
-                };
-                let routing = policy::route(&ctx);
-                let escalate_reason = routing.err();
-                let escalated = escalate_reason.is_some();
-                let mut approval = Approval::new(sid, turn_id, kind, ttl as i64)
-                    .routed_to(&who.username, escalated);
-                if let Some(reason) = &escalate_reason {
-                    // The reason rides the card: the admin decides knowing
-                    // why it did not stay with the user.
-                    approval.kind = ApprovalKind::KaAsk {
-                        ask_id,
-                        question: format!("{shown}\n[escalated: {reason}]"),
-                        detail,
-                        options: options.clone(),
-                    };
-                }
-                let card = ApprovalCard::from_approval(&approval);
-                if let Err(e) = sh.store.insert_approval(&approval) {
-                    emit(AgentEvent::Error {
-                        class: "internal".into(),
-                        retryable: retryable_class("internal"),
-                        message: format!("approval persist: {e}"),
-                    });
-                }
-                // An ask is only actionable while its turn is live.
-                let (awaiting, live_port) = {
-                    let mut g = st.lock();
-                    let from = g.session.status;
-                    let awaiting = g
-                        .session
-                        .transition(SessionStatus::AwaitingApproval)
-                        .map_err(|t| illegal_session(from, t))
-                        .is_ok();
-                    if awaiting && let Some(live) = g.live.as_mut() {
-                        live.pending_asks
-                            .insert(approval.id.clone(), approval_ask_id(&approval));
-                    }
-                    let port = g.live.as_ref().map(|l| Arc::clone(&l.port));
-                    drop(g);
-                    (awaiting, port)
-                };
-                if awaiting {
-                    // Durable rules (v4 B7): evaluated AFTER D9 routing and
-                    // the awaiting transition, and only on non-escalated
-                    // permission asks — a rule answers exactly the asks the
-                    // acting user themselves decide, never the admin
-                    // queue's, and never an ask with its own options.
-                    if !escalated && permission && !contract_ask {
-                        let rt = Runtime {
-                            sh: Arc::clone(&sh),
-                        };
-                        let mode = rt.effective_mode_for(&who.username);
-                        let hit = sh
-                            .store
-                            .rules_for_subject(&who.username)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .find(|r| {
-                                ka_agent_core::config::mode_rank(&mode)
-                                    .zip(ka_agent_core::config::mode_rank(&r.mode))
-                                    .is_some_and(|(cur, born)| cur <= born)
-                                    && r.shape.matches(
-                                        &question,
-                                        ask_detail.as_deref(),
-                                        last_call.as_ref().map(|(t, d)| (t.as_str(), d.as_str())),
-                                    )
-                            });
-                        if let Some(rule) = hit {
-                            let label = format!("Allow (rule {})", rule.id);
-                            let note = format!("✓ rule {}: {question}", rule.shape.label());
-                            let ask = approval_ask_id(&approval);
-                            if rt
-                                .answer_allow(
-                                    &st,
-                                    &who,
-                                    Some((&approval, ApprovalStatus::Approved)),
-                                    PendingAsk {
-                                        id: &ask,
-                                        options: &options,
-                                    },
-                                    &label,
-                                    "runtime",
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                rt_persist_status(&sh, &st);
-                                emit(AgentEvent::Note { text: note });
-                                continue;
-                            }
-                        }
-                    }
-                    rt_persist_status(&sh, &st);
-                    if let Some(card) = card {
-                        if escalated {
-                            // The admin queue: no turn source, so every
-                            // operator surface sees it.
-                            sh.emit_tagged(card.to_event(), None, private);
-                            emit(AgentEvent::Notice {
-                                text: format!(
-                                    "waiting for the operator to approve ({})",
-                                    escalate_reason.unwrap_or_default()
-                                ),
-                            });
-                        } else {
-                            // The acting user's own card, on their surface.
-                            sh.emit_tagged(card.to_event(), stamp.as_deref(), private);
-                        }
-                    }
-                    continue;
-                }
-                if let Some(port) = live_port {
-                    let _ = answer_ask(
-                        &port,
-                        approval_ask_id(&approval),
-                        ApprovalDecision::Deny,
-                        ask_options(&approval),
-                    )
-                    .await;
-                }
-                if let Err(e) = sh.store.decide_approval(
-                    &approval.id,
-                    ApprovalStatus::Denied,
-                    ka_agent_core::now_ms(),
-                ) {
-                    emit(AgentEvent::Error {
-                        class: "internal".into(),
-                        retryable: retryable_class("internal"),
-                        message: format!("ask deny persist: {e}"),
-                    });
-                }
-                let mut rec = AuditRecord::new(
-                    "runtime",
-                    audit_actions::APPROVAL_DECIDE,
-                    approval.id.as_str(),
-                    Some("deny: the turn this ask belongs to already finished".into()),
+                ask_arrival(
+                    &sh,
+                    &st,
+                    &who,
+                    ArrivingAsk {
+                        ask_id: &ask_id,
+                        question: &question,
+                        detail: detail.as_deref(),
+                        options: &options,
+                    },
+                    Asking {
+                        port: port.as_ref(),
+                        last_call,
+                        turn,
+                        delegate: None,
+                    },
+                    &stamp,
                 )
-                .with_user(&who.username)
-                .with_role(&who.role);
-                let _ = sh.store.append_audit(&mut rec);
-                emit(AgentEvent::Notice {
-                    text: "ask auto-denied: its turn already finished (nothing to approve)".into(),
-                });
-                invariants::check_and_report(&sh, &st);
+                .await;
             }
             PortEvent::TurnFinished {
                 stop,
@@ -1179,14 +1564,30 @@ pub(super) async fn drive(
                             });
                         }
                     }
-                    // v4 F12 plan boundary: a `plan:<id>` turn either
-                    // captures its answer into a drafting artifact or
-                    // settles an executing one through the verify/repair
-                    // cycle — before the drain, so a repair enqueued here
-                    // starts in this same drain (single-writer untouched:
-                    // the repair is an ordinary queued inbound).
-                    plan_boundary(&sh, &who, &st, &text, turn_id.as_ref(), &sid).await;
-                    drain_queue(&sh, &who, &st, true).await;
+                    if super::delegate::delegates_live(&sh, &sid) {
+                        // A delegate child keeps the session busy
+                        // (`runtime/delegate.rs`): nothing drains into this
+                        // engine while it works the workspace — two engines
+                        // never do — and a plan's verify waits for the
+                        // report turn that continues its cycle. The child's
+                        // end wakes the pump (`delegate_boundary`).
+                        let running = super::delegate::short_runs(&sh, &sid).join(", ");
+                        emit(AgentEvent::Note {
+                            text: format!(
+                                "delegate {running} running — the session stays busy until it reports"
+                            ),
+                        });
+                    } else {
+                        // v4 F12 plan boundary: a `plan:<id>` turn either
+                        // captures its answer into a drafting artifact or
+                        // settles an executing one through the verify/repair
+                        // cycle — before the drain, so a repair enqueued
+                        // here starts in this same drain (single-writer
+                        // untouched: the repair is an ordinary queued
+                        // inbound).
+                        plan_boundary(&sh, &who, &st, &text, turn_id.as_ref(), &sid).await;
+                        drain_queue(&sh, &who, &st, true).await;
+                    }
                 }
                 rt_maybe_idle(&sh, &st);
                 invariants::check_and_report(&sh, &st);
@@ -1850,6 +2251,36 @@ mod tests {
             }
             other => panic!("expected a timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_ask_without_a_command_belongs_to_the_tool_that_asked() {
+        // One response, two calls: the engine starts both, then asks for
+        // the first — the latest call started is the bash one.
+        let mut started = std::collections::HashMap::new();
+        let mut calls = std::collections::HashMap::new();
+        started.insert("c1".to_string(), std::time::Instant::now());
+        calls.insert("c1".to_string(), ("kagent__delegate".into(), String::new()));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        started.insert("c2".to_string(), std::time::Instant::now());
+        calls.insert("c2".to_string(), ("bash".into(), "echo hi > f".into()));
+        let latest = Some(("bash".to_string(), "echo hi > f".to_string()));
+        assert_eq!(
+            super::call_behind("run ``?", latest.clone(), &started, &calls),
+            Some(("kagent__delegate".to_string(), String::new()))
+        );
+        // A question with its own command is bash's: the latest call.
+        assert_eq!(
+            super::call_behind("run `echo hi > f`?", latest.clone(), &started, &calls),
+            latest
+        );
+        // Nothing in flight (a session guard after the calls): as before.
+        started.clear();
+        calls.clear();
+        assert_eq!(
+            super::call_behind("run ``?", latest.clone(), &started, &calls),
+            latest
+        );
     }
 
     #[test]

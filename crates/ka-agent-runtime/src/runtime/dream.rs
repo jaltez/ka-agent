@@ -1,12 +1,17 @@
 //! Memory dream (B2): one daemon-assembled transcript excerpt, one no-tool
 //! child, reviewable candidates only. Nothing here can accept a memory or
 //! remove one; the operator decides in `/memory review`.
+//!
+//! Two triggers share one pass: the `/memory dream` command and, under
+//! `[memory.dream] auto`, the maintenance tick (`runtime/dream_auto.rs`).
+//! Both read sessions through the same eligibility rule ([`dream_skip`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ka_agent_core::audit::actions as audit_actions;
+use ka_agent_core::config::MemoryDream;
 use ka_agent_core::{ApprovalDecision, AuditRecord, MemoryId, Principal, RunId, Session, now_ms};
 use ka_agent_port::{PortEvent, StrandSelector};
 use ka_agent_store::RunRow;
@@ -70,104 +75,130 @@ impl Runtime {
                 "dream is disabled ([memory.dream] enabled = false)".into(),
             ));
         }
-        let Some((session, excerpt)) = self.dream_excerpt_for(&who.username, &cfg)? else {
+        let Some((session, excerpt)) =
+            self.dream_excerpt_for(&who.username, &cfg, DreamTrigger::Command, now_ms())?
+        else {
             return Ok(DreamReport::default());
         };
+        let outcome = self.dream_run(who, &session, &excerpt, &cfg).await;
+        if let Ok(report) = &outcome {
+            let _ = self.audit_for(
+                who,
+                audit_actions::MEMORY_DREAM,
+                session.id.as_str(),
+                Some(format!(
+                    "{} candidate(s), {} duplicate(s), {} refused",
+                    report.candidates, report.duplicates, report.refused
+                )),
+            );
+        }
+        outcome
+    }
+
+    /// One pass over `session`'s `excerpt`, whoever started it: the child,
+    /// the staged candidates, the processed marker and the run row. A
+    /// failed pass writes no marker, so the session stays eligible. The
+    /// caller writes the audit row that names its trigger.
+    pub(super) async fn dream_run(
+        &self,
+        who: &Principal,
+        session: &Session,
+        excerpt: &str,
+        cfg: &ka_agent_core::DaemonConfig,
+    ) -> Result<DreamReport, Error> {
         let compiled = self
             .memory_store(&who.username)?
             .compiled_text(ka_agent_memory::DEFAULT_BUDGET_BYTES)?;
-        let prompt = dream_prompt(&compiled, &excerpt);
+        let prompt = dream_prompt(&compiled, excerpt);
         let started = now_ms();
         let deadline = Duration::from_secs(cfg.memory.dream.timeout_secs.clamp(10, 600));
-        let outcome = self.run_dream_child(who, &prompt, deadline).await;
-        let (answer, cost, tokens) = match outcome {
+        let (answer, cost, tokens) = match self.run_dream_child(who, &prompt, deadline).await {
             Ok(v) => v,
             Err(e) => {
-                self.record_dream_run(&session, "failed", Some(&e.to_string()), 0.0, 0, started);
+                self.record_dream_run(session, "failed", Some(&e.to_string()), 0.0, 0, started);
                 return Err(e);
             }
         };
-        let mut report = self.dream_candidates_for(who, &session, &answer, &excerpt, &cfg)?;
+        let mut report = self.dream_candidates_for(who, session, &answer, excerpt, cfg)?;
         report.session = Some(session.id.as_str().to_string());
         report.excerpt_chars = excerpt.chars().count();
         let _ = self.sh.store.meta_set(
-            &format!("memory.dream.{}.{}", who.username, session.id.as_str()),
+            &dream_marker(&who.username, session.id.as_str()),
             &session.updated_ms.to_string(),
         );
-        let _ = self.audit_for(
-            who,
-            audit_actions::MEMORY_DREAM,
-            session.id.as_str(),
-            Some(format!(
-                "{} candidate(s), {} duplicate(s), {} refused",
-                report.candidates, report.duplicates, report.refused
-            )),
-        );
-        self.record_dream_run(&session, "succeeded", None, cost, tokens, started);
+        self.record_dream_run(session, "succeeded", None, cost, tokens, started);
         Ok(report)
     }
 
-    /// The newest idle, non-private, non-archived session with enough
-    /// eligible turns. Scheduled-source turns are excluded from the input.
-    fn dream_excerpt_for(
+    /// The first session of `username` (newest first) a dream may read at
+    /// `now`, with its excerpt: the sessions that [`dream_skip`] refuses are
+    /// passed over. A turn is read only for a session the session-level
+    /// half already admits.
+    pub(super) fn dream_excerpt_for(
         &self,
         username: &str,
         cfg: &ka_agent_core::DaemonConfig,
+        trigger: DreamTrigger,
+        now: i64,
     ) -> Result<Option<(Session, String)>, Error> {
-        let idle_ms = (cfg.memory.dream.idle_hours as i64).saturating_mul(3_600_000);
-        let cutoff = now_ms().saturating_sub(idle_ms);
         for session in self.sh.store.sessions_for_user(username)? {
-            if session.private || session.archived || session.updated_ms > cutoff {
+            let marker = self
+                .sh
+                .store
+                .meta_get(&dream_marker(username, session.id.as_str()))?
+                .and_then(|done| done.parse::<i64>().ok());
+            let facts = DreamFacts::of(&session, marker);
+            if dream_session_skip(&facts, &cfg.memory.dream, trigger, now).is_some() {
                 continue;
             }
-            let key = format!("memory.dream.{username}.{}", session.id.as_str());
-            if let Some(done) = self.sh.store.meta_get(&key)?
-                && done.parse::<i64>().unwrap_or(0) >= session.updated_ms
-            {
-                continue;
-            }
-            let turns = self.sh.store.latest_turns_for_session(&session.id, 80, 0)?;
-            let mut excerpt = String::new();
-            let mut eligible = 0u32;
-            for turn in &turns {
-                let origin = self.sh.store.turn_origin(&turn.id)?.unwrap_or_default();
-                // Scheduled turns and automation-scoped webhook fires are
-                // automation turns: the dream reads none of their text.
-                if super::events::is_scheduled(Some(&origin))
-                    || self.is_automation_webhook_origin(&origin)
-                {
-                    continue;
-                }
-                let answer: String = self
-                    .sh
-                    .store
-                    .chunks_for_turn(&turn.id)?
-                    .into_iter()
-                    .map(|c| c.text)
-                    .collect();
-                if turn.inbound_text.trim().is_empty() && answer.trim().is_empty() {
-                    continue;
-                }
-                let line = format!(
-                    "user: {}\nassistant: {}\n",
-                    truncate(&turn.inbound_text, 800),
-                    truncate(&answer, 1_200)
-                );
-                if excerpt.chars().count() + line.chars().count() > 8_000 {
-                    break;
-                }
-                excerpt.push_str(&line);
-                eligible += 1;
-            }
-            if eligible < cfg.memory.dream.min_turns {
-                continue;
-            }
-            if excerpt.chars().count() < 120 {
+            let (excerpt, eligible) = self.dream_excerpt_of(&session)?;
+            let facts = facts.with_turns(eligible, excerpt.chars().count());
+            if dream_skip(&facts, &cfg.memory.dream, trigger, now).is_some() {
                 continue;
             }
             return Ok(Some((session, excerpt)));
         }
         Ok(None)
+    }
+
+    /// The session's excerpt — up to 8 KB of the newest 80 turns' user text
+    /// and assistant final text — and how many turns went into it. Tool
+    /// output is never read.
+    fn dream_excerpt_of(&self, session: &Session) -> Result<(String, u32), Error> {
+        let turns = self.sh.store.latest_turns_for_session(&session.id, 80, 0)?;
+        let mut excerpt = String::new();
+        let mut eligible = 0u32;
+        for turn in &turns {
+            let origin = self.sh.store.turn_origin(&turn.id)?.unwrap_or_default();
+            // Scheduled turns and automation-scoped webhook fires are
+            // automation turns: the dream reads none of their text.
+            if super::events::is_scheduled(Some(&origin))
+                || self.is_automation_webhook_origin(&origin)
+            {
+                continue;
+            }
+            let answer: String = self
+                .sh
+                .store
+                .chunks_for_turn(&turn.id)?
+                .into_iter()
+                .map(|c| c.text)
+                .collect();
+            if turn.inbound_text.trim().is_empty() && answer.trim().is_empty() {
+                continue;
+            }
+            let line = format!(
+                "user: {}\nassistant: {}\n",
+                truncate(&turn.inbound_text, 800),
+                truncate(&answer, 1_200)
+            );
+            if excerpt.chars().count() + line.chars().count() > 8_000 {
+                break;
+            }
+            excerpt.push_str(&line);
+            eligible += 1;
+        }
+        Ok((excerpt, eligible))
     }
 
     /// One no-tool child. It sees the prompt and nothing else; asks are
@@ -191,6 +222,7 @@ impl Runtime {
             DreamSlot::claim(&self.sh)
         };
         let (mut req, _parent, _private) = self.prepare_open(who, &state, &cfg)?;
+        req.env.no_bridge = true;
         req.strand = StrandSelector::New;
         req.mode = Some("readonly".to_string());
         let sh = Arc::clone(&self.sh);
@@ -254,6 +286,12 @@ impl Runtime {
                         stop = word;
                         cost_usd = cost;
                         tokens = count;
+                        // A child's turn is spend too: metered on the
+                        // parent (harness §G.2).
+                        Runtime {
+                            sh: Arc::clone(&sh),
+                        }
+                        .charge_child(&who_run, cost, count);
                     }
                     // Never the closing one (`ChildTurn`): the engine
                     // settling ahead of the turn.
@@ -413,6 +451,132 @@ impl Runtime {
             eprintln!("runtime: dream run row: {e}");
         }
     }
+}
+
+/// What starts a dream pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DreamTrigger {
+    /// The `/memory dream` command.
+    Command,
+    /// The maintenance tick (`[memory.dream] auto`).
+    Tick,
+}
+
+/// Why a session gets no dream pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DreamSkip {
+    /// `[memory.dream] enabled = false`.
+    Disabled,
+    /// `[memory.dream] auto = false`: only the command starts a pass.
+    AutoOff,
+    Private,
+    Archived,
+    /// Active within `idle_hours` of now.
+    NotIdle,
+    /// Already dreamed at this turn count.
+    Processed,
+    /// Fewer than `min_turns` eligible turns.
+    FewTurns,
+    /// Too little text to read.
+    TooShort,
+}
+
+/// What the eligibility rule reads about one session, so the rule can be
+/// judged without a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DreamFacts {
+    pub private: bool,
+    pub archived: bool,
+    /// The session's `updated_ms`: when it last changed.
+    pub updated_ms: i64,
+    /// The processed marker `memory.dream.<user>.<session>` (ms), when set.
+    pub processed_ms: Option<i64>,
+    /// The turns that went into the excerpt.
+    pub eligible_turns: u32,
+    /// The excerpt's length in chars.
+    pub excerpt_chars: usize,
+}
+
+/// An excerpt shorter than this has nothing to read.
+const DREAM_MIN_EXCERPT_CHARS: usize = 120;
+
+impl DreamFacts {
+    /// The session row and its marker, before a turn is read: the turn
+    /// fields are zero, so only [`dream_session_skip`] may judge it.
+    pub(crate) fn of(session: &Session, processed_ms: Option<i64>) -> Self {
+        Self {
+            private: session.private,
+            archived: session.archived,
+            updated_ms: session.updated_ms,
+            processed_ms,
+            eligible_turns: 0,
+            excerpt_chars: 0,
+        }
+    }
+
+    /// The same session after its turns were read.
+    pub(crate) fn with_turns(self, eligible_turns: u32, excerpt_chars: usize) -> Self {
+        Self {
+            eligible_turns,
+            excerpt_chars,
+            ..self
+        }
+    }
+}
+
+/// The processed marker of one user's session (`meta`): the session's
+/// `updated_ms` when a pass last read it, so new turns make it eligible.
+fn dream_marker(username: &str, session_id: &str) -> String {
+    format!("memory.dream.{username}.{session_id}")
+}
+
+/// Is the trigger switched on at all? Nothing else is read while it is
+/// not, for either trigger.
+pub(crate) fn dream_config_off(dream: &MemoryDream, trigger: DreamTrigger) -> Option<DreamSkip> {
+    if !dream.enabled {
+        Some(DreamSkip::Disabled)
+    } else if trigger == DreamTrigger::Tick && !dream.auto {
+        Some(DreamSkip::AutoOff)
+    } else {
+        None
+    }
+}
+
+/// The session-level half of the eligibility rule: everything the session
+/// row and its marker decide. `None` when a turn may be read for a pass.
+pub(crate) fn dream_session_skip(
+    facts: &DreamFacts,
+    dream: &MemoryDream,
+    trigger: DreamTrigger,
+    now_ms: i64,
+) -> Option<DreamSkip> {
+    dream_config_off(dream, trigger)
+        .or_else(|| facts.private.then_some(DreamSkip::Private))
+        .or_else(|| facts.archived.then_some(DreamSkip::Archived))
+        .or_else(|| {
+            let idle_ms = (dream.idle_hours as i64).saturating_mul(3_600_000);
+            (facts.updated_ms > now_ms.saturating_sub(idle_ms)).then_some(DreamSkip::NotIdle)
+        })
+        .or_else(|| {
+            facts
+                .processed_ms
+                .filter(|done| *done >= facts.updated_ms)
+                .map(|_| DreamSkip::Processed)
+        })
+}
+
+/// The dream eligibility rule for one session at `now_ms`: `None` when a
+/// pass may read it. The session-level half runs first, then the turns.
+/// `/memory dream` and the automatic tick judge every session by this.
+pub(crate) fn dream_skip(
+    facts: &DreamFacts,
+    dream: &MemoryDream,
+    trigger: DreamTrigger,
+    now_ms: i64,
+) -> Option<DreamSkip> {
+    dream_session_skip(facts, dream, trigger, now_ms)
+        .or_else(|| (facts.eligible_turns < dream.min_turns).then_some(DreamSkip::FewTurns))
+        .or_else(|| (facts.excerpt_chars < DREAM_MIN_EXCERPT_CHARS).then_some(DreamSkip::TooShort))
 }
 
 fn dream_prompt(compiled: &str, excerpt: &str) -> String {
@@ -862,6 +1026,228 @@ mod consolidation_tests {
                 ),
                 "{bad}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod eligibility_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use ka_agent_core::config::MemoryDream;
+
+    use super::{
+        DREAM_MIN_EXCERPT_CHARS, DreamFacts, DreamSkip, DreamTrigger, dream_config_off,
+        dream_session_skip, dream_skip,
+    };
+
+    const HOUR: i64 = 3_600_000;
+    const NOW: i64 = 1_800_000_000_000;
+
+    /// Dream on and automatic, with the default idle window (3 h) and ten
+    /// turns needed.
+    fn dream() -> MemoryDream {
+        MemoryDream {
+            enabled: true,
+            auto: true,
+            ..MemoryDream::default()
+        }
+    }
+
+    /// A public session, idle for four hours, never dreamed, with twelve
+    /// turns of text in its excerpt.
+    fn facts() -> DreamFacts {
+        DreamFacts {
+            private: false,
+            archived: false,
+            updated_ms: NOW - 4 * HOUR,
+            processed_ms: None,
+            eligible_turns: 12,
+            excerpt_chars: 900,
+        }
+    }
+
+    #[test]
+    fn an_idle_public_session_with_enough_turns_is_eligible_for_either_trigger() {
+        for trigger in [DreamTrigger::Command, DreamTrigger::Tick] {
+            assert_eq!(dream_skip(&facts(), &dream(), trigger, NOW), None);
+        }
+        // Exactly `idle_hours` is idle enough; one millisecond less is not.
+        let facts = DreamFacts {
+            updated_ms: NOW - 3 * HOUR,
+            ..facts()
+        };
+        assert_eq!(dream_skip(&facts, &dream(), DreamTrigger::Tick, NOW), None);
+        let active = DreamFacts {
+            updated_ms: NOW - 3 * HOUR + 1,
+            ..facts
+        };
+        assert_eq!(
+            dream_skip(&active, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::NotIdle)
+        );
+        // A fresh session (idle 0 h) only needs `idle_hours = 0`.
+        let fresh = DreamFacts {
+            updated_ms: NOW,
+            ..active
+        };
+        let no_window = MemoryDream {
+            idle_hours: 0,
+            ..dream()
+        };
+        assert_eq!(
+            dream_skip(&fresh, &no_window, DreamTrigger::Tick, NOW),
+            None
+        );
+        assert_eq!(
+            dream_skip(&fresh, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::NotIdle)
+        );
+    }
+
+    #[test]
+    fn too_few_turns_or_too_little_text_is_not_eligible() {
+        let few = DreamFacts {
+            eligible_turns: 9,
+            ..facts()
+        };
+        assert_eq!(
+            dream_skip(&few, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::FewTurns)
+        );
+        let ten = DreamFacts {
+            eligible_turns: 10,
+            ..few
+        };
+        assert_eq!(dream_skip(&ten, &dream(), DreamTrigger::Tick, NOW), None);
+        // Ten one-word turns add up to less than there is to read.
+        let short = DreamFacts {
+            eligible_turns: 10,
+            excerpt_chars: DREAM_MIN_EXCERPT_CHARS - 1,
+            ..facts()
+        };
+        assert_eq!(
+            dream_skip(&short, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::TooShort)
+        );
+        let enough = DreamFacts {
+            excerpt_chars: DREAM_MIN_EXCERPT_CHARS,
+            ..short
+        };
+        assert_eq!(dream_skip(&enough, &dream(), DreamTrigger::Tick, NOW), None);
+    }
+
+    #[test]
+    fn private_and_archived_sessions_are_never_read() {
+        for (session, why) in [
+            (
+                DreamFacts {
+                    private: true,
+                    ..facts()
+                },
+                DreamSkip::Private,
+            ),
+            (
+                DreamFacts {
+                    archived: true,
+                    ..facts()
+                },
+                DreamSkip::Archived,
+            ),
+        ] {
+            for trigger in [DreamTrigger::Command, DreamTrigger::Tick] {
+                assert_eq!(dream_skip(&session, &dream(), trigger, NOW), Some(why));
+            }
+        }
+    }
+
+    #[test]
+    fn a_processed_session_waits_for_new_turns() {
+        let processed = DreamFacts {
+            processed_ms: Some(NOW - 4 * HOUR),
+            ..facts()
+        };
+        assert_eq!(
+            dream_skip(&processed, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::Processed)
+        );
+        // The marker predates the session's last change: new turns came in.
+        let changed = DreamFacts {
+            processed_ms: Some(NOW - 5 * HOUR),
+            ..processed
+        };
+        assert_eq!(
+            dream_skip(&changed, &dream(), DreamTrigger::Tick, NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn the_tick_needs_auto_and_the_command_does_not() {
+        let manual_only = MemoryDream {
+            auto: false,
+            ..dream()
+        };
+        assert_eq!(
+            dream_skip(&facts(), &manual_only, DreamTrigger::Tick, NOW),
+            Some(DreamSkip::AutoOff)
+        );
+        assert_eq!(
+            dream_config_off(&manual_only, DreamTrigger::Tick),
+            Some(DreamSkip::AutoOff)
+        );
+        for trigger in [DreamTrigger::Command, DreamTrigger::Tick] {
+            assert_eq!(dream_config_off(&dream(), trigger), None);
+        }
+        assert_eq!(
+            dream_skip(&facts(), &manual_only, DreamTrigger::Command, NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn a_disabled_dream_reads_nothing_for_either_trigger() {
+        let off = MemoryDream::default();
+        for trigger in [DreamTrigger::Command, DreamTrigger::Tick] {
+            assert_eq!(dream_config_off(&off, trigger), Some(DreamSkip::Disabled));
+            assert_eq!(
+                dream_skip(&facts(), &off, trigger, NOW),
+                Some(DreamSkip::Disabled)
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_half_decides_before_a_turn_is_read() {
+        // No turns read yet: the session half passes, the whole rule waits.
+        let unread = DreamFacts::of(&session(), None);
+        assert_eq!(
+            dream_session_skip(&unread, &dream(), DreamTrigger::Tick, NOW),
+            None
+        );
+        assert_eq!(
+            dream_skip(&unread, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::FewTurns)
+        );
+        // Every session-level reason is visible before the turns are.
+        let processed = DreamFacts::of(&session(), Some(NOW));
+        assert_eq!(
+            dream_session_skip(&processed, &dream(), DreamTrigger::Tick, NOW),
+            Some(DreamSkip::Processed)
+        );
+        assert_eq!(unread.with_turns(12, 900), facts());
+    }
+
+    fn session() -> ka_agent_core::Session {
+        ka_agent_core::Session {
+            private: false,
+            archived: false,
+            updated_ms: NOW - 4 * HOUR,
+            ..ka_agent_core::Session::new_for_user(
+                "/tmp/ws".into(),
+                "ana",
+                ka_agent_core::ADMIN_ROLE,
+            )
         }
     }
 }

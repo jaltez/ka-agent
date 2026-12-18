@@ -74,6 +74,20 @@ token_secret = "matrix.access_token"   # KA_AGENT_SECRET_MATRIX_ACCESS_TOKEN
   flight, settlement waits for that send's event id and edits the draft
   (never a second message); if the homeserver refuses the final edit, the
   full text is posted as its own message so the answer is not truncated.
+- **Voice out** (`voice.out`, default off): with `[voice]` configured, a
+  settled answer that is **one** final chunk is spoken instead of posted
+  as text — the provider, key, speech model, voice and plain-text input
+  are `telegram.md`'s (Voice out). The Opus bytes go through the file
+  path (`POST /_matrix/media/v3/upload`, `reply.ogg`, `audio/ogg`) and
+  are posted as `m.audio` (`body` and `filename` `reply.ogg`, `url`,
+  `info.size`, `info.mimetype`) in the room the text would land in; a
+  draft that streamed is redacted once the audio is up
+  (`PUT …/rooms/<id>/redact/<event>/<txn>`), so the answer is not
+  doubled. A draft whose first send is still in flight settles as text,
+  as without voice out. The same answers stay text as on Telegram (a
+  split answer, anything that is not a final chunk, any failure), with
+  the same one Notice per daemon run (`voice out unavailable: <reason> —
+  replying in text`).
 - **Room pinning**: the first send pins the turn to one room; its edits,
   final edit and typing stay there even if the operator writes from another
   linked room meanwhile.

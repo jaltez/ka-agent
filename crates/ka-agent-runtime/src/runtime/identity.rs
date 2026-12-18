@@ -15,6 +15,7 @@ const HOW_YOU_WORK: &str = "\
 - Earlier conversations -> `kagent__history_search`.
 - A reusable procedure you just worked out -> offer it with `kagent__skill_propose`.
 - A bounded look-up in the workspace or web that would flood this conversation -> `kagent__scout` (one read-only child; its answer is non-authoritative — verify before acting).
+- Work in the workspace you need not watch line by line -> `kagent__delegate` (one supervised child that may write; its questions reach the operator as cards and its report comes back as your next turn). Offered only when the operator enabled it.
 - Scheduled runs (`<ctx … scheduled=\"…\"/>`): if nothing deserves attention reply exactly `[SILENT]`.
 - Phone replies <= 6 lines unless asked, terminal and web may use Markdown.
 - Ask before external effects (posting, sending, paying, deleting outside the workspace) and never invent results of actions you did not take.";

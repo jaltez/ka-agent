@@ -180,6 +180,19 @@ impl Host {
         } else {
             None
         };
+        // WhatsApp (a linked-device wacli child): the surface joins the
+        // fan-out now; its loopback webhook ingress goes to the web server
+        // and the supervised sync child starts after the runtime exists.
+        let whatsapp = (opts.channels && cfg.whatsapp.enabled).then(|| {
+            let ingress = ka_agent_channels::whatsapp::WacliIngress::new();
+            let store_dir = ka_agent_channels::whatsapp::store_dir(&cfg, paths.root());
+            let surface = Arc::new(ka_agent_channels::WhatsappSurface::new(
+                &cfg.whatsapp.binary,
+                &store_dir,
+                Arc::clone(&ingress),
+            ));
+            (surface, ingress)
+        });
         // Surfaces fan out: the journal (daemon), the event bus (attached
         // terminals, the web chat, and the local chat's own reader), and
         // every enabled channel.
@@ -207,6 +220,7 @@ impl Host {
                     Some(Arc::clone(&store)),
                 ));
             s.set_streaming(cfg.telegram.stream);
+            s.set_voice_out();
             surfaces.push(s.clone());
             s
         });
@@ -225,6 +239,7 @@ impl Host {
                 initial_room,
             );
             surface.set_store(store.clone());
+            surface.set_voice_out();
             let s: Arc<ka_agent_channels::MatrixSurface> = Arc::new(surface);
             surfaces.push(s.clone());
             s
@@ -234,6 +249,9 @@ impl Host {
         }
         if let Some((_, parts)) = &discord_parts {
             surfaces.push(parts.surface());
+        }
+        if let Some((surface, _)) = &whatsapp {
+            surfaces.push(surface.clone());
         }
         // Operator hooks ride the fan-out (agent events only; engine
         // events were composed into the engine layer).
@@ -258,6 +276,9 @@ impl Host {
         )
         .map_err(|e| format!("ka-agent: runtime init failed: {e}"))?;
         runtime.set_config_path(config.to_path_buf());
+        if let Some((surface, _)) = &whatsapp {
+            surface.set_store(Arc::clone(&store));
+        }
         // Approval profile: reads, proposals and local writes never ask.
         // The app owns the tool registry, so it computes the exact names
         // (engine-visible `kagent__*` + granted web_search) once at start.
@@ -273,6 +294,13 @@ impl Host {
             }
             runtime.set_auto_allow(names);
         }
+        // `voice.out*` are live for the phone surfaces on every reload path,
+        // the config file watcher's included (ops.rs used to re-sync two of
+        // them by hand).
+        runtime.on_config_reload(Arc::new(|cfg| {
+            ka_agent_channels::voice::Out::global().sync_config(cfg.voice.as_ref());
+        }));
+
         // No-agent cron handlers (M11): the calendar digest runs without the
         // engine. Registered right after the runtime exists, before any tick.
         {
@@ -600,6 +628,41 @@ impl Host {
         } else {
             None
         };
+        // WhatsApp: the channel starts once the web port is known (wacli
+        // posts to it) and hands its ingress to the web server below.
+        let wacli_ingress = match (&whatsapp, web_port) {
+            (Some((surface, ingress)), Some(port)) => {
+                let wcfg = ka_agent_channels::WhatsappConfig::from_config(
+                    &cfg,
+                    paths.root(),
+                    Some(port),
+                    &cfg.web.bind,
+                );
+                let channel = ka_agent_channels::WhatsappChannel::new(
+                    wcfg,
+                    runtime.clone(),
+                    Arc::clone(&store),
+                    surface.clone(),
+                    ingress.clone(),
+                );
+                if opts.channels {
+                    println!(
+                        "whatsapp channel on the self-chat (wacli store {})",
+                        ka_agent_channels::whatsapp::store_dir(&cfg, paths.root()).display()
+                    );
+                }
+                use ka_agent_channels::Channel as _;
+                tasks.push(tokio::spawn(channel.run(shutdown_rx.clone())));
+                Some(ingress.clone())
+            }
+            _ => None,
+        };
+        if whatsapp.is_some() && web_port.is_none() {
+            runtime.note_channel_err(
+                "whatsapp",
+                "web panel off: the wacli webhook needs [web] enabled",
+            );
+        }
         if let Some(web_port) = web_port {
             let bind = cfg.web.bind.clone();
             let public_url = cfg.web.public_url.clone();
@@ -611,6 +674,10 @@ impl Host {
                 Arc::clone(&store),
                 Arc::clone(&bus),
             );
+            let web = match wacli_ingress {
+                Some(ingress) => web.with_wacli(ingress),
+                None => web,
+            };
             let web_rx = shutdown_rx.clone();
             let notice_bus = Arc::clone(&bus);
             tasks.push(tokio::spawn(async move {
@@ -635,7 +702,6 @@ impl Host {
                 println!("web UI http://{host}:{web_port} (open it with: ka-agent dashboard)");
             }
         }
-
         let ctx = ka_agent_channels::ops::OpCtx::new(
             runtime.clone(),
             Arc::clone(&store),

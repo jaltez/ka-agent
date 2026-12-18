@@ -22,9 +22,11 @@ pub mod slack;
 pub mod telegram;
 pub mod tools;
 pub mod voice;
+pub mod whatsapp;
 
 pub use channel::Channel;
 pub use commands::{cron_add, cron_list_text, fmt_interval, help_for, help_text};
 pub use matrix::{MatrixChannel, MatrixConfig, MatrixSurface};
 pub use multi::MultiSurface;
 pub use telegram::{TelegramChannel, TelegramConfig, TelegramSurface};
+pub use whatsapp::{WhatsappChannel, WhatsappConfig, WhatsappSurface};

@@ -478,7 +478,14 @@ async fn open_engine(
     //
     // The bridge only needs the data root: the tool calls themselves run
     // in the daemon, which reads secrets from its own store.
-    if let Ok(exe) = std::env::current_exe() {
+    //
+    // A daemon-run child (`KA_AGENT_NO_BRIDGE`: scout, dream, preflight,
+    // delegate) opens without it: its toolset never holds a bridge tool,
+    // and the bridge's handshake would queue behind the tool call that
+    // started the child.
+    if std::env::var_os("KA_AGENT_NO_BRIDGE").is_none()
+        && let Ok(exe) = std::env::current_exe()
+    {
         let mut mcp_env = std::collections::HashMap::new();
         let data_dir = std::env::var_os("KA_AGENT_DATA_DIR")
             .map(PathBuf::from)

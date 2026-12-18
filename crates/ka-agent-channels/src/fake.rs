@@ -499,6 +499,8 @@ struct MatrixState {
     uploads: Vec<(String, Vec<u8>)>,
     /// `PUT …/typing/{user}` bodies.
     typing: Vec<(String, Value)>,
+    /// `PUT …/redact/{event}/{txn}` calls: `(room, event id)`.
+    redactions: Vec<(String, String)>,
     next_event_id: u64,
     /// Pending invites `(room, sender)`, emitted under `rooms.invite`.
     invites: Vec<(String, String)>,
@@ -904,6 +906,15 @@ impl FakeHomeserver {
             .clone()
     }
 
+    /// Events redacted in order: `(room, event id)`.
+    pub fn redactions(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .redactions
+            .clone()
+    }
+
     /// Typing notifications: `(room, body)` in order.
     pub fn typing_events(&self) -> Vec<(String, Value)> {
         self.state
@@ -1025,6 +1036,12 @@ fn matrix_handle(
             });
             return (200, serde_json::json!({ "event_id": event_id }).to_string());
         }
+        if let Some((room, tail)) = rest.split_once("/redact/") {
+            let event_id = tail.split('/').next().unwrap_or("");
+            st.redactions
+                .push((percent_decode(room), percent_decode(event_id)));
+            return (200, serde_json::json!({}).to_string());
+        }
         if let Some(room) = rest.strip_suffix("/join") {
             st.joins.push(percent_decode(room));
             return (
@@ -1136,5 +1153,154 @@ impl FakeTranscriber {
     /// Requests received so far.
     pub fn requests(&self) -> Vec<TranscriptionRequest> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake speech API (`POST /audio/speech`): answers every request with the
+// configured audio and records what it was sent.
+// ---------------------------------------------------------------------------
+
+/// What the fake speech server received: the request head and its JSON
+/// body (`model`, `voice`, `input`, `response_format`).
+#[derive(Debug, Clone)]
+pub struct SpeechRequest {
+    pub head: String,
+    pub body: Value,
+}
+
+#[derive(Debug, Default)]
+struct SpeechState {
+    /// The audio served; empty is "the provider returned no audio".
+    body: Vec<u8>,
+    /// The status answered; anything outside 2xx is a refusal.
+    status: u16,
+    /// While set, every connection is closed without an answer, like a
+    /// server that is not running.
+    down: bool,
+    requests: Vec<SpeechRequest>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeSpeechServer {
+    state: Arc<Mutex<SpeechState>>,
+}
+
+impl FakeSpeechServer {
+    /// Serve `bytes` on an ephemeral port; returns the API base
+    /// (`http://127.0.0.1:<port>/v1`).
+    pub fn spawn(bytes: &[u8]) -> (Self, String) {
+        let state = Arc::new(Mutex::new(SpeechState {
+            body: bytes.to_vec(),
+            status: 200,
+            ..SpeechState::default()
+        }));
+        let server = Self {
+            state: Arc::clone(&state),
+        };
+        let Ok(std_listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            eprintln!("fake speech server: bind failed");
+            std::process::exit(1);
+        };
+        let addr = std_listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        tokio::spawn(async move {
+            let _ = std_listener.set_nonblocking(true);
+            let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                return;
+            };
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let (status, body, down) = {
+                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        (st.status, st.body.clone(), st.down)
+                    };
+                    // Down: the connection closes before any answer.
+                    if down {
+                        return;
+                    }
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut need: Option<usize> = None;
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if need.is_none()
+                            && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            need = Some(end + 4 + len);
+                        }
+                        if need.is_some_and(|n| buf.len() >= n) {
+                            break;
+                        }
+                    }
+                    let end = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .unwrap_or(buf.len());
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let body_json = serde_json::from_slice(buf.get(end + 4..).unwrap_or_default())
+                        .unwrap_or(Value::Null);
+                    state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .requests
+                        .push(SpeechRequest {
+                            head,
+                            body: body_json,
+                        });
+                    let reason = if status == 200 { "OK" } else { "Server Error" };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: audio/ogg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (server, format!("http://{addr}/v1"))
+    }
+
+    /// Drop every connection without an answer (`true`), or serve again.
+    pub fn set_down(&self, down: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).down = down;
+    }
+
+    /// The audio served from now on; empty is a provider that returns no
+    /// audio.
+    pub fn set_body(&self, bytes: &[u8]) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).body = bytes.to_vec();
+    }
+
+    /// The status answered from now on (200 serves the body).
+    pub fn set_status(&self, status: u16) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status = status;
+    }
+
+    /// Requests received so far.
+    pub fn requests(&self) -> Vec<SpeechRequest> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .clone()
     }
 }

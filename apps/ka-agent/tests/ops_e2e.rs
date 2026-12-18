@@ -87,7 +87,7 @@ fn doctor_reports_pin_contract_state_and_backup() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("ka 99cd108"), "pin line: {text}");
     assert!(
-        text.contains("contracts ") && text.contains("(14 documents)"),
+        text.contains("contracts ") && text.contains("(16 documents)"),
         "contract hash: {text}"
     );
     // A valid config without a model is the one hard failure.

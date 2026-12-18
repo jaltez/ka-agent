@@ -244,11 +244,14 @@ fn allow_mode_bash_never_asks_and_outputs() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// Criterion 2 — `mode = "allow"`: a write outside the workspace runs with no
-/// approval; a `deny` grant blocks bash with the grant named.
+/// Criterion 2 — `mode = "allow"` keeps the sandbox: a write outside the
+/// workspace gets no approval and does not land; `sandbox = "off"` is the
+/// switch that lets it land; a `deny` grant blocks bash with the grant
+/// named.
 #[test]
-fn allow_mode_outside_write_runs_and_deny_grant_blocks() {
-    // 2a: outside the workspace, no grant: runs, no approval.
+fn allow_mode_outside_write_stays_confined_and_deny_grant_blocks() {
+    // 2a: outside the workspace, no grant: no approval — and the sandbox
+    // keeps the write from landing.
     let root = temp_root("t2a");
     let target = root.join("outside-grants");
     let sc = scenario_file(
@@ -269,7 +272,35 @@ fn allow_mode_outside_write_runs_and_deny_grant_blocks() {
     chat.expect("done", Duration::from_secs(60));
     tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
     assert_eq!(tap.count_from("\"ev\":\"approval\"", from), 0);
-    assert!(target.exists(), "the sandbox-free write must land");
+    assert!(
+        !target.exists(),
+        "allow mode keeps the sandbox: an ungranted write outside the workspace must not land"
+    );
+    chat.send("/quit");
+    std::fs::remove_dir_all(&root).ok();
+
+    // 2a-off: `sandbox = "off"` is the explicit switch — the write lands.
+    let root = temp_root("t2a-off");
+    let target = root.join("outside-grants");
+    let sc = scenario_file(
+        &root,
+        "t2a-off.json",
+        &format!(
+            r#"{{ "steps": [
+                {{"call": {{"tool": "bash", "args": {{"command": "touch {}"}}}}}},
+                {{"text": "done"}}
+            ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }}"#,
+            target.display()
+        ),
+    );
+    let mut chat = spawn(&root, &sc, "allow", "sandbox = \"off\"\n");
+    let tap = Tap::connect(&root);
+    let from = tap.mark();
+    chat.send("go");
+    chat.expect("done", Duration::from_secs(60));
+    tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
+    assert_eq!(tap.count_from("\"ev\":\"approval\"", from), 0);
+    assert!(target.exists(), "sandbox = \"off\" runs the write");
     chat.send("/quit");
     std::fs::remove_dir_all(&root).ok();
 

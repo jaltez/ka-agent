@@ -1700,6 +1700,9 @@ pub fn status_view(ctx: &OpCtx) -> Result<StatusView, String> {
     if cfg.matrix.enabled {
         channels.push("matrix".to_string());
     }
+    if cfg.whatsapp.enabled {
+        channels.push("whatsapp".to_string());
+    }
     Ok(StatusView {
         report,
         username: ctx.actor.username.clone(),

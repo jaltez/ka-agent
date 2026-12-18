@@ -111,6 +111,18 @@ impl Runtime {
         // remember the file's current mtime: the hot-reload watcher must
         // not re-announce this swap (config set / IPC reload land here)
         self.remember_config_mtime();
+        // The host's hooks see every swap — the watcher's as much as a
+        // setter's — so nothing outside the runtime keeps a stale key.
+        let hooks: Vec<ConfigHookFn> = self
+            .sh
+            .config_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let applied = self.cfg();
+        for hook in hooks {
+            hook(applied.as_ref());
+        }
         if restart_worker || engine_changed {
             self.stop_idle_worker().await;
         }

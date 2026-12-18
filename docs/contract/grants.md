@@ -98,21 +98,37 @@ With `grants.advisory = true` (default), `/status` shows
 without changing access. `doctor` also lists
 `grants: N paths (…), install on/off`.
 
-### Why `mode = "allow"` composes no sandbox
+### `mode = "allow"` keeps the sandbox
 
-The pinned engine (ka rev f41ecf9, `crates/ka-engine/src/voice.rs`
-~3750-3790, the `Gate::Allow` arm of the bash gate) poses a "sandbox grant for `…`" ask even when the
+The pinned engine (ka `crates/ka-engine/src/voice.rs`, the `Gate::Allow`
+arm of the bash gate) poses a "sandbox grant for `…`" ask even when the
 permission gate already returned `Gate::Allow` — an exec call that
 computes sandbox grants (paths beyond the policy) asks regardless. So
-`mode = "allow"` (and `grants.full`) must keep the sandbox off
-entirely; with it on, bash would still raise approval cards outside
-the workspace. In `ask` mode the sandbox stays on: the operator's card
-covers both the command and its grants.
+`allow` used to compose no sandbox at all: bash ran with the operator's
+full reach, and a write outside the workspace happened with no grant.
+
+Now `allow` composes the sandbox exactly as `ask` does, and the runtime
+declines that grant-only ask the moment it arrives
+(`runtime/events.rs`, `InstantDenial::SandboxLocked`): no card, one
+Notice naming the `[[grants.path]]` entry that would allow the path, and
+the command runs confined — a write outside the workspace and its grants
+fails instead of happening unapproved. "Allow" means *stop asking me*,
+never *leave the sandbox*: the cards go, the grants stay the rule.
+`sandbox = "off"` and `grants.full` are the two switches that turn the
+sandbox off. In `ask` mode the operator's card covers both the command
+and its grants.
+
+The ask is the engine's, and it exists only for what the engine can read
+off a command: redirect targets, environment assignments, network for
+network tools. A write it cannot read off (a `touch <path>` argument) is
+refused by the sandbox itself, exactly as in `ask` mode, with no ask and
+no Notice.
 
 ### Enforcement points
 
-- Engine layer (`ka-agent-port/src/engine_layer.rs`): sandbox off in
-  allow/full, `allow_write` widening. No `[[rules]]` are composed for
+- Engine layer (`ka-agent-port/src/engine_layer.rs`): the sandbox in
+  every mode but `grants.full` (and `sandbox = "off"`), `allow_write`
+  widening. No `[[rules]]` are composed for
   grant dirs — the hook owns that.
 - `ka-agent __guard` (`apps/ka-agent/src/guard.rs`): the
   `pre_tool_use` hook for `bash|write|edit|read|grep`. Grant decisions

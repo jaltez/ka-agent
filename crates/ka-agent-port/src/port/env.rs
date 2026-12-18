@@ -44,6 +44,11 @@ pub struct WorkerEnv {
     /// the agent's, not the operator's, identity. `None` pins nothing
     /// (today's behavior).
     pub git: Option<(String, String)>,
+    /// Open without the `kagent` bridge (`KA_AGENT_NO_BRIDGE`): a
+    /// daemon-run child — scout, dream, preflight, delegate — never holds
+    /// a bridge tool, and the bridge's handshake would queue behind the
+    /// tool call that started the child.
+    pub no_bridge: bool,
 }
 
 /// What the `__guard` hook may pre-approve or deny beyond the protected
@@ -91,16 +96,27 @@ fn is_secret_name(name: &str) -> bool {
     SECRET_MARKERS.iter().any(|m| upper.contains(m))
 }
 
+/// Whether an ambient variable may reach a worker: nothing under the
+/// engine's own `KA_` namespace, nothing credential-shaped. ka-engine
+/// reads `KA_SAFEMODE`, `KA_TTY` and `KA_DEBUG_SETTLE` in-process — and
+/// safe mode also strips the guard hooks — so an inherited `KA_*` would
+/// move the worker's posture behind the daemon's back. Every `KA_*`
+/// variable a worker does see is one the daemon pins below (`KA_DATA_DIR`
+/// and the `KA_AGENT_*` guard and tool-context variables).
+fn is_inherited(name: &str) -> bool {
+    !name.starts_with("KA_") && !is_secret_name(name)
+}
+
 impl WorkerEnv {
     /// Prepare a worker [`Command`]'s environment: keep the ambient
     /// variables except credential-shaped ones (matched
-    /// case-insensitively on the name), then pin the five
-    /// isolation-critical variables. `XDG_CONFIG_HOME` is pinned because
-    /// ka's user config layer resolves through it, bypassing `HOME`
-    /// (validation finding F-2).
+    /// case-insensitively on the name) and the engine's own `KA_*`
+    /// controls, then pin the five isolation-critical variables.
+    /// `XDG_CONFIG_HOME` is pinned because ka's user config layer
+    /// resolves through it, bypassing `HOME` (validation finding F-2).
     pub fn sanitize(&self, cmd: &mut Command) {
         let keep: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-            .filter(|(name, _)| !name.to_str().is_some_and(is_secret_name))
+            .filter(|(name, _)| name.to_str().is_some_and(is_inherited))
             .collect();
         cmd.env_clear().envs(keep);
         cmd.env("HOME", &self.home)
@@ -131,6 +147,9 @@ impl WorkerEnv {
         // Always sent (all-false by default): the hook's parser treats
         // absence as all-false, so older daemons stay compatible.
         cmd.env("KA_AGENT_GUARD_GRANTS", self.guard_grants.to_env_json());
+        if self.no_bridge {
+            cmd.env("KA_AGENT_NO_BRIDGE", "1");
+        }
     }
 }
 
@@ -200,6 +219,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_engine_ka_namespace_is_never_inherited() {
+        // Read in-process by ka-engine; safe mode even strips the guard
+        // hooks. A worker gets only the KA_* the daemon pins itself.
+        for name in [
+            "KA_SAFEMODE",
+            "KA_TTY",
+            "KA_DEBUG_SETTLE",
+            "KA_MODEL",
+            "KA_MODE",
+            "KA_SESSION_PROFILE",
+            "KA_DATA_DIR",
+            "KA_AGENT_GUARD_GRANTS",
+        ] {
+            assert!(!is_inherited(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "TERM",
+            "CARGO_HOME",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert!(is_inherited(name), "{name}");
+        }
+        // `GIT_AUTHOR_NAME` carries the AUTH marker, so it was never
+        // inherited — the daemon pins the agent's git identity itself.
+        assert!(!is_inherited("GIT_AUTHOR_NAME"));
+        assert!(!is_inherited("ANTHROPIC_API_KEY"));
+    }
+
     #[tokio::test]
     async fn sanitize_pins_isolation_and_strips_credentials() {
         let root = std::env::temp_dir().join(format!("ka-port-sanitize-{}", std::process::id()));
@@ -216,6 +267,7 @@ mod tests {
             guard_read: Vec::new(),
             guard_grants: GuardGrants::default(),
             git: None,
+            no_bridge: false,
         };
         let mut cmd = Command::new("env");
         env.sanitize(&mut cmd);

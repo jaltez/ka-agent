@@ -117,6 +117,35 @@ a deployment with untrusted members, or a release build re-measured where
 both gates pass (the relative overhead grows in release, where the worker
 baseline is smaller, so this is not expected).
 
+## D11 gate — release re-measurement (2026-12-18)
+
+Re-measured on a release build (`cargo build --release -p ka-agent`:
+`opt-level = "z"`, fat LTO) through the production spawn path —
+`Runtime::worker_command`, so the profile is the one the key ships — with
+the harness kept as `runtime/sandbox_spike.rs`
+(`KA_SPIKE_BIN=<release binary> cargo test -p ka-agent-runtime --lib
+sandbox_spike -- --ignored --nocapture`). Same method as the spike above:
+N = 8 idle workers, `open` latency (process spawn + protocol `ready`) per
+worker, steady-state RSS of every worker tree 4 s after the last open,
+machine at rest.
+
+| Run | open min/med/max | steady RSS, 8 workers | per engine |
+| --- | --- | --- | --- |
+| release bare | 2 / 2 / 12 ms | 100.0 MiB | 12.5 MiB |
+| release bwrap | 7 / 7 / 8 ms | 126.4 MiB | 15.8 MiB (+3.3 MiB: the bwrap supervisors) |
+
+Startup **3.5×** (gate ≤ 2×) and memory **+26 %** (gate ≤ +10 %): both
+gates fail again, as expected — the absolute cost is about what the debug
+spike measured (5 ms and 3 MiB per worker) while the worker's own baseline
+shrinks from 28.5 MiB to 12.5 MiB, so the ratios grow.
+
+Decision: `runtime.sandbox_engine` **stays `false`**. The measurement does
+change who can opt in: **`runtime.sandbox_members`** (new, default
+`false`) wraps the workers of non-admin users alone — a team sharing a
+host gets the isolation where it matters and pays the measured cost only
+for those workers. Revisit trigger unchanged: untrusted members, or a
+build that passes both gates.
+
 ## Consequences
 
 - Two users' turns run in parallel; the pilot's exit test asserts two

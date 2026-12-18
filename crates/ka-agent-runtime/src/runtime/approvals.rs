@@ -6,10 +6,29 @@
 // a permission ask, the one kind a grant may answer. Any other ask (the
 // engine's continue/stop session guards, a checkpoint confirmation, an MCP
 // elicitation) is answered once, by its own options.
+use super::delegate;
 use super::events::rt_maybe_idle;
 use super::*;
 use ka_agent_core::approval::{NOT_A_PERMISSION_ASK, is_permission_ask};
 use ka_agent_core::{ApprovalDecision, ApprovalId, ApprovalKind, ApprovalStatus, Principal};
+
+/// The engine ask behind pending approval `id`, when its worker still
+/// waits for an answer: a delegate child's (`runtime/delegate.rs`: the
+/// registry, answered through the child's own port) or the session's own
+/// worker's. The two halves every settle needs — the ask id and the port.
+pub(super) fn ask_target(
+    sh: &Shared,
+    st: &UserHandle,
+    id: &ApprovalId,
+) -> Option<(String, Arc<PortSession>)> {
+    if let Some(ask) = delegate::registered_ask(sh, id) {
+        return Some((ask.ask_id, ask.port));
+    }
+    let g = st.lock();
+    let live = g.live.as_ref()?;
+    let ask = live.pending_asks.get(id)?;
+    Some((ask.clone(), Arc::clone(&live.port)))
+}
 
 /// The identity of a gated call for "allow for this session": the exact
 /// question and detail the operator saw.
@@ -43,12 +62,15 @@ pub(super) async fn answer_ask(
     }
 }
 
-/// The engine ask a settle answers: its id and its own options — the two
-/// halves `answer` needs to send the right index.
-#[derive(Clone, Copy)]
+/// The engine ask a settle answers: its id, its own options and the worker
+/// that posed it — what `answer` needs to send the right index through the
+/// right port — and the turn it belongs to (a checkpoint row's when no
+/// card exists).
 pub(super) struct PendingAsk<'a> {
     pub(super) id: &'a str,
     pub(super) options: &'a [String],
+    pub(super) port: &'a Arc<PortSession>,
+    pub(super) turn: TurnId,
 }
 
 impl Runtime {
@@ -134,14 +156,7 @@ impl Runtime {
         if let Err(reason) = self.reauthorize(&row) {
             let asking = row.username.clone().unwrap_or_else(|| who.username.clone());
             if let Some(st) = self.user_handle(&asking)
-                && let Some((ask_id, port)) = {
-                    let g = st.lock();
-                    g.live.as_ref().and_then(|l| {
-                        l.pending_asks
-                            .get(&id)
-                            .map(|a| (a.clone(), Arc::clone(&l.port)))
-                    })
-                }
+                && let Some((ask_id, port)) = ask_target(&self.sh, &st, &id)
             {
                 answer_ask(&port, ask_id, ApprovalDecision::Deny, ask_options(&row))
                     .await
@@ -157,6 +172,7 @@ impl Runtime {
                         .map_err(|t| illegal_session(from, t))
                         .ok();
                 }
+                delegate::forget_ask(&self.sh, &id, true);
             }
             self.sh
                 .store
@@ -186,21 +202,15 @@ impl Runtime {
                 "denied: {reason} — the approval no longer applies"
             )));
         }
-        // The ask lives in the asking user's live worker.
+        // The ask lives in the asking user's live worker — or in a delegate
+        // child of that user's session, behind the registry.
         let asking = row.username.clone().unwrap_or_else(|| who.username.clone());
         let st = match self.user_handle(&asking) {
             Some(st) => st,
             None => return Err(Error::UnknownApproval(approval_id.to_string())),
         };
-        let (ask_id, port) = {
-            let g = st.lock();
-            let Some(live) = g.live.as_ref() else {
-                return Err(Error::UnknownApproval(approval_id.to_string()));
-            };
-            let Some(ask_id) = live.pending_asks.get(&id).cloned() else {
-                return Err(Error::UnknownApproval(approval_id.to_string()));
-            };
-            (ask_id, Arc::clone(&live.port))
+        let Some((ask_id, port)) = ask_target(&self.sh, &st, &id) else {
+            return Err(Error::UnknownApproval(approval_id.to_string()));
         };
         // Deny-on-expiry is an invariant, not a schedule: a decision that
         // arrives between the TTL and the next sweep must not allow the ask.
@@ -236,6 +246,8 @@ impl Runtime {
                     .transition(SessionStatus::Running)
                     .map_err(|t| illegal_session(from, t))?;
             }
+            drop(g);
+            delegate::forget_ask(&self.sh, &id, true);
             return Ok(());
         }
         // The one Allow settle site: every allow-class path — an operator
@@ -257,6 +269,8 @@ impl Runtime {
             PendingAsk {
                 id: ask_id.as_str(),
                 options,
+                port: &port,
+                turn: row.turn.clone(),
             },
             &label,
             source,
@@ -283,23 +297,17 @@ impl Runtime {
         let approval_id = approval
             .map(|(row, _)| row.id.to_string())
             .unwrap_or_else(|| ask.id.to_string());
-        let port = st.lock().live.as_ref().map(|l| Arc::clone(&l.port));
-        let Some(port) = port else {
-            return Err(Error::UnknownApproval(approval_id));
-        };
         // B1: the checkpoint net — snapshot the workspace before the
         // write this Allow releases. The engine is blocked on the ask,
         // so the workspace is quiescent and the snapshot cannot race
         // it. A failed snapshot never vetoes the write.
         {
-            let (session, turn) = {
-                let g = st.lock();
-                let turn = approval
-                    .map(|(row, _)| row.turn.clone())
-                    .or_else(|| g.live.as_ref().and_then(|l| l.current_turn.clone()))
-                    .unwrap_or_else(TurnId::generate);
-                (g.session.clone(), turn)
-            };
+            // A delegate's row carries the child's turn id, under the
+            // parent's session.
+            let session = st.lock().session.clone();
+            let turn = approval
+                .map(|(row, _)| row.turn.clone())
+                .unwrap_or_else(|| ask.turn.clone());
             self.checkpoint_before_allow(who, &session, &turn, approval.map(|(row, _)| row));
         }
         // Everything settles BEFORE the engine is released: `port.answer`
@@ -339,8 +347,9 @@ impl Runtime {
                     .map_err(|t| illegal_session(from, t))?;
             }
         }
+        delegate::forget_ask(&self.sh, &id, false);
         answer_ask(
-            &port,
+            ask.port,
             ask.id.to_string(),
             ApprovalDecision::Allow,
             ask.options,
@@ -368,6 +377,8 @@ impl Runtime {
             question, detail, ..
         } = &approval.kind
         {
+            // The engine's question, never a delegate's card prefix over it.
+            let question = delegate::engine_question(question);
             if !is_permission_ask(ask_options(&approval)) {
                 return Err(Error::Refused(NOT_A_PERMISSION_ASK.into()));
             }
@@ -415,6 +426,9 @@ impl Runtime {
         else {
             return Err(Error::Refused("only engine asks can become rules".into()));
         };
+        // The engine's question: a rule keys on the ask, never on the
+        // delegate child whose card carried it.
+        let question = delegate::engine_question(question);
         // A rule is a grant: it answers permission asks only.
         if !is_permission_ask(ask_options(&row)) {
             return Err(Error::Refused(NOT_A_PERMISSION_ASK.into()));
@@ -468,6 +482,10 @@ impl Runtime {
     /// The engine's last (tool, argument summary) call on the asking
     /// user's live worker — the shape ladder's input.
     fn ask_last_call(&self, approval: &Approval) -> Option<(String, String)> {
+        // A delegate's ask carries the call its own child made.
+        if let Some(ask) = delegate::registered_ask(&self.sh, &approval.id) {
+            return ask.last_call;
+        }
         let asking = approval
             .username
             .clone()
@@ -558,6 +576,9 @@ impl Runtime {
     /// and audited (fail closed).
     pub async fn expire_approvals(&self) -> Result<Vec<ApprovalId>, Error> {
         let expired = self.sh.store.expire_pending(ka_agent_core::now_ms())?;
+        // A delegate child's asks wait outside the `users` map, on the
+        // child's own port (`runtime/delegate.rs`).
+        self.expire_delegate_asks(&expired).await?;
         if expired.is_empty() {
             return Ok(expired);
         }

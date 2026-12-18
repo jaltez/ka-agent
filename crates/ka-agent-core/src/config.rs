@@ -334,6 +334,39 @@ impl Telegram {
     }
 }
 
+/// WhatsApp over wacli (`[whatsapp]`): the daemon runs one
+/// `wacli sync --follow` child per install — a linked WhatsApp Web
+/// device, i.e. the operator's own account — and receives the self-chat
+/// ("message yourself") through a loopback webhook. Self-chat only: every
+/// other chat is the operator's human correspondence and is never
+/// answered (`docs/contract/whatsapp.md`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct WhatsappSettings {
+    /// Start the channel at all (`ka-agent pair whatsapp` links the
+    /// device first).
+    pub enabled: bool,
+    /// The wacli binary: a name on PATH or an absolute path (tests point
+    /// it at a fake).
+    pub binary: String,
+    /// wacli's store directory (linked-device session, message store,
+    /// send socket). Unset: `<data>/whatsapp`.
+    pub store: Option<String>,
+    /// Let wacli download inbound media into its store.
+    pub download_media: bool,
+}
+
+impl Default for WhatsappSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: "wacli".to_string(),
+            store: None,
+            download_media: false,
+        }
+    }
+}
+
 /// The Slack workspace app (`[slack]`): one app install serves the whole
 /// workspace, so the daemon must be the single process answering it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -603,10 +636,47 @@ pub struct Voice {
     /// Transcription model; a sensible default per provider.
     #[serde(default)]
     pub model: Option<String>,
+    /// Reply as voice notes too (`/audio/speech` on the same provider
+    /// base): the settled answer goes out as audio on the channels that
+    /// can carry it, as text where they cannot. Off: text only.
+    #[serde(default)]
+    pub out: bool,
+    /// Speech model for voice-out; a sensible default per provider,
+    /// required for a local server.
+    #[serde(default)]
+    pub out_model: Option<String>,
+    /// The voice the speech model speaks with; a sensible default per
+    /// provider, required for a local server.
+    #[serde(default)]
+    pub out_voice: Option<String>,
 }
 
 impl Voice {
     pub const PROVIDERS: &'static [&'static str] = &["openai", "groq", "local"];
+
+    /// Speech model for voice-out: the configured one, else the
+    /// provider's (`None` for a local server that was given none).
+    pub fn out_model(&self) -> Option<String> {
+        self.out_model
+            .clone()
+            .or_else(|| match self.provider.as_str() {
+                "openai" => Some("tts-1".into()),
+                "groq" => Some("playai-tts".into()),
+                _ => None,
+            })
+    }
+
+    /// Voice for voice-out: the configured one, else the provider's
+    /// (`None` for a local server that was given none).
+    pub fn out_voice(&self) -> Option<String> {
+        self.out_voice
+            .clone()
+            .or_else(|| match self.provider.as_str() {
+                "openai" => Some("alloy".into()),
+                "groq" => Some("Celeste-PlayAI".into()),
+                _ => None,
+            })
+    }
 
     /// API base without the trailing `/audio/transcriptions`.
     pub fn base(&self) -> String {
@@ -682,8 +752,14 @@ pub struct RuntimeSettings {
     pub max_workers: usize,
     /// Wrap each worker in the engine bubblewrap profile (mount + PID
     /// namespace, shared network). Off by default: the P0 spike measured
-    /// 2.7x startup and +12% memory (ADR-0003).
+    /// 2.7x startup and +12% memory (ADR-0003), and a release build
+    /// 3.5x and +26 %.
     pub sandbox_engine: bool,
+    /// Also wrap the workers of every non-admin user while
+    /// `sandbox_engine` is off — the team case: members share a host with
+    /// the operator and with each other, so they get the sandbox at its
+    /// measured cost and the operator's own workers do not.
+    pub sandbox_members: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -691,6 +767,7 @@ impl Default for RuntimeSettings {
         Self {
             max_workers: 8,
             sandbox_engine: false,
+            sandbox_members: false,
         }
     }
 }
@@ -825,11 +902,15 @@ impl Default for MemoryRerank {
 }
 
 /// Background memory extraction (`[memory.dream]`). Off by default; the
-/// `/memory dream` command runs one pass when enabled.
+/// `/memory dream` command runs one pass when enabled, and `auto` lets the
+/// scheduler run one by itself on a session that has gone idle.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct MemoryDream {
     pub enabled: bool,
+    /// Run the pass without a command once a session has been idle for
+    /// `idle_hours` (the maintenance tick checks; needs `enabled`).
+    pub auto: bool,
     /// A session must be idle this long before it is eligible.
     pub idle_hours: u64,
     /// Eligible turns a session needs before extraction runs.
@@ -844,6 +925,7 @@ impl Default for MemoryDream {
     fn default() -> Self {
         Self {
             enabled: false,
+            auto: false,
             idle_hours: 3,
             min_turns: 10,
             max_candidates: 5,
@@ -924,6 +1006,38 @@ impl Default for Scout {
             max_concurrent: 2,
             timeout_secs: 90,
             max_summary_chars: 6000,
+        }
+    }
+}
+
+/// Supervised delegate children (`[delegate]`): one child per
+/// `kagent__delegate` call that may write, inside the session's own
+/// posture — its asks are the session's cards, its approved writes
+/// checkpoint, its spend is the user's. Off by default like the scout.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Delegate {
+    /// Offer `kagent__delegate` to the model at all.
+    pub enabled: bool,
+    /// Delegates allowed to run at once across the daemon; past it a
+    /// start answers busy.
+    pub max_concurrent: u32,
+    /// Per-child deadline in seconds, approval cards included — a
+    /// delegate outlives its tool call, so the `__mcp` relay's read
+    /// timeout does not bound it.
+    pub timeout_secs: u64,
+    /// Cap on the report a finished delegate feeds back into the session
+    /// (chars).
+    pub max_report_chars: usize,
+}
+
+impl Default for Delegate {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_concurrent: 1,
+            timeout_secs: 900,
+            max_report_chars: 6000,
         }
     }
 }
@@ -1045,6 +1159,12 @@ pub struct DaemonConfig {
     /// Read-only research children (`[scout]`).
     #[serde(default)]
     pub scout: Scout,
+    /// Supervised write-capable delegate children (`[delegate]`).
+    #[serde(default)]
+    pub delegate: Delegate,
+    /// WhatsApp over a linked-device wacli child (`[whatsapp]`).
+    #[serde(default)]
+    pub whatsapp: WhatsappSettings,
     /// Idle recaps (`[recap]`).
     #[serde(default)]
     pub recap: Recap,
@@ -1093,6 +1213,8 @@ impl Default for DaemonConfig {
             memory: Memory::default(),
             checkpoint: Checkpoint::default(),
             scout: Scout::default(),
+            delegate: Delegate::default(),
+            whatsapp: WhatsappSettings::default(),
             recap: Recap::default(),
         }
     }

@@ -105,6 +105,39 @@
       },
       "type": "object"
     },
+    "Delegate": {
+      "additionalProperties": false,
+      "description": "Supervised delegate children (`[delegate]`): one child per\n`kagent__delegate` call that may write, inside the session's own\nposture — its asks are the session's cards, its approved writes\ncheckpoint, its spend is the user's. Off by default like the scout.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Offer `kagent__delegate` to the model at all.",
+          "type": "boolean"
+        },
+        "max_concurrent": {
+          "default": 1,
+          "description": "Delegates allowed to run at once across the daemon; past it a\nstart answers busy.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_report_chars": {
+          "default": 6000,
+          "description": "Cap on the report a finished delegate feeds back into the session\n(chars).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout_secs": {
+          "default": 900,
+          "description": "Per-child deadline in seconds, approval cards included — a\ndelegate outlives its tool call, so the `__mcp` relay's read\ntimeout does not bound it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "DiscordSettings": {
       "additionalProperties": false,
       "description": "The Discord bot (`[discord]`): gateway WebSocket, guild allowlist.",
@@ -379,6 +412,7 @@
         "dream": {
           "$ref": "#/$defs/MemoryDream",
           "default": {
+            "auto": false,
             "enabled": false,
             "idle_hours": 3,
             "max_candidates": 5,
@@ -432,8 +466,13 @@
     },
     "MemoryDream": {
       "additionalProperties": false,
-      "description": "Background memory extraction (`[memory.dream]`). Off by default; the\n`/memory dream` command runs one pass when enabled.",
+      "description": "Background memory extraction (`[memory.dream]`). Off by default; the\n`/memory dream` command runs one pass when enabled, and `auto` lets the\nscheduler run one by itself on a session that has gone idle.",
       "properties": {
+        "auto": {
+          "default": false,
+          "description": "Run the pass without a command once a session has been idle for\n`idle_hours` (the maintenance tick checks; needs `enabled`).",
+          "type": "boolean"
+        },
         "enabled": {
           "default": false,
           "type": "boolean"
@@ -740,7 +779,12 @@
         },
         "sandbox_engine": {
           "default": false,
-          "description": "Wrap each worker in the engine bubblewrap profile (mount + PID\nnamespace, shared network). Off by default: the P0 spike measured\n2.7x startup and +12% memory (ADR-0003).",
+          "description": "Wrap each worker in the engine bubblewrap profile (mount + PID\nnamespace, shared network). Off by default: the P0 spike measured\n2.7x startup and +12% memory (ADR-0003), and a release build\n3.5x and +26 %.",
+          "type": "boolean"
+        },
+        "sandbox_members": {
+          "default": false,
+          "description": "Also wrap the workers of every non-admin user while\n`sandbox_engine` is off — the team case: members share a host with\nthe operator and with each other, so they get the sandbox at its\nmeasured cost and the operator's own workers do not.",
           "type": "boolean"
         }
       },
@@ -946,6 +990,27 @@
             "null"
           ]
         },
+        "out": {
+          "default": false,
+          "description": "Reply as voice notes too (`/audio/speech` on the same provider\nbase): the settled answer goes out as audio on the channels that\ncan carry it, as text where they cannot. Off: text only.",
+          "type": "boolean"
+        },
+        "out_model": {
+          "default": null,
+          "description": "Speech model for voice-out; a sensible default per provider,\nrequired for a local server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "out_voice": {
+          "default": null,
+          "description": "The voice the speech model speaks with; a sensible default per\nprovider, required for a local server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "provider": {
           "description": "`openai` | `groq` | `local`.",
           "type": "string"
@@ -980,6 +1045,36 @@
         "public_url": {
           "default": null,
           "description": "Public base URL printed in login/pairing links\n(e.g. `https://agent.example.com`). `None` = the local URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WhatsappSettings": {
+      "additionalProperties": false,
+      "description": "WhatsApp over wacli (`[whatsapp]`): the daemon runs one\n`wacli sync --follow` child per install — a linked WhatsApp Web\ndevice, i.e. the operator's own account — and receives the self-chat\n(\"message yourself\") through a loopback webhook. Self-chat only: every\nother chat is the operator's human correspondence and is never\nanswered (`docs/contract/whatsapp.md`).",
+      "properties": {
+        "binary": {
+          "default": "wacli",
+          "description": "The wacli binary: a name on PATH or an absolute path (tests point\nit at a fake).",
+          "type": "string"
+        },
+        "download_media": {
+          "default": false,
+          "description": "Let wacli download inbound media into its store.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Start the channel at all (`ka-agent pair whatsapp` links the\ndevice first).",
+          "type": "boolean"
+        },
+        "store": {
+          "default": null,
+          "description": "wacli's store directory (linked-device session, message store,\nsend socket). Unset: `<data>/whatsapp`.",
           "type": [
             "string",
             "null"
@@ -1084,6 +1179,16 @@
       },
       "description": "Shadow-git checkpoints (`[checkpoint]`)."
     },
+    "delegate": {
+      "$ref": "#/$defs/Delegate",
+      "default": {
+        "enabled": false,
+        "max_concurrent": 1,
+        "max_report_chars": 6000,
+        "timeout_secs": 900
+      },
+      "description": "Supervised write-capable delegate children (`[delegate]`)."
+    },
     "discord": {
       "$ref": "#/$defs/DiscordSettings",
       "default": {
@@ -1179,6 +1284,7 @@
       "$ref": "#/$defs/Memory",
       "default": {
         "dream": {
+          "auto": false,
           "enabled": false,
           "idle_hours": 3,
           "max_candidates": 5,
@@ -1255,7 +1361,8 @@
       "$ref": "#/$defs/RuntimeSettings",
       "default": {
         "max_workers": 8,
-        "sandbox_engine": false
+        "sandbox_engine": false,
+        "sandbox_members": false
       },
       "description": "Engine supervision (`[runtime]`): worker pool size and the engine\nsandbox."
     },
@@ -1357,6 +1464,16 @@
         "port": 8480,
         "public_url": null
       }
+    },
+    "whatsapp": {
+      "$ref": "#/$defs/WhatsappSettings",
+      "default": {
+        "binary": "wacli",
+        "download_media": false,
+        "enabled": false,
+        "store": null
+      },
+      "description": "WhatsApp over a linked-device wacli child (`[whatsapp]`)."
     },
     "worker_idle_timeout_secs": {
       "default": 900,

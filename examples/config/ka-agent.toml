@@ -124,6 +124,24 @@ enabled = false
 # | local (an OpenAI-compatible Whisper server; set base_url).
 # [voice]
 # provider = "groq"
+# out = false                     # also speak replies (/voice out on): Telegram voice notes, Matrix audio
+# out_model = "playai-tts"        # speech model; default per provider, required for a local server
+# out_voice = "Celeste-PlayAI"    # the voice it speaks with; default per provider, required for a local server
+
+# Supervised delegate children: the model hands a bounded task to a second
+# engine inside the same session's posture — its asks are your approval
+# cards, its report comes back as the next turn. Off by default.
+# [delegate]
+# enabled = false
+# max_concurrent = 1
+# timeout_secs = 900
+# max_report_chars = 6000
+
+# WhatsApp as a linked device of your own account through wacli (pair with:
+# ka-agent pair whatsapp). Self-chat only; needs the web panel on.
+# [whatsapp]
+# enabled = false
+# binary = "wacli"
 
 # Web search for the engine's `web_search` tool (`ka-agent setup search`).
 # The key lives in the engine .env tier: `ka-agent key set TAVILY_API_KEY`
