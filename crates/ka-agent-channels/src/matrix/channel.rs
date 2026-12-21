@@ -205,9 +205,13 @@ impl MatrixChannel {
             Outcome::NotACommand => {
                 let source = format!("matrix:{sender}");
                 let who = self.who_for(&source);
-                let (body, refs) =
-                    crate::refs::expand(&self.store, &self.runtime.workspace_for(&who), &who, body)
-                        .await;
+                let (body, refs) = crate::refs::expand(
+                    &self.store,
+                    &self.runtime.file_scope_for(&who),
+                    &who,
+                    body,
+                )
+                .await;
                 crate::refs::stage_sources(&self.store, &source, &refs);
                 if let Err(e) = self.runtime.handle_message(&body, &source).await {
                     eprintln!("matrix: handle_message: {e}");

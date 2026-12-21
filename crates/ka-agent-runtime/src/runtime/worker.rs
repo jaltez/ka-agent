@@ -179,6 +179,29 @@ impl Runtime {
         Ok(())
     }
 
+    /// The profile's path grants; a role sees only its own
+    /// (`[[role.grants.path]]`): the deny dirs first, then the allow dirs.
+    pub(super) fn path_grants(
+        spec: Option<&ka_agent_core::config::RoleSpec>,
+        cfg: &DaemonConfig,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let grants = match spec {
+            None => &cfg.grants.path,
+            Some(spec) => &spec.grants.path,
+        };
+        let of = |access: ka_agent_core::config::Access| {
+            grants
+                .iter()
+                .filter(|g| g.access == access)
+                .map(|g| g.dir.clone())
+                .collect()
+        };
+        (
+            of(ka_agent_core::config::Access::Deny),
+            of(ka_agent_core::config::Access::Allow),
+        )
+    }
+
     /// Everything a worker spawn needs, computed under short locks: the
     /// isolation environment, the permission mode, the engine layer and the
     /// strand to attach to. `Err` is operator-facing (a refused spec). A
@@ -246,39 +269,10 @@ impl Runtime {
             };
             // Grants: the profile's for admin; a user sees ONLY their role's
             // [[role.grants.path]].
-            let (install, full, deny, allow) = match &spec {
-                None => (
-                    cfg.grants.install || cfg.grants.full,
-                    cfg.grants.full,
-                    cfg.grants
-                        .path
-                        .iter()
-                        .filter(|g| g.access == ka_agent_core::config::Access::Deny)
-                        .map(|g| g.dir.clone())
-                        .collect(),
-                    cfg.grants
-                        .path
-                        .iter()
-                        .filter(|g| g.access == ka_agent_core::config::Access::Allow)
-                        .map(|g| g.dir.clone())
-                        .collect(),
-                ),
-                Some(spec) => (
-                    false,
-                    false,
-                    spec.grants
-                        .path
-                        .iter()
-                        .filter(|g| g.access == ka_agent_core::config::Access::Deny)
-                        .map(|g| g.dir.clone())
-                        .collect(),
-                    spec.grants
-                        .path
-                        .iter()
-                        .filter(|g| g.access == ka_agent_core::config::Access::Allow)
-                        .map(|g| g.dir.clone())
-                        .collect(),
-                ),
+            let (deny, allow) = Self::path_grants(spec.as_ref(), cfg);
+            let (install, full) = match &spec {
+                None => (cfg.grants.install || cfg.grants.full, cfg.grants.full),
+                Some(_) => (false, false),
             };
             let env = WorkerEnv {
                 home,

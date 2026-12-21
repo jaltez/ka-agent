@@ -13,6 +13,7 @@ pub mod config;
 pub mod config_file;
 pub mod config_keys;
 pub mod contract;
+pub mod fs;
 pub mod ids;
 pub mod labels;
 pub mod layout;
@@ -40,6 +41,7 @@ pub use config::{
 pub use contract::{
     SplitContract, TaskContract, contract_from_flags, reply_with_contract, split_contract_argv,
 };
+pub use fs::FileScope;
 pub use ids::{ApprovalId, IntentId, MemoryId, QueueId, RuleId, RunId, SessionId, TaskId, TurnId};
 pub use outbox::{OutboxChunk, OutboxStatus, truncate_at_char};
 pub use principal::Principal;

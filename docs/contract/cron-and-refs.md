@@ -182,6 +182,20 @@ Failures are visible markers (`[ref @x: not found]`,
 expansion budget: 24 000 chars, then `… [refs truncated]`. Words like
 `bob@example.com` are not references (only a leading `@` counts).
 
+`@<path>` reads inside what the caller may read, as `__guard` holds the
+engine's `read`: ka-agent's own files (the secret store, the admin token,
+the engine `.env`, every other profile's secrets) are never expanded by
+anyone — nor the pseudo-filesystems (`/proc/self/environ` is the
+daemon's environment) nor the backups, which copy the secrets; a role
+references only its workspace and its `[[role.grants.path]]` allows; a
+deny grant holds. The path is resolved first, so a `..` or a symlink out
+of bounds lands where it really points, and a directory listing leaves
+out what the caller may not read.
+A refusal is the same marker whether or not the file exists:
+`[ref @x: outside your granted paths]` for a role, `[ref @x: not
+allowed — inside <dir>]` for the operator; the journal gets one line
+(`refs: @x refused for <user>: …`).
+
 `@turn:` and `@session:` honor `rbac.md`'s History row: a non-admin caller
 only ever resolves ids of their own partition — another user's turn or
 session renders the same `[ref …: not found]` marker as a missing one (no

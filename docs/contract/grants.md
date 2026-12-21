@@ -61,11 +61,19 @@ access = "allow"    # allow | ask | deny ("always" still reads as allow)
   behaves identically. The operator's own engine-layer `[[rules]]`
   pass through untouched.
 - `ask`: the engine's normal ask flow decides (identical to no entry).
-- `deny`: blocked in every mode, for bash (path-shaped tokens,
-  redirects and `path=` values) and the file tools (`write`/`edit`
-  always; `read`/`grep` too). The error names the entry:
+- `deny`: blocked in every mode, for bash and the file tools
+  (`write`/`edit` always; `read`/`grep` too). In bash the guard reads
+  every path a command names — path-shaped words, redirect targets, the
+  values of directory flags (`git -C`, `tar -C`, `cp -t`), assigned
+  values and bare names with a directory in them — each spelled against
+  the directory in effect where it appears: a `cd` earlier in the command
+  is followed (behind reserved words, assignments and leading redirects; a
+  subshell's stays its own) and a `cd` into the entry is refused by
+  itself. A heredoc's body is not read. The error names the entry:
   `denied by grant for <dir> — remove or change the [[grants.path]]
-  entry to allow it`.
+  entry to allow it`. The scan is lexical: a path a program derives
+  without naming it, or a bare name that is a directory (`rm -rf secret`),
+  is the sandbox's business, not the hook's.
 
 ### Install gate
 

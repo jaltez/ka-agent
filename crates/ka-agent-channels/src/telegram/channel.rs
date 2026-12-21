@@ -674,9 +674,13 @@ impl TelegramChannel {
                 }
                 let who = self.who(uid);
                 let source = format!("telegram:{uid}");
-                let (text, refs) =
-                    crate::refs::expand(&self.store, &self.runtime.workspace_for(&who), &who, text)
-                        .await;
+                let (text, refs) = crate::refs::expand(
+                    &self.store,
+                    &self.runtime.file_scope_for(&who),
+                    &who,
+                    text,
+                )
+                .await;
                 crate::refs::stage_sources(&self.store, &source, &refs);
                 if let Err(e) = self.runtime.handle_message(&text, &source).await {
                     eprintln!("telegram: handle_message: {e}");
@@ -1679,7 +1683,7 @@ async fn submit_caption_turn(
                 .principal_for_source(&source)
                 .unwrap_or_else(ka_agent_core::Principal::operator);
             let (text, refs) =
-                crate::refs::expand(store, &runtime.workspace_for(&who), &who, &text).await;
+                crate::refs::expand(store, &runtime.file_scope_for(&who), &who, &text).await;
             crate::refs::stage_sources(store, &source, &refs);
             if let Err(e) = runtime.handle_message(&text, &source).await {
                 eprintln!("telegram: handle_message: {e}");

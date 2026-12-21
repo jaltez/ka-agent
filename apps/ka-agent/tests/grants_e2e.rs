@@ -335,6 +335,60 @@ fn allow_mode_outside_write_stays_confined_and_deny_grant_blocks() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Criterion 2c — a deny dir inside the workspace holds for the paths a
+/// command spells relatively: a redirect target, a name after a `cd`, a
+/// bare name with a directory in it. The same names outside it still land.
+#[test]
+fn deny_grant_inside_the_workspace_holds_for_relative_paths() {
+    let root = temp_root("t2c");
+    let sc = scenario_file(
+        &root,
+        "t2c.json",
+        r#"{"steps": [
+            {"call": {"tool": "bash", "args": {"command": "echo no > secret/y.txt"}}},
+            {"call": {"tool": "bash", "args": {"command": "cd secret && echo no > w.txt"}}},
+            {"call": {"tool": "bash", "args": {"command": "cd secret && touch q.txt"}}},
+            {"call": {"tool": "bash", "args": {"command": "touch secret/t.txt"}}},
+            {"call": {"tool": "bash", "args": {"command": "echo yes > fine.txt && cd src && echo yes > ok.txt"}}},
+            {"text": "done"}
+        ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }"#,
+    );
+    let extra = format!(
+        "[[grants.path]]\ndir = {:?}\naccess = \"deny\"\n",
+        root.join("ws").join("secret").display().to_string()
+    );
+    let mut chat = spawn(&root, &sc, "allow", &extra);
+    std::fs::create_dir_all(root.join("ws/secret")).unwrap();
+    std::fs::create_dir_all(root.join("ws/src")).unwrap();
+    let tap = Tap::connect(&root);
+    let from = tap.mark();
+    chat.send("go");
+    chat.expect("done", Duration::from_secs(60));
+    tap.expect_from("denied by grant", from, Duration::from_secs(60));
+    tap.expect_from("changes into it", from, Duration::from_secs(60));
+    let denied = tap.count_from("denied by grant", from);
+    assert!(
+        denied >= 4,
+        "four of the five commands are denied; the stream shows {denied}"
+    );
+    let secret: Vec<_> = std::fs::read_dir(root.join("ws/secret"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(secret.is_empty(), "the deny grant must hold: {secret:?}");
+    assert!(
+        root.join("ws/fine.txt").exists(),
+        "a write outside the deny dir lands"
+    );
+    assert!(
+        root.join("ws/src/ok.txt").exists(),
+        "a relative write after a `cd` outside the deny dir lands"
+    );
+    chat.send("/quit");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Criterion 3 — ask mode keeps today's approval for a probe at the data root;
 /// allow mode blocks the same probe as ka-agent's own files.
 #[test]

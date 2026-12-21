@@ -761,6 +761,30 @@ impl Runtime {
         self.workspace_for_user(&who.username, &who.role)
     }
 
+    /// Where `@path` references of one identity may read (`refs::expand`):
+    /// the workspace, the roots a role is confined to (its workspace and its
+    /// `[[role.grants.path]]` allows) and the files no reference touches —
+    /// the `__guard` read list and the deny grants. The operator is confined
+    /// by nothing but that list.
+    pub fn file_scope_for(&self, who: &ka_agent_core::Principal) -> ka_agent_core::FileScope {
+        let cfg = self.cfg();
+        let spec = (who.role != ka_agent_core::ADMIN_ROLE).then(|| self.effective_role(&who.role));
+        let (deny, allow) = Self::path_grants(spec.as_ref(), &cfg);
+        let workspace = self.workspace_for(who);
+        let roots = spec.map(|_| {
+            let mut roots = vec![workspace.clone()];
+            roots.extend(allow);
+            roots
+        });
+        let mut denied = self.guard_read_paths(&who.username, &who.role);
+        denied.extend(deny);
+        ka_agent_core::FileScope {
+            workspace,
+            roots,
+            denied,
+        }
+    }
+
     /// Now, in the operator's zone (configured, else the system zone).
     pub fn now_zoned(&self) -> jiff::Zoned {
         jiff::Timestamp::now().to_zoned(self.cfg().time_zone())
@@ -1259,8 +1283,10 @@ impl Runtime {
     }
 
     /// Files the engine may never read: the secret store, the admin token,
-    /// the engine `.env`, every other profile's secrets and (for a role)
-    /// the profile's own memory, notes, strands and store.
+    /// the engine `.env` and the backups (which hold copies of all three),
+    /// the same of every other profile, and (for a role) the profile's own
+    /// memory, notes, strands and store. `@path` references are held to
+    /// this list too (`file_scope_for`).
     fn guard_read_paths(&self, username: &str, role: &str) -> Vec<std::path::PathBuf> {
         let root = self.sh.paths.root();
         let base = ka_agent_core::layout::base_dir();
@@ -1268,6 +1294,8 @@ impl Runtime {
             root.join("secrets"),
             root.join("admin.token"),
             self.sh.paths.engine_home().join(".config/ka/.env"),
+            // complete backups hold copies of all of the above
+            root.join("backups"),
         ];
         // Every other user's root, and the pre-users role trees.
         let own = self.sh.paths.user_root(username);
@@ -1294,9 +1322,10 @@ impl Runtime {
         }
         if let Ok(entries) = std::fs::read_dir(base.join("profiles")) {
             for e in entries.flatten() {
-                let secrets = e.path().join("secrets");
                 if e.path() != root {
-                    out.push(secrets);
+                    out.push(e.path().join("secrets"));
+                    out.push(e.path().join("admin.token"));
+                    out.push(e.path().join("engine-home/.config/ka/.env"));
                 }
             }
         }

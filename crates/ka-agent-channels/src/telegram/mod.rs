@@ -15,6 +15,7 @@ pub(crate) use client::TelegramClient;
 pub use client::telegram_get_me;
 pub use surface::TelegramSurface;
 
+use std::error::Error as _;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -51,8 +52,39 @@ pub(crate) enum ChannelError {
         /// `parameters.retry_after` (seconds) on a 429 answer.
         retry_after: Option<i64>,
     },
+    /// A transport failure. The request URL is `/bot<token>/<method>`, and
+    /// this error reaches the journal, `status` and a doctor bundle: it is
+    /// built masked ([`TelegramClient::http`]), never through `?`.
     #[error("telegram http: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(HttpError),
+}
+
+/// A `reqwest::Error` as text — its own message, then each cause — with
+/// the bot token masked wherever it appears.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HttpError(String);
+
+impl HttpError {
+    fn new(source: reqwest::Error, token: &str) -> Self {
+        let mut text = source.to_string();
+        let mut cause = source.source();
+        while let Some(c) = cause {
+            text.push_str(": ");
+            text.push_str(&c.to_string());
+            cause = c.source();
+        }
+        Self(if token.is_empty() {
+            text
+        } else {
+            text.replace(token, "<redacted>")
+        })
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl ChannelError {

@@ -12,10 +12,17 @@
 //! only ever expands their own partition's ids; anything else renders the
 //! same `not found` marker (no existence leak).
 //!
+//! `@<path>` reads inside what the caller may read (`FileScope`, from the
+//! runtime): ka-agent's own files are never expanded by anyone, and a role
+//! references only its workspace and its grants — the marker is the same
+//! whether or not the file exists, so a refusal reveals nothing.
+//!
 //! Failed references render as visible `[ref …]` markers — never a silent
 //! drop. Total expansion budget: 24 000 chars.
 
 use std::path::Path;
+
+use ka_agent_core::FileScope;
 
 use ka_agent_store::Store;
 
@@ -32,13 +39,14 @@ const DIR_MAX_DEPTH: usize = 2;
 /// share-time check). The store owns the type: it stages and records it.
 pub use ka_agent_store::StagedSource as RefSource;
 
-/// Expand every `@reference` in `text` for the acting principal. Text without
-/// references is returned unchanged. The returned sources are the ones that
+/// Expand every `@reference` in `text` for the acting principal, within the
+/// files that identity may read (`scope`). Text without references is
+/// returned unchanged. The returned sources are the ones that
 /// actually fed the text (`@kb:` always; `@file` only when the file was
 /// readable) — the runtime records them as `turn_sources`.
 pub async fn expand(
     store: &Store,
-    workspace: &Path,
+    scope: &FileScope,
     who: &ka_agent_core::Principal,
     text: &str,
 ) -> (String, Vec<RefSource>) {
@@ -52,7 +60,7 @@ pub async fn expand(
     for ch in text.chars() {
         if ch.is_whitespace() {
             if !word.is_empty() {
-                let (expanded, source) = expand_word(store, workspace, who, &word).await;
+                let (expanded, source) = expand_word(store, scope, who, &word).await;
                 any = any || expanded != word;
                 if let Some(s) = source
                     && !sources.contains(&s)
@@ -68,7 +76,7 @@ pub async fn expand(
         }
     }
     if !word.is_empty() {
-        let (expanded, source) = expand_word(store, workspace, who, &word).await;
+        let (expanded, source) = expand_word(store, scope, who, &word).await;
         any = any || expanded != word;
         if let Some(s) = source
             && !sources.contains(&s)
@@ -90,25 +98,12 @@ pub async fn expand(
     (out, sources)
 }
 
-/// Expand one reference word for the operator (CLI/terminal/API callers that
-/// have no per-user principal).
-pub async fn expand_operator(store: &Store, workspace: &Path, text: &str) -> String {
-    expand(
-        store,
-        workspace,
-        &ka_agent_core::Principal::operator(),
-        text,
-    )
-    .await
-    .0
-}
-
 /// Expand one whitespace-delimited word, if it is a reference token. The
 /// second value is the provenance record when the reference actually fed the
 /// text.
 async fn expand_word(
     store: &Store,
-    workspace: &Path,
+    scope: &FileScope,
     who: &ka_agent_core::Principal,
     word: &str,
 ) -> (String, Option<RefSource>) {
@@ -131,7 +126,7 @@ async fn expand_word(
         return kb_ref(store, who, rest, word);
     }
     if let Some(path) = word.strip_prefix('@') {
-        let expanded = path_ref(workspace, path, word);
+        let expanded = path_ref(scope, who, path, word);
         let source = (!expanded.starts_with("[ref ")).then(|| RefSource {
             kind: "file".into(),
             reference: path.to_string(),
@@ -142,14 +137,19 @@ async fn expand_word(
     (word.to_string(), None)
 }
 
-/// `@<path>`: file content or a shallow directory listing.
-fn path_ref(workspace: &Path, rel: &str, token: &str) -> String {
-    let base = ka_agent_core::expand_home(rel);
-    let path = if base.is_absolute() {
-        base
-    } else {
-        workspace.join(base)
-    };
+/// `@<path>`: file content or a shallow directory listing, inside what the
+/// caller may read. A path outside that is refused before anything is read.
+fn path_ref(scope: &FileScope, who: &ka_agent_core::Principal, rel: &str, token: &str) -> String {
+    let path = scope.landing(rel);
+    if let Some(why) = scope.refusal(&path) {
+        // the record of a reference stopped at the boundary: who tried, and
+        // where the reference really landed
+        eprintln!("refs: @{rel} refused for {}: {why}", who.username);
+        if who.is_admin() {
+            return format!("[ref {token}: not allowed — {why}]");
+        }
+        return format!("[ref {token}: outside your granted paths]");
+    }
     if path.is_file() {
         match read_bounded(&path) {
             Ok(content) => {
@@ -167,7 +167,7 @@ fn path_ref(workspace: &Path, rel: &str, token: &str) -> String {
     } else if path.is_dir() {
         let mut lines = Vec::new();
         let mut count = 0usize;
-        list_dir(&path, "", 1, &mut count, &mut lines);
+        list_dir(scope, &path, "", 1, &mut count, &mut lines);
         let mut body = lines.join("\n");
         if count >= DIR_MAX_ENTRIES {
             body.push_str("\n… (more entries omitted)");
@@ -192,8 +192,17 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Shallow listing: depth-bounded, entry-capped, directories get `/`.
-fn list_dir(dir: &Path, prefix: &str, depth: usize, count: &mut usize, out: &mut Vec<String>) {
+/// Shallow listing: depth-bounded, entry-capped, directories get `/`. An
+/// entry the caller may not read is not listed: not its name, not what it
+/// holds.
+fn list_dir(
+    scope: &FileScope,
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    count: &mut usize,
+    out: &mut Vec<String>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -207,11 +216,18 @@ fn list_dir(dir: &Path, prefix: &str, depth: usize, count: &mut usize, out: &mut
         let Some(name) = name.to_str() else {
             continue;
         };
+        if scope
+            .refusal(&ka_agent_core::fs::resolve(&entry.path()))
+            .is_some()
+        {
+            continue;
+        }
         let is_dir = entry.path().is_dir();
         out.push(format!("{prefix}{name}{}", if is_dir { "/" } else { "" }));
         *count += 1;
         if is_dir && depth < DIR_MAX_DEPTH {
             list_dir(
+                scope,
                 &entry.path(),
                 &format!("{prefix}{name}/"),
                 depth + 1,
@@ -437,7 +453,7 @@ mod tests {
         let store = store_at(&root.join("data"));
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             "resume @nota.md please",
         )
@@ -458,7 +474,7 @@ mod tests {
         let store = store_at(&root.join("data"));
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             "look @proj",
         )
@@ -480,7 +496,7 @@ mod tests {
         let store = store_at(&root.join("data"));
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             "check @noexiste.md now",
         )
@@ -519,7 +535,7 @@ mod tests {
         let prefix = ka_agent_core::ids::short_id(turn.id.as_str());
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             &format!("@turn:{prefix}"),
         )
@@ -539,9 +555,14 @@ mod tests {
         let store = store_at(&root.join("data"));
         let text = "plain text\nsecond line, mail me at bob@example.com ok";
         assert_eq!(
-            expand(&store, &ws, &ka_agent_core::Principal::operator(), text)
-                .await
-                .0,
+            expand(
+                &store,
+                &ka_agent_core::FileScope::workspace_only(&ws),
+                &ka_agent_core::Principal::operator(),
+                text
+            )
+            .await
+            .0,
             text
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -558,7 +579,7 @@ mod tests {
         let store = store_at(&root.join("data"));
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             "@huge.txt",
         )
@@ -581,7 +602,7 @@ mod tests {
         let store = store_at(&root.join("data"));
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             "@f0.txt @f1.txt @f2.txt",
         )
@@ -610,14 +631,19 @@ mod tests {
         // bob (non-admin) sees the same marker as a missing turn: no
         // existence leak, no content.
         let bob = ka_agent_core::Principal::new("bob", "member");
-        let out = expand(&store, &ws, &bob, &format!("@turn:{prefix}"))
-            .await
-            .0;
+        let out = expand(
+            &store,
+            &ka_agent_core::FileScope::workspace_only(&ws),
+            &bob,
+            &format!("@turn:{prefix}"),
+        )
+        .await
+        .0;
         assert_eq!(out, format!("[ref @turn:{prefix}: not found]"));
         // the operator's history view keeps seeing everything.
         let admin = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             &format!("@turn:{prefix}"),
         )
@@ -658,7 +684,7 @@ mod tests {
         let prefix = ka_agent_core::ids::short_id(session.id.as_str());
         let out = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             &format!("@session:{prefix}"),
         )
@@ -682,17 +708,153 @@ mod tests {
         store.insert_session(&session).unwrap();
         let prefix = ka_agent_core::ids::short_id(session.id.as_str()).to_string();
         let bob = ka_agent_core::Principal::new("bob", "member");
-        let out = expand(&store, &ws, &bob, &format!("@s:{prefix}")).await.0;
+        let out = expand(
+            &store,
+            &ka_agent_core::FileScope::workspace_only(&ws),
+            &bob,
+            &format!("@s:{prefix}"),
+        )
+        .await
+        .0;
         assert_eq!(out, format!("[ref @s:{prefix}: not found]"));
         let admin = expand(
             &store,
-            &ws,
+            &ka_agent_core::FileScope::workspace_only(&ws),
             &ka_agent_core::Principal::operator(),
             &format!("@s:{prefix}"),
         )
         .await
         .0;
         assert!(admin.contains(&format!("--- @s:{prefix} ---")), "{admin}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ka_agents_own_files_are_never_referenced() {
+        let root = temp_root("own-files");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let secrets = root.join("data/secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("decoy.token"), "123:AAH-DECOY\n").unwrap();
+        let store = store_at(&root.join("data"));
+        let operator = ka_agent_core::Principal::operator();
+        // the daemon's read list and a deny grant inside the workspace
+        let mut denied = vec![ka_agent_core::fs::resolve(&secrets)];
+        let deny_dir = ws.join("secret");
+        std::fs::create_dir_all(&deny_dir).unwrap();
+        std::fs::write(deny_dir.join("plan.txt"), "DENIED-PLAN\n").unwrap();
+        denied.push(ka_agent_core::fs::resolve(&deny_dir));
+        let scope = ka_agent_core::FileScope {
+            denied,
+            ..ka_agent_core::FileScope::workspace_only(&ws)
+        };
+        // by its path, by a `..` walk, through a symlink from the workspace
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secrets, ws.join("link")).unwrap();
+        let spellings = [
+            "secret/plan.txt",
+            "../data/secrets/decoy.token",
+            "link/decoy.token",
+        ];
+        for spelled in spellings {
+            let (out, sources) = expand(
+                &store,
+                &scope,
+                &operator,
+                &format!("@{spelled} what is this?"),
+            )
+            .await;
+            let hit = if spelled.starts_with("secret") {
+                &deny_dir
+            } else {
+                &secrets
+            };
+            assert!(
+                out.contains(&format!(
+                    "[ref @{spelled}: not allowed — inside {}]",
+                    ka_agent_core::fs::resolve(hit).display()
+                )),
+                "{out}"
+            );
+            assert!(
+                !out.contains("AAH-DECOY") && !out.contains("DENIED-PLAN"),
+                "{out}"
+            );
+            assert!(sources.is_empty(), "{sources:?}");
+        }
+        // an absolute spelling of the same protected dir, and a file under
+        // it that does not exist: refused all the same, nothing is probed
+        let (out, _) = expand(
+            &store,
+            &scope,
+            &operator,
+            &format!("@{}/no-such-file", secrets.display()),
+        )
+        .await;
+        assert!(
+            out.starts_with("[ref @") && out.contains(": not allowed — inside "),
+            "{out}"
+        );
+        // a listing of the workspace shows neither the denied dir nor its files
+        std::fs::write(ws.join("nota.md"), "VISIBLE\n").unwrap();
+        let (out, _) = expand(&store, &scope, &operator, "@.").await;
+        assert!(out.contains("nota.md"), "{out}");
+        assert!(!out.contains("secret"), "a denied dir is not listed: {out}");
+        assert!(!out.contains("plan.txt"), "{out}");
+        // a `..` back out of the denied dir reads what it lands on
+        let out = expand(&store, &scope, &operator, "@secret/../nota.md")
+            .await
+            .0;
+        assert!(out.contains("--- @secret/../nota.md ---\nVISIBLE"), "{out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_role_references_only_its_workspace_and_grants() {
+        let root = temp_root("role-scope");
+        let ws = root.join("users/member/workspace");
+        let granted = root.join("granted");
+        let operator_ws = root.join("operator");
+        for dir in [&ws, &granted, &operator_ws] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("notes.md"), "MINE\n").unwrap();
+        std::fs::write(granted.join("r.txt"), "GRANTED\n").unwrap();
+        std::fs::write(operator_ws.join("secret.md"), "TOP-SECRET-OPERATOR-BYTES").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&operator_ws, ws.join("escape")).unwrap();
+        let store = store_at(&root.join("data"));
+        let scope = ka_agent_core::FileScope {
+            roots: Some(vec![ws.clone(), granted.clone()]),
+            ..ka_agent_core::FileScope::workspace_only(ws.clone())
+        };
+        let member = ka_agent_core::Principal::new("member", "member");
+        let (text, sources) = expand(
+            &store,
+            &scope,
+            &member,
+            "@notes.md @../../../granted/r.txt @../../../operator/secret.md @escape/secret.md @/etc/shadow @missing.txt",
+        )
+        .await;
+        assert!(text.contains("MINE") && text.contains("GRANTED"), "{text}");
+        assert!(
+            !text.contains("TOP-SECRET") && !text.contains("root:"),
+            "{text}"
+        );
+        // outside reads as the same marker, whether the file exists or not
+        for spelled in [
+            "../../../operator/secret.md",
+            "escape/secret.md",
+            "/etc/shadow",
+        ] {
+            assert!(
+                text.contains(&format!("[ref @{spelled}: outside your granted paths]")),
+                "{text}"
+            );
+        }
+        assert!(text.contains("[ref @missing.txt: not found]"), "{text}");
+        assert_eq!(sources.len(), 2, "one provenance row per file read");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

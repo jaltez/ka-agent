@@ -599,7 +599,7 @@ async fn line(ctx: &OpCtx, source: &str, text: &str) -> Line {
         Outcome::NotACommand => {
             let (text, refs) = refs::expand(
                 &ctx.store,
-                &ctx.runtime.workspace_for(&ctx.actor),
+                &ctx.runtime.file_scope_for(&ctx.actor),
                 &ctx.actor,
                 text,
             )

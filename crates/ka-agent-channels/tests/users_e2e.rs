@@ -360,7 +360,80 @@ async fn member_file_refs_cannot_reach_the_operator_workspace() {
         "{}",
         turn.inbound_text
     );
+    // Spelled absolutely, through a symlink, or at a system file: the
+    // member's reach is their own workspace — and the marker is the same
+    // whether or not the file exists.
+    std::fs::create_dir_all(stack.root.join("users/member/workspace")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        stack.root.join("workspace/secret.md"),
+        stack.root.join("users/member/workspace/escape.md"),
+    )
+    .unwrap();
+    let outside = "@../../../workspace/secret.md @escape.md @/etc/hostname @/no/such/file";
+    stack
+        .server
+        .push_text_message(2, 700, 77, &format!("and now {outside}"));
+    let inbound = inbound_with(&stack, "member", "and now").await;
+    assert!(!inbound.contains("TOP-SECRET-OPERATOR-BYTES"), "{inbound}");
+    for spelled in [
+        "@../../../workspace/secret.md",
+        "@escape.md",
+        "@/etc/hostname",
+        "@/no/such/file",
+    ] {
+        assert!(
+            inbound.contains(&format!("[ref {spelled}: outside your granted paths]")),
+            "{inbound}"
+        );
+    }
+    // The operator reads wherever, except ka-agent's own files.
+    let secrets = stack.root.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(secrets.join("decoy.token"), "OPERATOR-TOKEN-DECOY").unwrap();
+    let asked = format!(
+        "@{}/secrets/decoy.token and @secret.md what are these?",
+        stack.root.display()
+    );
+    stack.server.push_text_message(3, 900, 42, &asked);
+    let inbound = inbound_with(&stack, ka_agent_core::OPERATOR_USER, "what are these").await;
+    assert!(!inbound.contains("OPERATOR-TOKEN-DECOY"), "{inbound}");
+    assert!(
+        inbound.contains(&format!(
+            "[ref @{}/secrets/decoy.token: not allowed — inside {}]",
+            stack.root.display(),
+            ka_agent_core::fs::resolve(&stack.root.join("secrets")).display()
+        )),
+        "{inbound}"
+    );
+    assert!(inbound.contains("TOP-SECRET-OPERATOR-BYTES"), "{inbound}");
     stop(&mut stack).await;
+}
+
+/// The inbound text of `user`'s latest turn once it contains `needle`.
+async fn inbound_with(stack: &Stack, user: &str, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let session = stack
+            .store
+            .latest_session_for_user(user)
+            .unwrap()
+            .expect("the user has a session");
+        if let Some(turn) = stack
+            .store
+            .latest_turns_for_session(&session.id, 1, 0)
+            .unwrap()
+            .pop()
+            && turn.inbound_text.contains(needle)
+        {
+            return turn.inbound_text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no turn of {user} containing {needle:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Memory proposals land in the proposing user's root, never the operator's.

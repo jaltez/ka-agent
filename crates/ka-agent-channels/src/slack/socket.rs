@@ -180,7 +180,7 @@ impl SlackChannel {
         }
         let (text, refs) = crate::refs::expand(
             &self.store,
-            &self.runtime.workspace_for(&principal),
+            &self.runtime.file_scope_for(&principal),
             &principal,
             &text,
         )

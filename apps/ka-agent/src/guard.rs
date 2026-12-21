@@ -5,12 +5,24 @@
 //! (`~`, `.`, `..`, symlinks) and refuses when it lands inside a
 //! protected list.
 //!
+//! A bash command names its paths as words: every path-shaped one, every
+//! redirect target, every value of a directory flag and every bare name
+//! with a directory in it, each spelled against the directory in effect
+//! where it appears — a `cd` earlier in the command is followed (see
+//! [`bash_paths`]), so `cd secret && echo x > out.txt` is checked as
+//! `<cwd>/secret/out.txt`, and a `cd` into a denied directory is refused by
+//! itself. The scan is lexical and best-effort: a path a program derives
+//! without naming it, or a bare name that is a directory (`rm -rf secret`),
+//! is not seen. The sandbox is the hard boundary, this hook the guard in
+//! front of it.
+//!
 //! Contract (ka engine hooks): the tool call arrives as JSON on stdin
 //! `{"tool","arguments","cwd"}`; exit 2 blocks the call and stderr is the
 //! reason the model sees. Any other exit allows it.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use ka_agent_core::fs::{inside, lexical, resolve};
 use serde_json::Value;
 
 /// Protected lists, from the worker env (set by the daemon).
@@ -18,60 +30,6 @@ fn protected(var: &str) -> Vec<PathBuf> {
     std::env::var_os(var)
         .map(|joined| std::env::split_paths(&joined).collect())
         .unwrap_or_default()
-}
-
-/// Lexical normalization: resolve `.`/`..` without touching the disk.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// The real path: canonicalize the nearest existing ancestor and re-append
-/// the rest, so a symlinked directory cannot smuggle a protected path.
-fn resolve(path: &Path) -> PathBuf {
-    let lexical = lexical(path);
-    let mut probe = lexical.clone();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    while !probe.exists() {
-        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
-            break;
-        };
-        rest.push(name);
-        if !probe.pop() {
-            break;
-        }
-    }
-    let mut base = std::fs::canonicalize(&probe).unwrap_or(probe);
-    for name in rest.into_iter().rev() {
-        base.push(name);
-    }
-    base
-}
-
-/// Is `path` equal to or beneath any protected entry?
-fn inside(path: &Path, list: &[PathBuf]) -> Option<PathBuf> {
-    // Both sides go through `resolve`: a candidate built from a symlinked
-    // spelling of the same directory (macOS `/var` → `/private/var`) must
-    // match the resolved root, or the guard stops protecting its files.
-    let path = resolve(path);
-    for entry in list {
-        let entry = resolve(entry);
-        if path == entry || path.starts_with(&entry) {
-            return Some(entry);
-        }
-    }
-    None
 }
 
 /// The path argument of a file tool (`grep`, `glob` and `code_map` may
@@ -197,35 +155,422 @@ fn path_shaped(word: &str) -> bool {
         || word.starts_with("../")
 }
 
-/// Path-shaped tokens of a bash command, conservatively tokenized on
-/// whitespace: words that look like paths, `>`/`>>`/`2>` redirect
-/// targets (glued or separate), and `path=` argument values. Trailing
-/// shell punctuation is dropped so `touch /a/b;` still yields `/a/b`.
-fn bash_path_tokens(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for word in command.split_whitespace() {
-        let word = unquote(word);
-        // redirect targets, glued (">file", "2>>file") or separate ("> file")
-        let word = word
-            .strip_prefix("2>>")
-            .or_else(|| word.strip_prefix("2>"))
-            .or_else(|| word.strip_prefix("1>>"))
-            .or_else(|| word.strip_prefix("1>"))
-            .or_else(|| word.strip_prefix("&>>"))
-            .or_else(|| word.strip_prefix("&>"))
-            .or_else(|| word.strip_prefix(">>"))
-            .or_else(|| word.strip_prefix('>'))
-            .unwrap_or(word);
-        if word == ">" || word == ">>" {
-            continue; // the target is its own word
+/// True when a word is read as a path: path-shaped, or a bare relative
+/// name with a directory in it. A here-string carries text, whatever it
+/// looks like.
+fn names_a_path(word: &str) -> bool {
+    !word.starts_with("<<<") && (path_shaped(word) || nested(word))
+}
+
+/// True when a bare relative word names a path: a first component followed
+/// by more (`secret/plan.txt`, `src/`). Flags, URLs (`:`), assignments,
+/// globs and expansions are not.
+fn nested(word: &str) -> bool {
+    match word.split_once('/') {
+        Some((head, _)) => {
+            !head.is_empty()
+                && !head.starts_with(['-', '$'])
+                && !word.contains([':', '@', '=', '*', '?', '{', '('])
         }
-        let value = word.strip_prefix("path=").unwrap_or(word);
-        let trimmed = value.trim_end_matches([';', ',', '&', '|']);
-        if path_shaped(trimmed) {
-            out.push(trimmed.to_string());
+        None => false,
+    }
+}
+
+/// Split a command into words the way the shell sees structure: whitespace
+/// separates (a newline ends a command, like `;`), quotes group and are
+/// dropped, and operators outside quotes (`&&`, `||`, `;`, `|`, `&`, `>`,
+/// `>>`, `(`, `)`) stand as words of their own. Nothing is expanded: `$X`
+/// and backticks stay literal; a backtick substitution groups like a
+/// subshell. A heredoc's body is data, not command: the lines between
+/// `<<EOF` and `EOF` yield no word.
+fn shell_words(command: &str) -> Vec<String> {
+    /// Cut the pending word; one that opens a heredoc (`<<EOF`, `<<-EOF`)
+    /// queues its delimiter (and whether `<<-` strips leading tabs).
+    fn cut(word: &mut String, words: &mut Vec<String>, heredocs: &mut Vec<(String, bool)>) {
+        if word.is_empty() {
+            return;
+        }
+        let word = std::mem::take(word);
+        if let Some(op) = word.strip_prefix("<<")
+            && !word.starts_with("<<<")
+        {
+            let (strip_tabs, delimiter) = match op.strip_prefix('-') {
+                Some(delimiter) => (true, delimiter),
+                None => (false, op),
+            };
+            if !delimiter.is_empty() {
+                heredocs.push((delimiter.to_string(), strip_tabs));
+            }
+        }
+        words.push(word);
+    }
+    let mut words = Vec::new();
+    let mut word = String::new();
+    // The heredocs opened on the line being read; their bodies follow its newline.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let mut rest = command.chars().peekable();
+    while let Some(c) = rest.next() {
+        match c {
+            // the quotes are dropped; what they grouped is one word
+            '\'' if !word.ends_with('$') => {
+                for c in rest.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            // `$'…`: the `$` goes with the quotes
+            '\'' => {
+                word.pop();
+                for c in rest.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                while let Some(c) = rest.next() {
+                    match c {
+                        '"' => break,
+                        // inside double quotes a backslash escapes these
+                        '\\' if rest
+                            .peek()
+                            .is_some_and(|n| matches!(n, '"' | '\\' | '$' | '`')) =>
+                        {
+                            word.extend(rest.next());
+                        }
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => word.extend(rest.next()),
+            // `(` opens a subshell; the parenthesis of `$(`, `>(`, `<(`
+            // stays glued to the operator that needs it
+            '(' if matches!(word.as_str(), "$" | ">" | "<") => {
+                word.push('(');
+                cut(&mut word, &mut words, &mut heredocs);
+            }
+            '(' | ')' => {
+                cut(&mut word, &mut words, &mut heredocs);
+                words.push(c.to_string());
+            }
+            '>' => {
+                cut(&mut word, &mut words, &mut heredocs);
+                let mut op = String::from(">");
+                if rest.next_if(|&n| n == '>').is_some() {
+                    op.push('>');
+                }
+                match rest.peek() {
+                    // `>&2` copies a file descriptor: no file is named
+                    Some('&') => {
+                        op.push('&');
+                        while let Some(&n) = rest.peek() {
+                            if n.is_whitespace() || matches!(n, '>' | '<' | ')' | ';' | '|' | '&') {
+                                break;
+                            }
+                            rest.next();
+                            op.push(n);
+                        }
+                    }
+                    // `>|`: the clobbering redirect
+                    Some('|') => {
+                        rest.next();
+                    }
+                    _ => {}
+                }
+                words.push(op);
+            }
+            '&' | '|' => {
+                cut(&mut word, &mut words, &mut heredocs);
+                let doubled = rest.next_if(|&n| n == c).is_some();
+                words.push(if doubled {
+                    format!("{c}{c}")
+                } else {
+                    c.to_string()
+                });
+            }
+            ';' | '`' => {
+                cut(&mut word, &mut words, &mut heredocs);
+                words.push(c.to_string());
+            }
+            '\n' => {
+                cut(&mut word, &mut words, &mut heredocs);
+                words.push(";".into());
+                // The bodies of the heredocs this line opened are not read.
+                for (delimiter, strip_tabs) in heredocs.drain(..) {
+                    let mut closed = false;
+                    while !closed {
+                        let mut line = String::new();
+                        let mut newline = false;
+                        for c in rest.by_ref() {
+                            if c == '\n' {
+                                newline = true;
+                                break;
+                            }
+                            line.push(c);
+                        }
+                        let body = if strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        if body == delimiter {
+                            closed = true;
+                        } else if !newline {
+                            // unterminated: the rest of the command is the body
+                            break;
+                        }
+                    }
+                }
+            }
+            c if c.is_whitespace() => cut(&mut word, &mut words, &mut heredocs),
+            c => word.push(c),
+        }
+    }
+    cut(&mut word, &mut words, &mut heredocs);
+    words
+}
+
+/// A path the command names, spelled against the directory in effect where
+/// it appears.
+#[derive(Debug, PartialEq, Eq)]
+struct BashPath {
+    path: PathBuf,
+    /// A `cd` target: the directory itself is what lands in a denied dir.
+    cd: bool,
+}
+
+/// `token` as the shell would spell it: `~` through `home`, relative
+/// against `base`, absolute as is. `None` for a home-relative name with no
+/// `HOME`.
+fn spelled_path(token: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rest) = token.strip_prefix("~/") {
+        return home.map(|h| h.join(rest));
+    }
+    let path = Path::new(token);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    })
+}
+
+/// The directory a `cd` lands in. `None` when it cannot be known here: `-`
+/// is the previous directory, `$X` an expansion, a glob resolves at run time.
+fn cd_directory(word: &str, cur: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if word == "-" || word.contains(['$', '`', '*', '?', '[']) {
+        return None;
+    }
+    if word == "~" {
+        return home.map(PathBuf::from);
+    }
+    spelled_path(word, cur, home).map(|p| lexical(&p))
+}
+
+/// Flags whose value is a directory (`git -C`, `make -C`, `tar -C`, `cp -t`,
+/// `cmake -D` aside): the word after them is a path whatever it looks like.
+const DIR_FLAGS: [&str; 8] = [
+    "-C",
+    "-t",
+    "-D",
+    "--target-directory",
+    "--directory",
+    "--cache-dir",
+    "--git-dir",
+    "--work-tree",
+];
+
+/// What a `NAME=value` or `--flag=value` word assigns, when the name is
+/// plain (`path=`, `--output=`, `of=`): the value is what may name a path.
+fn assigned_value(word: &str) -> Option<&str> {
+    let (name, value) = word.trim_start_matches('-').split_once('=')?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(value)
+}
+
+/// Words that still precede the command word: a reserved word (`{`, `if`,
+/// `then`, `!`…), `time`, `command`, `builtin`, or a `NAME=value` prefix.
+fn precedes_command(word: &str) -> bool {
+    matches!(
+        word,
+        "{" | "!"
+            | "if"
+            | "then"
+            | "elif"
+            | "else"
+            | "while"
+            | "until"
+            | "do"
+            | "time"
+            | "command"
+            | "builtin"
+    ) || (!word.starts_with('-') && assigned_value(word).is_some())
+}
+
+/// The paths a bash command names, each spelled against the directory in
+/// effect where it appears: path-shaped words, redirect targets and the
+/// values of directory flags (whatever they look like), bare names with a
+/// directory in them, assigned values. A `cd` is followed through the rest
+/// of the command — a subshell, a backtick substitution or a `$(…)` keeps
+/// it to itself, and after `||` the `cd` did not take — and is reported
+/// itself ([`BashPath::cd`]), so the directory it moves into is checked
+/// too. A `cd` that cannot be followed (`cd -`, `cd $X`) is read as a
+/// no-op: the names after it are checked where the last known directory
+/// would put them.
+fn bash_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<BashPath> {
+    let mut out = Vec::new();
+    let mut cur = cwd.to_path_buf();
+    // The directory when the current command began: where `||` resumes.
+    let mut segment = cur.clone();
+    let mut subshells: Vec<PathBuf> = Vec::new();
+    let mut pushed: Vec<PathBuf> = Vec::new();
+    let mut backtick = false;
+    // What the next word is: the start of a command, a `cd` argument, a
+    // redirect target, the value of a directory flag.
+    let (mut program, mut cd, mut target, mut dir_flag) = (true, false, false, false);
+    // A pending `cd` is a `pushd`: the directory left behind is remembered.
+    let mut push = false;
+    for word in shell_words(command) {
+        match word.as_str() {
+            "&&" | "|" | ";" | "&" | "||" => {
+                if word == "||" {
+                    cur = segment.clone();
+                } else if cd && let Some(dir) = home {
+                    // a bare `cd` goes home
+                    cur = dir.to_path_buf();
+                }
+                segment = cur.clone();
+                (program, cd, target, dir_flag) = (true, false, false, false);
+                continue;
+            }
+            w if w.ends_with('(') => {
+                subshells.push(cur.clone());
+                segment = cur.clone();
+                (program, cd, target, dir_flag) = (true, false, false, false);
+                continue;
+            }
+            ")" => {
+                let Some(outer) = subshells.pop() else {
+                    // a `case` pattern's `)`: what follows is a command
+                    (program, cd, target, dir_flag) = (true, false, false, false);
+                    continue;
+                };
+                cur = outer;
+                segment = cur.clone();
+                (program, cd, target, dir_flag) = (false, false, false, false);
+                continue;
+            }
+            "`" => {
+                if backtick && let Some(outer) = subshells.pop() {
+                    cur = outer;
+                } else if !backtick {
+                    subshells.push(cur.clone());
+                }
+                backtick = !backtick;
+                segment = cur.clone();
+                (program, cd, target, dir_flag) = (true, false, false, false);
+                continue;
+            }
+            ">" | ">>" => {
+                // a leading redirect leaves the command word still to come
+                target = true;
+                cd = false;
+                continue;
+            }
+            _ => {}
+        }
+        if target || dir_flag {
+            // `>&2` copies a descriptor; a flag's own value is not its directory
+            let names_one = if dir_flag {
+                word == "-" || !word.starts_with('-')
+            } else {
+                !word.starts_with('&')
+            };
+            (target, dir_flag) = (false, false);
+            if names_one && let Some(path) = spelled_path(&word, &cur, home) {
+                out.push(BashPath { path, cd: false });
+            }
+            continue;
+        }
+        if program {
+            if matches!(word.as_str(), "cd" | "pushd") {
+                cd = true;
+                push = word == "pushd";
+                program = false;
+                continue;
+            }
+            if word == "popd" {
+                if let Some(dir) = pushed.pop() {
+                    cur = dir;
+                }
+                program = false;
+                continue;
+            }
+            // `2> file cmd`: the descriptor number is no command word
+            if precedes_command(&word)
+                || (!word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+        }
+        program = false;
+        if cd {
+            // `cd -P dir`, `cd -- dir`
+            if word.starts_with('-') && word.len() > 1 {
+                continue;
+            }
+            cd = false;
+            if let Some(dir) = cd_directory(&word, &cur, home) {
+                if push {
+                    pushed.push(cur.clone());
+                }
+                cur = dir.clone();
+                out.push(BashPath {
+                    path: dir,
+                    cd: true,
+                });
+            }
+            push = false;
+            continue;
+        }
+        // `--target-directory=dir`
+        if let Some((flag, value)) = word.split_once('=') {
+            if DIR_FLAGS.contains(&flag)
+                && !value.is_empty()
+                && let Some(path) = spelled_path(value, &cur, home)
+            {
+                out.push(BashPath { path, cd: false });
+            }
+        } else if DIR_FLAGS.contains(&word.as_str()) {
+            dir_flag = true;
+        }
+        let value = word.trim_end_matches(',');
+        let candidate = assigned_value(value).unwrap_or(value);
+        if names_a_path(candidate)
+            && let Some(path) = spelled_path(candidate, &cur, home)
+        {
+            out.push(BashPath { path, cd: false });
         }
     }
     out
+}
+
+/// The deny grant a resolved path lands in, as the model reads it. A `cd`
+/// target names the directory itself, so the reason says so.
+fn deny_reason(resolved: &Path, cd: bool, deny: &[PathBuf]) -> Option<String> {
+    inside(resolved, deny).map(|hit| {
+        let what = if cd {
+            "the command changes into it; "
+        } else {
+            ""
+        };
+        format!(
+            "denied by grant for {} — {what}remove or change the [[grants.path]] entry to allow it",
+            hit.display()
+        )
+    })
 }
 
 /// The first program word of one shell segment and the words after it,
@@ -292,32 +637,21 @@ fn install_class(command: &str) -> bool {
     false
 }
 
-/// Resolve a token the way the file tools' paths resolve (`~` then
-/// cwd-relative), then run the bash checks.
+/// Every path the command names, resolved the way the shell would land on
+/// it, against the bash checks.
 fn bash_guard(command: &str, cwd: &Path, g: &Grants) -> std::process::ExitCode {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    for token in bash_path_tokens(command) {
-        let expanded = if let Some(rest) = token.strip_prefix("~/") {
-            match &home {
-                Some(h) => h.join(rest),
-                None => continue,
-            }
-        } else {
-            PathBuf::from(&token)
-        };
-        let resolved = resolve(&expanded);
+    for item in bash_paths(command, cwd, home.as_deref()) {
+        let resolved = resolve(&item.path);
         // Self-protection always holds, whatever the grants.
         if let Some(reason) = bash_protects(&resolved, cwd, g.hard) {
             eprintln!("{reason}");
             return std::process::ExitCode::from(2);
         }
         if !g.full
-            && let Some(hit) = inside(&resolved, &g.deny)
+            && let Some(reason) = deny_reason(&resolved, item.cd, &g.deny)
         {
-            eprintln!(
-                "denied by grant for {} — remove or change the [[grants.path]] entry to allow it",
-                hit.display()
-            );
+            eprintln!("{reason}");
             return std::process::ExitCode::from(2);
         }
     }
@@ -378,12 +712,9 @@ pub fn run() -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     }
     if !g.full
-        && let Some(hit) = inside(&resolved, &g.deny)
+        && let Some(reason) = deny_reason(&resolved, false, &g.deny)
     {
-        eprintln!(
-            "denied by grant for {} — remove or change the [[grants.path]] entry to allow it",
-            hit.display()
-        );
+        eprintln!("{reason}");
         return std::process::ExitCode::from(2);
     }
     // A granted dir pre-approves the write/edit call (the hook's allow
@@ -400,21 +731,236 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    #[test]
-    fn lexical_resolves_dotdot_without_disk() {
-        assert_eq!(lexical(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
-        assert_eq!(lexical(Path::new("a/./b")), PathBuf::from("a/b"));
-        assert_eq!(lexical(Path::new("../x")), PathBuf::from("../x"));
+    /// The paths a command names with `cwd = /ws` and `HOME = /home/u`, as
+    /// they read from the workspace.
+    fn rels(command: &str) -> Vec<String> {
+        bash_paths(command, Path::new("/ws"), Some(Path::new("/home/u")))
+            .into_iter()
+            .map(|p| {
+                let spelled = p.path.display().to_string();
+                spelled.strip_prefix("/ws/").unwrap_or(&spelled).to_string()
+            })
+            .collect()
     }
 
     #[test]
-    fn inside_matches_equal_and_beneath() {
-        let dir = std::env::temp_dir().join(format!("ka-guard-{}", std::process::id()));
-        let secret = dir.join("secrets");
-        std::fs::create_dir_all(&secret).unwrap();
-        assert!(inside(&secret.join("x"), std::slice::from_ref(&secret)).is_some());
-        assert!(inside(&secret, std::slice::from_ref(&secret)).is_some());
-        assert!(inside(&dir.join("other"), &[secret]).is_none());
+    fn paths_are_spelled_against_the_command_cwd() {
+        assert_eq!(rels("touch /tmp/outside-grants"), ["/tmp/outside-grants"]);
+        assert_eq!(
+            rels("echo x > /srv/log.txt 2>>/srv/err.txt"),
+            ["/srv/log.txt", "/srv/err.txt"]
+        );
+        assert_eq!(
+            rels("cat ~/notes ./here ../up;"),
+            ["/home/u/notes", "./here", "../up"]
+        );
+        assert_eq!(
+            rels("tool --flag path=/etc/app.conf plain"),
+            ["/etc/app.conf"]
+        );
+        // words that are not paths and redirects without targets never appear
+        assert!(rels("echo hi && ls -la").is_empty());
+        // quotes are dropped, so a quoted path is one word
+        assert_eq!(rels("rm '/root/secret'"), ["/root/secret"]);
+        assert_eq!(rels("rm '/root/secret file'"), ["/root/secret file"]);
+        assert_eq!(rels("echo x > 'my file.txt'"), ["my file.txt"]);
+    }
+
+    #[test]
+    fn redirect_targets_are_paths_however_they_are_spelled() {
+        // glued or separate, any shape: a bare relative name lands in the cwd
+        assert_eq!(rels("echo no > secret/y.txt"), ["secret/y.txt"]);
+        assert_eq!(rels("echo no>secret/y.txt"), ["secret/y.txt"]);
+        assert_eq!(
+            rels("cat secret/a.txt >w.txt 2>&1"),
+            ["secret/a.txt", "w.txt"]
+        );
+        // `>&2` copies a descriptor, `>(…)` is a process substitution: neither names a file
+        assert_eq!(
+            rels("cmd 2>&1 >f.txt | tee secret/log.txt"),
+            ["f.txt", "secret/log.txt"]
+        );
+        assert_eq!(rels("cat >(ls) <(cat secret/x.txt)"), ["secret/x.txt"]);
+    }
+
+    #[test]
+    fn a_cd_is_followed_through_the_command() {
+        // the directory in effect where the word appears
+        assert_eq!(
+            rels("cd secret && echo no > w.txt"),
+            ["secret", "secret/w.txt"]
+        );
+        assert_eq!(rels("cd secret&&echo no>w.txt"), ["secret", "secret/w.txt"]);
+        assert_eq!(rels("cd a; cd b; echo > c.txt"), ["a", "a/b", "a/b/c.txt"]);
+        assert_eq!(
+            rels("cd secret\ncat ../x.txt"),
+            ["secret", "secret/../x.txt"]
+        );
+        assert_eq!(
+            rels("cd -- secret && echo > o.txt"),
+            ["secret", "secret/o.txt"]
+        );
+        // a subshell keeps its `cd`; after `||` the `cd` did not take
+        assert_eq!(
+            rels("(cd secret && ls); echo > out.txt"),
+            ["secret", "out.txt"]
+        );
+        assert_eq!(rels("cd secret || echo > out.txt"), ["secret", "out.txt"]);
+        assert_eq!(
+            rels("cd secret && ls || echo > out.txt"),
+            ["secret", "secret/out.txt"]
+        );
+        // a bare `cd` and `cd ~` go home
+        assert_eq!(rels("cd && echo > out.txt"), ["/home/u/out.txt"]);
+        assert_eq!(
+            rels("cd ~/tmp && echo > out.txt"),
+            ["/home/u/tmp", "/home/u/tmp/out.txt"]
+        );
+        // an echo of `cd` is not a `cd`
+        assert_eq!(rels("echo cd secret && echo > out.txt"), ["out.txt"]);
+    }
+
+    #[test]
+    fn heredoc_bodies_are_data_not_commands() {
+        // a script written through a heredoc: its `cd` is not the command's
+        assert_eq!(
+            rels("cat > deploy.sh <<'EOF'\ncd secret && ./run.sh\nEOF\necho done > out.txt"),
+            ["deploy.sh", "out.txt"]
+        );
+        // a path named in the body names nothing; after the body, reading resumes
+        assert_eq!(
+            rels(
+                "cat <<EOF > notes.md\nsee secret/plan.txt and /etc/hosts\nEOF\ncd secret && echo > x.txt"
+            ),
+            ["notes.md", "secret", "secret/x.txt"]
+        );
+        // `<<-` strips leading tabs; two heredocs on one line; an unterminated one
+        assert!(rels("cat <<-EOF\n\tbody secret/x.txt\n\tEOF").is_empty());
+        assert!(rels("cat <<A <<B\nsecret/x.txt\nA\n/y.txt\nB").is_empty());
+        assert!(rels("cat <<EOF\nsecret/x.txt").is_empty());
+        // a here-string is a word, not a heredoc
+        assert!(rels("cat <<<secret/x.txt").is_empty());
+    }
+
+    #[test]
+    fn a_cd_that_cannot_be_followed_is_read_as_a_no_op() {
+        // `-` is the previous directory, `$D` an expansion, a glob resolves at
+        // run time: the names after it are read against the last known one
+        assert_eq!(rels("cd - && echo > out.txt"), ["out.txt"]);
+        assert_eq!(
+            rels("cd $D && echo > out.txt && cat /etc/hosts"),
+            ["out.txt", "/etc/hosts"]
+        );
+        assert_eq!(rels("cd secre* && echo > w.txt"), ["w.txt"]);
+        assert_eq!(rels("cd $PWD && echo no > secret/y.txt"), ["secret/y.txt"]);
+        // the expansion of `cd $(…)/dir` runs in the old directory; so is
+        // read what follows it
+        assert_eq!(
+            rels("cd $(ls secret/b.txt)/x && echo > out.txt"),
+            ["secret/b.txt", "/x", "out.txt"]
+        );
+    }
+
+    #[test]
+    fn the_command_word_is_found_behind_prefixes() {
+        for command in [
+            "if true; then cd secret && echo no > w.txt; fi",
+            "{ cd secret && echo no > w.txt; }",
+            "FOO=1 cd secret && echo no > w.txt",
+            "case $x in a) cd secret && echo no > w.txt;; esac",
+            "`cd secret && echo no > w.txt`",
+        ] {
+            assert_eq!(rels(command), ["secret", "secret/w.txt"], "{command}");
+        }
+        // a leading redirect names its file, and the command word follows it
+        assert_eq!(
+            rels("2>/dev/null cd secret && echo no > w.txt"),
+            ["/dev/null", "secret", "secret/w.txt"]
+        );
+    }
+
+    #[test]
+    fn directory_flags_and_the_directory_stack() {
+        assert_eq!(rels("git -C secret status"), ["secret"]);
+        assert_eq!(
+            rels("tar -czf /tmp/x.tgz -C secret ."),
+            ["/tmp/x.tgz", "secret"]
+        );
+        assert_eq!(rels("cp a.txt -t secret"), ["secret"]);
+        assert_eq!(rels("cp --target-directory=secret a.txt"), ["secret"]);
+        // `pushd` remembers where it came from; `popd` returns there
+        assert_eq!(
+            rels("pushd secret && echo no > w.txt; popd; echo > o.txt"),
+            ["secret", "secret/w.txt", "o.txt"]
+        );
+        // the same flag with a value that is no directory costs nothing:
+        // it only ever matters where the name lands
+        assert_eq!(rels("sort -t : notes.csv"), [":"]);
+    }
+
+    #[test]
+    fn quotes_read_like_the_shell() {
+        // an escaped quote inside double quotes does not end them
+        assert_eq!(rels("echo \"\\\"\"> secret/out.txt"), ["secret/out.txt"]);
+        assert_eq!(rels("cat $'secret'/y.txt"), ["secret/y.txt"]);
+        // any `name=value`: the value is what may name a path
+        assert_eq!(
+            rels("dd if=/dev/zero of=secret/y.txt bs=1"),
+            ["/dev/zero", "secret/y.txt"]
+        );
+    }
+
+    #[test]
+    fn bare_names_with_a_directory_are_paths() {
+        assert_eq!(rels("touch secret/y.txt"), ["secret/y.txt"]);
+        assert_eq!(
+            rels("cp src/a.txt secret/b.txt"),
+            ["src/a.txt", "secret/b.txt"]
+        );
+        assert_eq!(
+            rels("wget --output=secret/x.bin http://h/a/b"),
+            ["secret/x.bin"]
+        );
+        // not paths: a flag glued to one, a URL, a glob, a bare word; an
+        // assigned value is read for what it names
+        assert_eq!(
+            rels("cmd -Isecret/inc k=secret/x http://h/a/b secret x*.txt"),
+            ["secret/x"]
+        );
+        // plain prose with a slash is collected too: like an echoed absolute
+        // path, it only ever matters where it lands
+        assert_eq!(rels("echo and/or y/n"), ["and/or", "y/n"]);
+    }
+
+    #[test]
+    fn a_relative_write_into_a_deny_dir_is_denied() {
+        let dir = std::env::temp_dir().join(format!("ka-guard-deny-{}", std::process::id()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("secret")).unwrap();
+        let secret = resolve(&ws.join("secret"));
+        let deny = vec![secret.clone()];
+        let reasons = |command: &str| {
+            bash_paths(command, &ws, Some(&dir.join("home")))
+                .into_iter()
+                .filter_map(|p| deny_reason(&resolve(&p.path), p.cd, &deny))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reasons("echo no > secret/y.txt"),
+            [
+                "denied by grant for {} — remove or change the [[grants.path]] entry to allow it"
+                    .replace("{}", secret.display().to_string().as_str())
+            ]
+        );
+        // a bare name after a `cd` is covered by the `cd` itself
+        assert_eq!(
+            reasons("cd secret && touch q.txt"),
+            ["denied by grant for {} — the command changes into it; remove or change the [[grants.path]] entry to allow it"
+                .replace("{}", secret.display().to_string().as_str())]
+        );
+        // the same names outside the deny dir are free
+        assert!(reasons("cd src && echo no > w.txt").is_empty());
+        assert!(reasons("echo no > y.txt").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -470,34 +1016,6 @@ mod tests {
         let bare = target_path("code_map", &serde_json::json!({}), &ws).expect("cwd");
         assert_eq!(bare, ws, "no path: the cwd is the target");
         let _ = std::fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn scanner_finds_paths_redirects_and_path_args() {
-        assert_eq!(
-            bash_path_tokens("touch /tmp/outside-grants"),
-            vec!["/tmp/outside-grants"]
-        );
-        assert_eq!(
-            bash_path_tokens("echo x > /srv/log.txt 2>>/srv/err.txt"),
-            vec!["/srv/log.txt", "/srv/err.txt"]
-        );
-        assert_eq!(
-            bash_path_tokens("cat ~/notes ./here ../up;"),
-            vec!["~/notes", "./here", "../up"]
-        );
-        assert_eq!(
-            bash_path_tokens("tool --flag path=/etc/app.conf plain"),
-            vec!["/etc/app.conf"]
-        );
-        // words that are not paths, redirects without targets and
-        // quotes around non-paths never appear
-        assert!(bash_path_tokens("echo hi && ls -la").is_empty());
-        // a quoted path is unquoted when the quotes wrap the whole
-        // word; internal spaces stay conservative (two words, neither
-        // path-shaped)
-        assert_eq!(bash_path_tokens("rm '/root/secret'"), vec!["/root/secret"]);
-        assert!(bash_path_tokens("rm '/root/secret file'").is_empty());
     }
 
     #[test]

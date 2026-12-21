@@ -28,6 +28,9 @@ pub(crate) struct TelegramClient {
     http: reqwest::Client,
     base: String,
     download_base: String,
+    /// Kept for one purpose: a transport error quotes the URL it was
+    /// sending to, and that URL carries this token.
+    token: String,
 }
 
 impl TelegramClient {
@@ -36,7 +39,14 @@ impl TelegramClient {
             http: reqwest::Client::new(),
             base: format!("{api_base}/bot{token}"),
             download_base: format!("{api_base}/file/bot{token}"),
+            token: token.to_string(),
         }
+    }
+
+    /// A transport failure, masked: the token is the one secret that rides
+    /// in a URL, so every `reqwest::Error` leaves this file through here.
+    fn http(&self, e: reqwest::Error) -> ChannelError {
+        ChannelError::Http(HttpError::new(e, &self.token))
     }
 
     async fn call(&self, method: &str, body: Value) -> Result<Value, ChannelError> {
@@ -46,8 +56,9 @@ impl TelegramClient {
             .timeout(POLL_HTTP_TIMEOUT)
             .json(&body)
             .send()
-            .await?;
-        let v: Value = resp.json().await?;
+            .await
+            .map_err(|e| self.http(e))?;
+        let v: Value = resp.json().await.map_err(|e| self.http(e))?;
         if v["ok"].as_bool() == Some(true) {
             Ok(v["result"].clone())
         } else {
@@ -172,7 +183,7 @@ impl TelegramClient {
         }
         let mut part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
         if let Some(mime) = mime {
-            part = part.mime_str(mime)?;
+            part = part.mime_str(mime).map_err(|e| self.http(e))?;
         }
         let resp = self
             .http
@@ -180,8 +191,9 @@ impl TelegramClient {
             .timeout(MEDIA_HTTP_TIMEOUT)
             .multipart(form.part(field.to_string(), part))
             .send()
-            .await?;
-        let v: Value = resp.json().await?;
+            .await
+            .map_err(|e| self.http(e))?;
+        let v: Value = resp.json().await.map_err(|e| self.http(e))?;
         if v["ok"].as_bool() == Some(true) {
             Ok(v["result"]["message_id"].as_i64().unwrap_or(0))
         } else {
@@ -326,11 +338,12 @@ impl TelegramClient {
             .get(format!("{}/{file_path}", self.download_base))
             .timeout(POLL_HTTP_TIMEOUT)
             .send()
-            .await?;
+            .await
+            .map_err(|e| self.http(e))?;
         if !resp.status().is_success() {
             return Err(ChannelError::api("download failed"));
         }
-        let bytes = resp.bytes().await?;
+        let bytes = resp.bytes().await.map_err(|e| self.http(e))?;
         if bytes.len() > MAX {
             return Err(ChannelError::api("file exceeds the 20 MB download cap"));
         }
@@ -354,7 +367,7 @@ pub async fn telegram_get_me(api_base: &str, token: &str) -> Result<String, Stri
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{MAX_CAPTION_CHARS, capped_caption};
+    use super::{MAX_CAPTION_CHARS, TelegramClient, capped_caption};
 
     #[test]
     fn captions_over_the_limit_are_truncated_with_an_ellipsis() {
@@ -371,5 +384,25 @@ mod tests {
         let capped = capped_caption(&wide);
         assert_eq!(capped.chars().count(), MAX_CAPTION_CHARS);
         assert!(capped.ends_with("🙂…"), "whole last glyph kept");
+    }
+
+    /// Nothing listens on port 1: the error is a real transport failure,
+    /// quoting the URL the client was sending to.
+    #[tokio::test]
+    async fn transport_errors_never_show_the_token() {
+        let token = "123456:AAH-TEST-TOKEN-0123456789";
+        let client = TelegramClient::new("http://127.0.0.1:1", token);
+        let err = client
+            .get_me()
+            .await
+            .expect_err("nothing listens on port 1");
+        let shown = format!("display: {err} · debug: {err:?}");
+        assert!(shown.starts_with("display: telegram http: "), "{shown}");
+        assert!(!shown.contains(token), "{shown}");
+        if shown.contains("for url") {
+            assert!(shown.contains("/bot<redacted>/getMe"), "{shown}");
+        }
+        // the cause chain is kept: the operator sees why, not only that
+        assert!(shown.contains(": "), "{shown}");
     }
 }
