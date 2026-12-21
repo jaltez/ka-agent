@@ -34,6 +34,7 @@ mod prompt;
 mod secrets_cli;
 mod service;
 mod setup;
+mod shell_scan;
 mod skills_cli;
 mod term;
 mod triggers_cli;
