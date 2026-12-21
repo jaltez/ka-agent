@@ -1,0 +1,41 @@
+CASES = [
+    C("export BUILD_DIR=build; make -C \"$BUILD_DIR\" test", deny="build", tag="B6d export BUILD_DIR=build; make -C $BUILD_DIR"),
+    C("BUILD_DIR=build; make -C \"$BUILD_DIR\" test", deny="build", tag="B6 control: bare BUILD_DIR=build; make -C (must block)"),
+    C("export NODE_MODULES=node_modules; ls \"$NODE_MODULES\"", deny="node_modules", tag="B6e export NODE_MODULES=node_modules; ls"),
+]
+EVERYDAY = [
+    "cargo --version && cargo metadata --format-version 1 --no-deps > /dev/null; echo ok",
+    "git init -q . && git add -A && git commit -q -m 'build: x' && git log --oneline -3",
+    "git init -q . && git commit -q --allow-empty -m a && git checkout -q -b feature/login && git switch -q master && git tag v1.0.0",
+    "npm ls --depth=0 2>&1 | head -2; npm run lint -- --fix 2>&1 | head -2; echo ok",
+    "make -j4 2>&1 | head -2; make clean 2>&1 | head -1; make -C src build 2>&1 | head -1; make test CFLAGS=-O2 2>&1 | head -1; echo ok",
+    "mkdir -p b && cd b && cmake .. -DCMAKE_BUILD_TYPE=Release -G Ninja 2>&1 | tail -1; cmake --build . -j4 2>&1 | tail -1; echo ok",
+    "find . -name '*.rs' -not -path '*/target/*'; find . -name node_modules -prune -o -name '*.ts' -print; echo ok",
+    "tar -czf src.tgz src/ && tar -tf src.tgz && mkdir -p out/x && tar -xzf src.tgz -C out/x && tar -czf x.tgz --exclude='*.o' src/ && tar --exclude-vcs -czf y.tgz . && tar --exclude=node_modules -czf z.tgz .; echo ok",
+    "sed -i 's/fn main/fn main2/g' src/main.rs && sed -n '1,5p' src/main.rs && sed -i.bak 's/a/b/' nota.md && sed -E 's/[0-9]+/N/g' nota.md && sed '/^fn/d' nota.md; echo ok",
+    "awk '{print $1}' nota.md; awk -F: '{print $2}' nota.md; awk -F '/' '{print $NF}' nota.md; awk 'NR>1 {s+=$1} END {print s}' nota.md; awk -v x=a/b 'BEGIN{print x}'; echo ok",
+    "grep -rn TODO src/; grep -rIn --include='*.rs' fn_ .; grep -c 'fn main' src/main.rs; grep -E '^[a-z]+/' nota.md; grep -rn --exclude-dir=.git import .; grep -l NOTA *.md; echo ok",
+    "curl -sS -o out/index.html https://example.com/ && curl -sS -L https://example.com/ | head -1; curl -s -o out/x.json file://$PWD/nota.md; curl --create-dirs -o out/a/b/c.json file://$PWD/nota.md; echo ok",
+    "python3 -c 'import json; print(json.dumps({\"a\": 1}))'; python3 -W ignore -c 'print(1)'; python3 -m compileall -q src/; echo ok",
+    "python3 - <<'PY'\nimport os\nprint(os.getcwd())\nPY",
+    "find . -name '*.md' -print0 | xargs -0 -I{} echo {}; ls src | xargs -I{} cp src/{} out/; find . -name '*.rs' | xargs wc -l; echo ok",
+    "printf 'a\\nb\\n' > list.txt && xargs -a list.txt -d '\\n' -I{} echo {}; echo ok",
+    "set -euo pipefail\ncd src\nfor f in *.rs; do echo \"$f\"; done\ncd ..\necho done",
+    "set -e\n# build script\necho \"Building...\"\ncargo --version\nmkdir -p out/\necho done > out/log.txt",
+    "cat > out/notes.md <<'EOF'\n# Notes\nSee the docs for details\nEOF\ncat out/notes.md",
+    "cat <<EOF > out/config.txt\npath = $PWD/out\nEOF\ncat out/config.txt",
+    "case \"$1\" in build) echo b;; test) echo t;; *) echo other;; esac",
+    "greet() { echo \"hi $1\"; }; greet world; build() { make -C src 2>&1 | head -1; }; build; echo ok",
+    "if [ -d out ]; then echo has-out; fi; while read -r l; do echo \"$l\"; done < nota.md; echo ok",
+    "mkdir -p src/.cache out && rsync -a --exclude='.cache' src/ out/ && rsync -a --exclude=.cache src/ out/; echo ok",
+    "echo 'export PATH=$PATH:$HOME/.local/bin' >> ~/.bashrc && tail -1 ~/.bashrc",
+    "git init -q . && git commit -q --allow-empty -m x && git log --format='%h %s' -1 && git show --stat --oneline HEAD | head -1; echo ok",
+    "git init -q . && git commit -q --allow-empty -m x && git branch -a; git remote add origin https://github.com/org/repo.git; git remote -v; echo ok",
+    "git init -q . && git commit -q --allow-empty -m 'fix(deploy): correct build/ step' && git log -1 --format=%s",
+    "git init -q . && git commit -q --allow-empty -m x && git ls-tree -r HEAD --name-only; echo ok",
+    "node -e \"console.log('ok')\"; echo ok",
+    "cmake -S . -B out -DCMAKE_BUILD_TYPE=Release > /dev/null 2>&1; cmake --build out -j4 > /dev/null 2>&1; echo ok",
+]
+for name in ("secrets", "vendor", "node_modules", "build"):
+    for cmd in EVERYDAY:
+        CASES.append(C(cmd, deny=name, tag=f"sweep[{name}] {cmd[:60]}"))

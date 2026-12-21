@@ -11,3 +11,6 @@
 .opencode/
 .codegraph/
 .voyager/
+
+# python
+__pycache__/
