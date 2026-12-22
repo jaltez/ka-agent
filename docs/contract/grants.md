@@ -63,17 +63,44 @@ access = "allow"    # allow | ask | deny ("always" still reads as allow)
 - `ask`: the engine's normal ask flow decides (identical to no entry).
 - `deny`: blocked in every mode, for bash and the file tools
   (`write`/`edit` always; `read`/`grep` too). In bash the guard reads
-  every path a command names — path-shaped words, redirect targets, the
-  values of directory flags (`git -C`, `tar -C`, `cp -t`), assigned
-  values and bare names with a directory in them — each spelled against
-  the directory in effect where it appears: a `cd` earlier in the command
-  is followed (behind reserved words, assignments and leading redirects; a
-  subshell's stays its own) and a `cd` into the entry is refused by
-  itself. A heredoc's body is not read. The error names the entry:
-  `denied by grant for <dir> — remove or change the [[grants.path]]
-  entry to allow it`. The scan is lexical: a path a program derives
-  without naming it, or a bare name that is a directory (`rm -rf secret`),
-  is the sandbox's business, not the hook's.
+  the paths the command names, the way bash spells them. An absolute,
+  `~`- or dot-spelled path is read wherever it appears in the raw text
+  — in a comment, a heredoc body, a pattern-valued option — as it always
+  was. Everything else is read where the shell uses it: a redirect
+  target (glued or behind a descriptor number), the value of a directory
+  flag (`git -C`, `cp -t`, `tar -C`, `cmake --build`, glued or apart) and
+  of `--kebab=value` / `NAME=value`, a `cd` target, a bare directory
+  operand of the programs that take one (`ls`, `cp`, `rm`, `tar`,
+  `grep -r`, `git add`…), a file a program opens by its own flag (`ssh
+  -i`, `docker -v`, `tar -f`, `unzip -d`…), and a glob or brace as what
+  it may expand to. Each is spelled against the directory in effect
+  where it appears: a `cd` is followed wherever it stands (behind
+  reserved words, assignments, redirects and `time`, in a function body)
+  and kept inside a subshell, a pipeline segment and a background job,
+  and a `cd` into the entry is refused by itself, run or not. What the
+  shell spells through something else is spelled out first: quotes and
+  `$'…'` escapes, `$PWD`, `$HOME`, `$(pwd)`, a variable the command
+  assigned (arrays, slices, defaults, replacements, name references), a
+  symlink the command made (`ln -s`), and a script handed to a shell —
+  `sh -c`, `eval`, `trap`, `$(…)`, backticks, a pipe into a shell, a
+  here-string or a process substitution before one, a file the command
+  wrote and then ran, the lines a `read` is fed and runs — through a
+  pipe, a here-string, a heredoc or a process substitution, behind a
+  filter — and what they leave in their names after the loop (a `while
+  read` that may `break` is read as stopping at its first line). A
+  function is read where it is called, with its arguments; a body nobody
+  calls reports nothing. A command another machine or a container runs
+  names no file here, save what it mounts. A comment, a heredoc body, a
+  here-string and arithmetic are data unless a shell runs them; a
+  pattern-valued option (`ls -I`, `diff -x`, `--exclude`) and a quoted
+  glob are the program's pattern, not a file. The error
+  names the entry: `denied by grant for <dir> — remove or change the
+  [[grants.path]] entry to allow it`. The scan is lexical: a path a
+  program derives without naming it (`cd $X` from a command's output,
+  `python3 -c "open(…)"`, a file's content, text a program decodes before
+  a shell runs it — `base64 -d | bash`), a command that walks the whole
+  workspace without naming it (`tar -cf x .`, `grep -r x .`), and a
+  mount namespace are the sandbox's business, not the hook's.
 
 ### Install gate
 

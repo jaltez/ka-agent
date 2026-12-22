@@ -183,14 +183,30 @@ expansion budget: 24 000 chars, then `… [refs truncated]`. Words like
 `bob@example.com` are not references (only a leading `@` counts).
 
 `@<path>` reads inside what the caller may read, as `__guard` holds the
-engine's `read`: ka-agent's own files (the secret store, the admin token,
-the engine `.env`, every other profile's secrets) are never expanded by
-anyone — nor the pseudo-filesystems (`/proc/self/environ` is the
-daemon's environment) nor the backups, which copy the secrets; a role
-references only its workspace and its `[[role.grants.path]]` allows; a
-deny grant holds. The path is resolved first, so a `..` or a symlink out
-of bounds lands where it really points, and a directory listing leaves
-out what the caller may not read.
+engine's `read`. ka-agent's own files are never expanded by anyone: the
+secret store, the admin token, the engine `.env`, the backups (a copy of
+the store — identities, the pairing code, every conversation — with the
+memory, the notes and the config; the secrets are not backed up), the
+scratch tree (`tmp/`: the preflight gate's `.env`, private conversations'
+engine files) — all but the backups for every other instance under the
+base directory too: the default profile, a named profile, an instance
+kept beside them — less what lies inside a configured workspace (a
+project of the operator's with a `config.toml` of its own keeps its own
+files). Nor the pseudo-filesystems (`/proc/self/environ` is the
+daemon's environment): a path that goes under `/proc`, spelled there or
+through a link that leads there, is never touched. A role references
+only its workspace and its `[[role.grants.path]]` allows; a deny grant
+holds. A reference spells at most 64 path components. The path is
+resolved first, so a `..` or a symlink out of bounds lands where it
+really points, and a directory listing leaves out what the caller may
+not read. What is read is what was checked: the file is opened, its
+location read off the open descriptor, and that location held to the
+same rule — it must name, in the daemon's own mount namespace, the very
+file that was opened — so a link swapped between the check and the read
+reads nothing, and the listing is of the directory that was opened (on
+Windows the location is the resolved spelling: there the check and the
+open are two steps). An instance rooted elsewhere (`KA_AGENT_DATA_DIR`)
+is not known to another one.
 A refusal is the same marker whether or not the file exists:
 `[ref @x: outside your granted paths]` for a role, `[ref @x: not
 allowed — inside <dir>]` for the operator; the journal gets one line
