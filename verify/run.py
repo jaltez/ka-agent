@@ -128,6 +128,12 @@ def main(argv=None):
         if skipped:
             print(f"skipping {len(skipped)} slow cases (use --slow)", flush=True)
     evidence = Path(args.evidence) / time.strftime("%Y%m%d-%H%M%S")
+    # the daemon binds <evidence>/<case>/world/data/admin.sock and sun_path holds 107 bytes:
+    # a longer path makes every daemon exit before its first getUpdates
+    longest = max((len(str(evidence / i / "world" / "data" / "admin.sock").encode()), i) for i in sel) if sel else (0, "")
+    if longest[0] > 107:
+        sys.exit(f"--evidence too long: `{evidence}` puts the admin socket of `{longest[1]}` at "
+                 f"{longest[0]} bytes, bind(2) takes at most 107; use a shorter path")
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "run.json").write_text(json.dumps({"bin": args.bin, "selected": sel, "cwd": os.getcwd()}, indent=1))
     run = Run(args.bin, evidence)

@@ -2,7 +2,7 @@
 
 Everything the daemon can reach is a directory the harness created:
 
-    <run>/sandboxes/<case>/
+    <run>/<case>/world/
         home/      $HOME          (and $KA_AGENT_HOME = home/.ka-agent)
         tmp/       $TMPDIR
         xdg/…      $XDG_CONFIG_HOME / DATA / CACHE

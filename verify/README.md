@@ -37,7 +37,9 @@ python3 verify/compare.py /tmp/ka-verify/run-A /tmp/ka-verify/run-B   # before/a
 `KA_VERIFY_BIN` (default `/root/.local/bin/ka-agent`) and `KA_VERIFY_EVIDENCE`
 (default `/tmp/ka-verify`) override the binary and the evidence root; `--bin`
 does the same for one run (`--bin target/release/ka-agent` verifies a fix
-before it is installed).
+before it is installed). Keep the evidence root short: the daemon binds
+`<evidence>/<case>/world/data/admin.sock` and a Unix socket path holds 107
+bytes, so `run.py` refuses a longer one before the first case.
 `run.py` exits non-zero when any case fails; `matrix.md` and `results.json`
 in the evidence directory hold the acceptance matrix.
 
