@@ -10,12 +10,13 @@
 //! the raw text, as it always has. The shell one ([`crate::shell_scan`])
 //! reads the rest the way bash spells them: quotes, comments, heredoc
 //! bodies, redirects, the values of directory flags, `cd`, subshells,
-//! globs — so `cd secret && echo x > out.txt` is checked as
-//! `<cwd>/secret/out.txt`, `cat <secret/plan.txt` as a read of the file,
-//! and a `cd` into a denied directory is refused by itself. What stays out
-//! of reach, by design, is a path a program derives without naming it, or
-//! a bare name that is a directory (`rm -rf secret`). The sandbox is the
-//! hard boundary, this hook the guard in front of it.
+//! globs, a bare directory operand — so `cd secret && echo x > out.txt`
+//! is checked as `<cwd>/secret/out.txt`, `cat <secret/plan.txt` as a read
+//! of the file, `rm -rf secret` as a command on the directory, and a `cd`
+//! into a denied directory is refused by itself. What stays out of reach,
+//! by design, is a path a program derives without naming it, and a
+//! command that walks the whole workspace without naming it. The sandbox
+//! is the hard boundary, this hook the guard in front of it.
 //!
 //! Contract (ka engine hooks): the tool call arrives as JSON on stdin
 //! `{"tool","arguments","cwd"}`; exit 2 blocks the call and stderr is the

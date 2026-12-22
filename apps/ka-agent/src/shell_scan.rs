@@ -15,10 +15,26 @@
 //! lists). A quoted glob is a pattern for the program, not a path the
 //! shell spells.
 //!
-//! What stays out of reach, by design: a bare name that is a directory
-//! (`rm -rf secret`) and a path a program derives (`cd $X`,
-//! `python3 -c "open(…)"`). The sandbox is the hard boundary; this scan
-//! is the guard in front of it.
+//! Beyond the words themselves, the scan reads what the command spells
+//! into them: an array's elements one by one (negative and arithmetic
+//! indices included), the fields an unquoted expansion splits into, and
+//! the lines a `read` takes from text the command itself wrote — a
+//! here-string, a heredoc, an `echo`'s or `yes`'s output, behind `tee`,
+//! `cat` or `head` — with the compound that reads them read again for
+//! every line, and what its body assigns standing after it, as in bash: a
+//! `while` leaves its read empty at the end of the input unless its body
+//! broke, a `for` keeps the line of its last iteration. A bare name that
+//! is a directory (`rm -rf secret`) is read for the programs whose
+//! operands are directories.
+//!
+//! What stays out of reach, by design: a path a program derives without
+//! naming it (`cd $X` for a `$X` never assigned,
+//! `python3 -c "open(…)"`), what a file or a filter other than a line
+//! count hands a `read`, and a command that walks the whole workspace
+//! without naming what it meets (`tar -cf x .`, `grep -r x .`). Read the
+//! other way, a `while` whose body breaks is taken to stop at its first
+//! line: a `break` behind a condition may stop at any. The sandbox is the
+//! hard boundary; this scan is the guard in front of it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -47,6 +63,7 @@ pub(crate) fn bash_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<
         aliases: Vec::new(),
         depth: 0,
         deferred: HashMap::new(),
+        deferred_reads: HashMap::new(),
         active: Vec::new(),
         namerefs: HashMap::new(),
         written: HashMap::new(),
@@ -890,6 +907,12 @@ fn printed(words: &[Word], depth: u8, written: &HashMap<PathBuf, String>) -> Opt
         .collect::<Option<_>>()?;
     match basename(&texts[0]) {
         // `-n`, `-e`, `-E`, `--` are echo's own flags
+        // `yes` prints its words over and over (`y` with none)
+        "yes" => Some(if texts.len() > 1 {
+            texts[1..].join(" ")
+        } else {
+            "y".to_string()
+        }),
         "echo" => {
             // `-e` reads the escapes of what it prints
             let reads = texts[1..]
@@ -1093,6 +1116,9 @@ const INTERPRETERS: [&str; 12] = [
 /// Programs whose first operand is a command of its own.
 const COMMAND_ARG: [&str; 2] = ["trap", "watch"];
 
+/// The builtins whose input fills variables, a line at a time.
+const READERS: [&str; 3] = ["read", "readarray", "mapfile"];
+
 /// Programs that run on another machine or in a container: their operands
 /// name files that are not here, save what they mount.
 const REMOTE: [&str; 5] = ["ssh", "docker", "podman", "kubectl", "vagrant"];
@@ -1207,6 +1233,8 @@ struct Scan {
     /// The functions the command defines, by name: the tokens of each
     /// body, run where it is called.
     deferred: HashMap<String, Vec<Tok>>,
+    /// The `read` each defined function holds: its input is the call's.
+    deferred_reads: HashMap<String, Reader>,
     /// The functions whose body is being read: one never calls itself.
     active: Vec<String>,
     /// `declare -n r=d`: `r` names `d`.
@@ -1338,6 +1366,12 @@ enum FrameKind {
 /// A compound command or a subshell: what to restore when it closes.
 struct Frame {
     kind: FrameKind,
+    /// `while` (`Some(false)`) or `until` (`Some(true)`): a loop whose
+    /// condition is a list of its own, run while it holds — or, for
+    /// `until`, while it fails.
+    until: Option<bool>,
+    /// Where its opening token is.
+    open_at: usize,
     /// A function definition: the name, and where its body's tokens begin.
     function: Option<(String, usize)>,
     /// What the scan had reported before it opened.
@@ -1354,6 +1388,63 @@ struct Frame {
     cdable: bool,
     /// The functions defined before it opens.
     deferred: Option<HashMap<String, Vec<Tok>>>,
+}
+
+/// The names a `read`, `readarray` or `mapfile` takes, and how its input
+/// fills them: `read` splits its line among them (`read -a arr`: every
+/// word an element, the name stored as `arr[0]`); `readarray`/`mapfile`
+/// takes every line as an element, the newline kept unless `-t`.
+#[derive(Clone)]
+struct Reader {
+    names: Vec<String>,
+    lines: Option<bool>,
+}
+
+/// A loop's `do`: where its body begins, the `read` of its condition, the
+/// lines a pipeline handed that read, and its `for` list — the variable
+/// and the words, an iteration each (a `select` runs until it is told to
+/// stop, so its words are not counted).
+struct Do {
+    at: usize,
+    condition: Option<Reader>,
+    fed: Option<Feed>,
+    list: Option<(String, Vec<String>)>,
+    for_loop: bool,
+}
+
+/// What a pipeline hands a `read`: its lines, and whether they come behind
+/// lines of a file `cat` reads first — then a loop reads them all or none.
+#[derive(Clone)]
+struct Feed {
+    lines: Vec<String>,
+    late: bool,
+}
+
+/// The compound that closed last: its tokens, and the `read` it holds —
+/// a here-string, a heredoc or a substitution after its closing word is
+/// what it reads.
+struct Closed {
+    /// Its tokens, read again once its read is fed.
+    body: Vec<Tok>,
+    /// Where its closing word is.
+    end: usize,
+    /// `Some(true)` for `until`: its body runs when its condition fails,
+    /// so the read of its condition took nothing when it runs; `Some(false)`
+    /// for `while`.
+    until: Option<bool>,
+    /// How many times a `for` with a static list runs, and the words it runs on.
+    iterations: Option<usize>,
+    list: Option<(String, Vec<String>)>,
+    /// A `for` loop: with a list the scan cannot count, what its read left is unknown.
+    for_loop: bool,
+    reader: Option<Reader>,
+    /// The read is the condition's own.
+    condition: bool,
+    /// A subshell: nothing of what it reads stands after it.
+    paren: bool,
+    /// A function's body, read again at a call: what its read left is not
+    /// known to stand.
+    function: bool,
 }
 
 struct Stream<'a> {
@@ -1466,30 +1557,38 @@ struct Stream<'a> {
     search_roots: bool,
     /// `-m` was read (before `venv`).
     saw_dash_m: bool,
-    /// The names a `read`, `readarray` or `mapfile` takes, in order (`arr[0]`
-    /// for an array), and the last one's: a loop's here-string comes after
-    /// its `done`.
-    read_names: Vec<String>,
-    read_last: Vec<String>,
+    /// The `read` of the current command, and the last one read: a loop's
+    /// here-string comes after its `done`.
+    reader: Option<Reader>,
+    last_reader: Option<Reader>,
     /// An option of `read` whose value is the next word, and whether that
     /// is `-a`: the value is an array's name.
     read_value: bool,
     read_array: bool,
-    /// What a pipeline hands a `read` on its right: the first word and the rest.
-    pipe_reads: Vec<(String, String)>,
+    /// What a pipeline hands a `read` on its right.
+    pipe_reads: Vec<Feed>,
+    /// What a pipeline handed the `read` of a loop's condition: the loop
+    /// reads it at its `done`.
+    pending_fed: Option<Feed>,
     /// The file the last `>` of the command names, and whether a heredoc
     /// is still to come: its body may be written there.
     redirect_target: Option<PathBuf>,
     heredoc_pending: bool,
-    /// Where each open loop's `do` is, and the body of the loop that closed
-    /// last: its here-string may follow its `done`.
-    do_stack: Vec<usize>,
-    /// The variable and the words of the `for` list being read, and those
-    /// of the open `for` loops with several words.
+    /// The heredoc opened on this line follows a compound's closing word,
+    /// or a `read`'s names: its body is what it reads.
+    heredoc_loop: bool,
+    heredoc_reader: Option<Reader>,
+    /// Where each open loop's `do` is, and the compound that closed last:
+    /// its here-string may follow its closing word.
+    do_stack: Vec<Do>,
+    /// The variable and the words of the `for` list being read, and
+    /// whether the loop is a `select`, which runs until it is told to stop.
     for_var: Option<String>,
     for_words: Vec<String>,
-    for_stack: Vec<(String, Vec<String>)>,
-    last_loop: Option<(usize, usize)>,
+    selecting: bool,
+    last_loop: Option<Closed>,
+    /// `set -- a b`: the positional parameters being assigned.
+    set_args: Option<Vec<String>>,
     /// `cmake -E chdir DIR CMD`.
     cmake_e: bool,
     /// A prefix's option that takes a value was read.
@@ -1609,20 +1708,24 @@ impl<'a> Stream<'a> {
             loop_next: false,
             loop_set: false,
             in_for_list: false,
-            read_names: Vec::new(),
-            read_last: Vec::new(),
+            reader: None,
+            last_reader: None,
             read_value: false,
             read_array: false,
             pipe_reads: Vec::new(),
+            pending_fed: None,
             search_roots: false,
             saw_dash_m: false,
             redirect_target: None,
             heredoc_pending: false,
+            heredoc_loop: false,
+            heredoc_reader: None,
             do_stack: Vec::new(),
             for_var: None,
             for_words: Vec::new(),
-            for_stack: Vec::new(),
+            selecting: false,
             last_loop: None,
+            set_args: None,
             cmake_e: false,
             prefix_value: false,
             prefix_takes_value: false,
@@ -1686,6 +1789,18 @@ impl<'a> Stream<'a> {
                         }
                     }
                     self.heredoc_shell = false;
+                    // the heredoc is what a `read` reads: the read of this
+                    // command, or the compound whose closing word it follows
+                    if let Some(reader) = self.heredoc_reader.take() {
+                        let lines: Vec<String> = body.lines().map(str::to_string).collect();
+                        self.fill_read(&reader, &lines);
+                    } else if std::mem::take(&mut self.heredoc_loop)
+                        && let Some(loop_) = self.last_loop.take()
+                        && let Some(reader) = loop_.reader.clone()
+                    {
+                        let lines: Vec<String> = body.lines().map(str::to_string).collect();
+                        self.read_text(&reader, &lines, Some(&loop_), false);
+                    }
                 }
             }
         }
@@ -1698,12 +1813,7 @@ impl<'a> Stream<'a> {
     /// `echo 'cmd' | sh`, `cat <<'E' | bash`, `echo path | while read f`:
     /// the right side of a pipe reads what the left prints.
     fn shell_in_pipeline(&mut self) {
-        let list_end = |tok: &Tok| {
-            matches!(
-                tok,
-                Tok::Op(Op::Semi | Op::Newline | Op::And | Op::Or | Op::Bg)
-            )
-        };
+        let list_end = ends_list;
         let toks = self.toks;
         let mut left = 0usize;
         for i in 0..toks.len() {
@@ -1731,16 +1841,12 @@ impl<'a> Stream<'a> {
                 || downstream
                     .iter()
                     .any(|tok| matches!(tok, Tok::Word(word) if INTERPRETERS.contains(&basename(&word.text()))));
-            let reader = right.iter().any(|tok| {
-                matches!(tok, Tok::Word(word) if matches!(
-                    basename(&word.text()),
-                    "read" | "readarray" | "mapfile"
-                ))
-            });
+            let reader = reader_ahead(&downstream);
+            let reads = reader.is_some();
             // `echo a b | xargs …`: what xargs reads was spelled as the
             // echo's words
             if !shell
-                && !reader
+                && !reads
                 && toks[left..i].iter().any(|tok| {
                     matches!(tok, Tok::Word(word) if matches!(
                         basename(&word.text()),
@@ -1750,11 +1856,16 @@ impl<'a> Stream<'a> {
             {
                 self.static_feed = true;
             }
-            if !(shell || reader) {
+            if !(shell || reads) {
                 left = i + 1;
                 continue;
             }
             let left_toks = &toks[left..i];
+            // an `echo`/`printf` whose words expand prints what they spell
+            // where it stands: the read is filled there
+            let expands = left_toks
+                .iter()
+                .any(|tok| matches!(tok, Tok::Word(word) if word.text().contains('$')));
             // a heredoc opened on the left: its body comes at the line's end
             let heredoc = left_toks
                 .iter()
@@ -1793,20 +1904,38 @@ impl<'a> Stream<'a> {
             if shell {
                 self.scan.shell_command(&text, self.cur.clone(), false);
             }
-            if reader {
-                let line = text.lines().next().unwrap_or("");
-                let (first, rest) = line.split_once(' ').map_or((line, ""), |(a, b)| (a, b));
-                self.pipe_reads.push((first.to_string(), rest.to_string()));
+            if let Some(ahead) = reader.filter(|_| !expands) {
+                self.pipe_reads.push(Feed {
+                    lines: fed_lines(&text, ahead.lines),
+                    late: ahead.late,
+                });
             }
             left = i + 1;
         }
     }
 
+    /// Whether only redirects stand between the loop's `done` and the
+    /// token at `from`: what follows is the loop's own input.
+    fn redirects_since(&self, end: usize, from: usize) -> bool {
+        let between = &self.toks[(end + 1).min(from)..from];
+        between.iter().enumerate().all(|(k, tok)| match tok {
+            Tok::Op(op) => op.is_redirect() || *op == Op::ToFile || *op == Op::DupOrFile,
+            Tok::Word(_) => {
+                k == 0
+                    || matches!(between[k - 1], Tok::Op(op) if op.is_redirect() || op == Op::DupOrFile)
+            }
+            _ => false,
+        })
+    }
+
     /// `xargs` runs a command that only prints: what it hands on is text.
     fn xargs_text(&self) -> bool {
-        self.xargs_cmd
-            .as_deref()
-            .is_some_and(|c| matches!(basename(c), "echo" | "printf" | "true" | "false" | ":"))
+        self.xargs_cmd.as_deref().is_some_and(|c| {
+            matches!(
+                basename(c),
+                "yes" | "echo" | "printf" | "true" | "false" | ":"
+            )
+        })
     }
 
     /// The command prints text (`echo`, `printf`): its words are no names.
@@ -1814,7 +1943,7 @@ impl<'a> Stream<'a> {
         self.program
             .as_deref()
             .map(basename)
-            .is_some_and(|p| matches!(p, "echo" | "printf" | "true" | "false" | ":"))
+            .is_some_and(|p| matches!(p, "yes" | "echo" | "printf" | "true" | "false" | ":"))
     }
 
     /// A shell is the command here, or was named earlier in it.
@@ -1836,11 +1965,22 @@ impl<'a> Stream<'a> {
                 self.operand = Some(Operand::Delimiter);
                 self.heredoc_pending = true;
                 self.heredoc_shell = self.feeds_shell();
+                // `done <<E`: the body is what the closed loop reads
+                self.heredoc_loop = self
+                    .last_loop
+                    .as_ref()
+                    .is_some_and(|closed| self.redirects_since(closed.end, *i - 1));
+                // `read c <<E`: the body is what the read takes
+                self.heredoc_reader = self.reader.take();
             }
             Op::HereString => self.operand = Some(Operand::HereString),
             // `bash < <(…)`, `source <(…)`: the shell runs what it prints
             Op::Process { input: true }
-                if self.feeds_shell() || self.last_loop.is_some_and(|(_, end)| end + 3 == *i) =>
+                if self.feeds_shell()
+                    || self
+                        .last_loop
+                        .as_ref()
+                        .is_some_and(|closed| self.redirects_since(closed.end, *i - 1)) =>
             {
                 self.proc_start = Some(*i + 1);
                 self.proc_at = Some(*i - 1);
@@ -1861,6 +2001,29 @@ impl<'a> Stream<'a> {
             }
             // each segment of a pipeline runs in a subshell
             Op::Pipe | Op::PipeBoth => {
+                // `echo "$x" | while read c`: what the echo prints, spelled
+                // now that its words are expanded
+                if self.text_program()
+                    && !self.printf_words.is_empty()
+                    && self.printf_name.is_none()
+                {
+                    let downstream: Vec<&Tok> = self.toks[*i..]
+                        .iter()
+                        .take_while(|tok| !ends_list(tok))
+                        .collect();
+                    if let Some(ahead) = reader_ahead(&downstream).filter(|ahead| !ahead.late) {
+                        let words: Vec<Word> =
+                            std::iter::once(plain_word(self.program.as_deref().unwrap_or("echo")))
+                                .chain(self.printf_words.iter().map(|text| plain_word(text)))
+                                .collect();
+                        if let Some(out) = printed(&words, 0, &self.scan.written.clone()) {
+                            self.pipe_reads.push(Feed {
+                                lines: fed_lines(&out, ahead.lines),
+                                late: false,
+                            });
+                        }
+                    }
+                }
                 self.end_list();
                 self.cur = self.pipe_start.clone();
                 self.piped = true;
@@ -1973,7 +2136,7 @@ impl<'a> Stream<'a> {
                 if self.function_body {
                     self.fn_body_at = Some(*i);
                 }
-                self.push_frame(FrameKind::Paren);
+                self.push_frame(FrameKind::Paren, None, *i - 1);
                 self.list_boundary();
             }
             Op::Dup | Op::Process { .. } => {}
@@ -1994,7 +2157,6 @@ impl<'a> Stream<'a> {
                         _ => None,
                     });
                     let proc_at = self.proc_at.take();
-                    let last = self.last_loop;
                     if let Some(out) = body.or_else(|| printed(&words, 0, &self.scan.written)) {
                         let same = self.proc_same_shell;
                         if self.proc_feeds_shell {
@@ -2003,23 +2165,14 @@ impl<'a> Stream<'a> {
                             if same {
                                 self.cur = left;
                             }
-                        } else if !self.read_last.is_empty()
-                            && self
-                                .last_loop
-                                .is_some_and(|(_, end)| Some(end + 2) == proc_at)
+                        } else if let Some(closed) = self.last_loop.take().filter(|closed| {
+                            proc_at.is_some_and(|at| self.redirects_since(closed.end, at))
+                        }) && let Some(reader) = closed.reader.clone()
                         {
                             // `while read f; do …; done < <(…)`: the loop's read
                             // takes what it prints; the body is read again
-                            self.last_loop = None;
-                            let line = out.lines().next().unwrap_or("");
-                            let (first, rest) =
-                                line.split_once(' ').map_or((line, ""), |(a, b)| (a, b));
-                            let names = std::mem::take(&mut self.read_last);
-                            self.fill_read(names, first.to_string(), rest.to_string());
-                            if let Some((start, end)) = last {
-                                let body = self.toks[start..end].to_vec();
-                                let _ = Stream::new(self.scan, &body, self.cur.clone()).run();
-                            }
+                            let lines: Vec<String> = out.lines().map(str::to_string).collect();
+                            self.read_text(&reader, &lines, Some(&closed), false);
                         }
                     }
                 }
@@ -2040,12 +2193,28 @@ impl<'a> Stream<'a> {
                     self.cdable = frame.cdable;
                     self.scan.vars = frame.vars.unwrap_or_default();
                     self.scan.deferred = frame.deferred.unwrap_or_default();
+                    let definition = frame.function.is_some();
                     if let Some((name, start)) = frame.function
                         && start < *i
                     {
                         self.scan.out.truncate(frame.out_len);
                         let body = self.toks[start..*i - 1].to_vec();
                         self.scan.deferred.insert(name, body);
+                    }
+                    // the subshell that closed, for the input that may follow its `)`
+                    if !definition {
+                        self.last_loop = self.last_reader.clone().map(|reader| Closed {
+                            body: self.toks[frame.open_at + 1..*i - 1].to_vec(),
+                            end: *i - 1,
+                            until: None,
+                            iterations: None,
+                            list: None,
+                            reader: Some(reader),
+                            condition: false,
+                            paren: true,
+                            for_loop: false,
+                            function: false,
+                        });
                     }
                 }
                 self.list_boundary();
@@ -2071,10 +2240,12 @@ impl<'a> Stream<'a> {
         }
     }
 
-    fn push_frame(&mut self, kind: FrameKind) {
+    fn push_frame(&mut self, kind: FrameKind, until: Option<bool>, open_at: usize) {
         let function = std::mem::take(&mut self.function_body);
         self.frames.push(Frame {
             kind,
+            until,
+            open_at,
             function: function.then(|| {
                 (
                     self.fn_name.take().unwrap_or_default(),
@@ -2175,6 +2346,14 @@ impl<'a> Stream<'a> {
         if !self.heredoc_pending {
             self.redirect_target = None;
         }
+        // `set -- a b`: the positional parameters
+        if let Some(args) = self.set_args.take() {
+            for (n, arg) in args.iter().enumerate() {
+                self.remember(&format!("{}", n + 1), arg, false);
+            }
+            self.remember("@", &args.join("\n"), false);
+            self.remember("*", &args.join(" "), false);
+        }
         self.printf_v = false;
         self.declare_n = false;
         self.shopt_set = false;
@@ -2187,15 +2366,22 @@ impl<'a> Stream<'a> {
         self.pattern_next = false;
         self.in_for_list = false;
         self.echo_piped = false;
-        // a `read` fed by a pipeline: its names are known now
-        if let Some((first, rest)) = self.pipe_reads.first().cloned()
-            && !self.read_names.is_empty()
-        {
-            let names = std::mem::take(&mut self.read_names);
-            self.fill_read(names, first, rest);
-            self.pipe_reads.remove(0);
+        // a `read` fed by a pipeline: its names are known now, and the lines
+        // stay for the loop whose condition the read is
+        self.pending_fed = None;
+        if let Some(reader) = self.reader.take() {
+            self.last_reader = Some(reader.clone());
+            // behind a file's lines, the read takes the file's: nothing known
+            if let Some(feed) = self.pipe_reads.first().cloned() {
+                self.pipe_reads.remove(0);
+                if feed.late {
+                    self.forget(&reader);
+                } else {
+                    self.fill_read(&reader, &feed.lines);
+                }
+                self.pending_fed = Some(feed);
+            }
         }
-        self.read_names.clear();
         self.read_value = false;
         self.search_roots = false;
         self.saw_dash_m = false;
@@ -2219,13 +2405,13 @@ impl<'a> Stream<'a> {
 
     /// `{`, `if`, `while`…: the lists inside are its own; its `cd` stays
     /// in this shell.
-    fn open_compound(&mut self) {
-        self.open_kind(FrameKind::Group);
+    fn open_compound(&mut self, until: Option<bool>, open_at: usize) {
+        self.open_kind(FrameKind::Group, until, open_at);
     }
 
-    fn open_kind(&mut self, kind: FrameKind) {
+    fn open_kind(&mut self, kind: FrameKind, until: Option<bool>, open_at: usize) {
         self.end_list();
-        self.push_frame(kind);
+        self.push_frame(kind, until, open_at);
         self.list_boundary();
         // the body may never run — a brace group's always does
         if kind != FrameKind::Brace {
@@ -2238,21 +2424,67 @@ impl<'a> Stream<'a> {
     fn close_compound(&mut self, end: usize) {
         self.unset_f = false;
         self.end_list();
-        // the loop that closes: its body, for the here-string that may feed its `read`
-        if matches!(self.toks.get(end), Some(Tok::Word(word)) if word.text() == "done")
-            && let Some(do_at) = self.do_stack.pop()
-        {
-            self.last_loop = Some((do_at + 1, end));
+        let do_ = if matches!(self.toks.get(end), Some(Tok::Word(word)) if word.text() == "done") {
+            self.do_stack.pop()
+        } else {
+            None
+        };
+        // the compound that closes, for the input that may follow its closing word
+        let closed = self
+            .frames
+            .last()
+            .filter(|f| f.kind != FrameKind::Paren)
+            .map(|frame| {
+                let list = do_
+                    .as_ref()
+                    .and_then(|d| d.list.clone())
+                    .filter(|(_, words)| !words.iter().any(|word| has_glob(word)));
+                Closed {
+                    body: self.toks[do_.as_ref().map_or(frame.open_at + 1, |d| d.at + 1)..end]
+                        .to_vec(),
+                    end,
+                    until: frame.until,
+                    iterations: list.as_ref().map(|(_, words)| words.len()),
+                    list,
+                    for_loop: do_.as_ref().is_some_and(|d| d.for_loop),
+                    reader: do_
+                        .as_ref()
+                        .and_then(|d| d.condition.clone())
+                        .or_else(|| self.last_reader.clone()),
+                    condition: do_.as_ref().is_some_and(|d| d.condition.is_some()),
+                    paren: false,
+                    function: false,
+                }
+            });
+        if let Some(do_) = do_ {
             // the other words of a `for` list: the body is read for each
-            if let Some((var, words)) = self.for_stack.pop() {
-                let body = self.toks[do_at + 1..end].to_vec();
+            if let Some((var, words)) = do_.list.clone().filter(|(_, words)| words.len() > 1) {
+                let body = self.toks[do_.at + 1..end].to_vec();
                 let outer = self.scan.vars.clone();
-                for word in words.into_iter().skip(1) {
-                    self.remember(&var, &word, false);
+                for word in words.iter().skip(1) {
+                    self.remember(&var, word, false);
                     let _ = Stream::new(self.scan, &body, self.cur.clone()).run();
                 }
                 self.scan.vars = outer;
             }
+            // a pipeline feeds the `read` of the condition, and no redirect
+            // of the loop's own follows: those lines are its input
+            let redirected = matches!(
+                self.toks.get(end + 1),
+                Some(Tok::Op(op)) if op.is_redirect()
+                    || matches!(op, Op::ToFile | Op::DupOrFile | Op::HereString | Op::Process { .. })
+            );
+            let fed = do_.fed.filter(|_| !redirected);
+            if let (Some(feed), Some(closed)) = (fed, closed.as_ref())
+                && let Some(reader) = closed.reader.clone()
+            {
+                self.read_text(&reader, &feed.lines, Some(closed), feed.late);
+                self.last_loop = None;
+            } else {
+                self.last_loop = closed;
+            }
+        } else {
+            self.last_loop = closed;
         }
         if self
             .frames
@@ -2274,6 +2506,10 @@ impl<'a> Stream<'a> {
                 self.scan.vars = frame.vars.clone().unwrap_or_default();
                 self.scan.deferred = frame.deferred.clone().unwrap_or_default();
                 let body = self.toks[start..end.min(self.toks.len())].to_vec();
+                // the read its body holds: a call's here-string is its input
+                if let Some(reader) = self.last_reader.clone() {
+                    self.scan.deferred_reads.insert(name.clone(), reader);
+                }
                 self.scan.deferred.insert(name, body);
             } else if frame.kind == FrameKind::Brace {
                 // a brace group always runs: the command stands where it left
@@ -2309,26 +2545,26 @@ impl<'a> Stream<'a> {
         }
         // `$(pwd)`, `` `pwd` `` and what an `echo` prints are spelled into the word;
         // a word that is only a substitution hands what it prints to word splitting
-        let mut text = String::new();
+        let mut pieces: Vec<(String, bool)> = Vec::new();
         let mut unknown = false;
         let printed = word.parts.len() == 1 && matches!(word.parts[0], Part::Script(_));
         for part in &word.parts {
             match part {
-                Part::Text { text: run, .. } => text.push_str(run),
+                Part::Text { text: run, quoted } => pieces.push((run.clone(), *quoted)),
                 Part::Script(body) => match static_output(body, 0, &self.scan.written) {
                     Some(out) => {
                         if printed && !self.text_program() {
                             self.scan.command(&out, self.cur.clone());
                         }
-                        text.push_str(&out);
+                        pieces.push((out, true));
                     }
-                    None if is_pwd(body) => text.push_str("$PWD"),
+                    None if is_pwd(body) => pieces.push(("$PWD".to_string(), true)),
                     None => unknown = true,
                 },
             }
         }
         self.expand_unknown = false;
-        let text = self.expand(&text);
+        let (text, fields) = self.expand_word(&pieces);
         let unknown = unknown || self.expand_unknown;
         // `${PWD:0:$(…)}\/secret\/x`: the part the scan cannot spell is any
         // directory; what follows it is read
@@ -2392,45 +2628,31 @@ impl<'a> Stream<'a> {
                         {
                             self.spell(&name, word.glob_is_quoted());
                         }
-                    } else if !self.read_names.is_empty() || !self.read_last.is_empty() {
-                        // `read d <<< secret`: the first name takes the first
-                        // word, the last one the rest
-                        let from_last = self.read_names.is_empty();
-                        let names = if from_last {
-                            std::mem::take(&mut self.read_last)
+                    } else {
+                        // the text is what a `read` reads: the one of this
+                        // command, or the one of the compound whose closing
+                        // word only redirects precede — its body is read again
+                        let closeable = self
+                            .last_loop
+                            .as_ref()
+                            .is_some_and(|closed| self.redirects_since(closed.end, next - 2));
+                        let closed = if closeable {
+                            self.last_loop.take()
                         } else {
-                            std::mem::take(&mut self.read_names)
+                            None
                         };
-                        let (first, rest) = text
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .split_once(' ')
-                            .map_or((text.as_str(), ""), |(a, b)| (a, b));
-                        self.fill_read(names, first.to_string(), rest.to_string());
-                        // a loop's body read the variables before the
-                        // here-string was known: it is read again
-                        // only redirects may stand between the `done` and
-                        // its here-string
-                        let between = &self.toks[(self.last_loop.map_or(0, |(_, e)| e) + 1)
-                            .min(next.saturating_sub(2))
-                            ..next.saturating_sub(2)];
-                        let clear = between.iter().enumerate().all(|(k, tok)| match tok {
-                            Tok::Op(op) => op.is_redirect() || *op == Op::ToFile || *op == Op::DupOrFile,
-                            Tok::Word(_) => {
-                                k == 0
-                                    || matches!(between[k - 1], Tok::Op(op) if op.is_redirect() || op == Op::DupOrFile)
+                        let reader = self
+                            .reader
+                            .take()
+                            .or_else(|| closed.as_ref().and_then(|closed| closed.reader.clone()));
+                        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                        if let Some(reader) = reader {
+                            match closed {
+                                Some(closed) => {
+                                    self.read_text(&reader, &lines, Some(&closed), false)
+                                }
+                                None => self.fill_read(&reader, &lines),
                             }
-                            _ => false,
-                        });
-                        if from_last
-                            && clear
-                            && let Some((start, end)) = self.last_loop
-                            && end < next
-                        {
-                            self.last_loop = None;
-                            let body = self.toks[start..end].to_vec();
-                            let _ = Stream::new(self.scan, &body, self.cur.clone()).run();
                         }
                     }
                 }
@@ -2478,7 +2700,7 @@ impl<'a> Stream<'a> {
             self.func = 0;
             self.function_body = true;
             self.fn_body_at = Some(next);
-            self.open_compound();
+            self.open_compound(None, next - 1);
             return;
         }
         self.func = 0;
@@ -2526,18 +2748,38 @@ impl<'a> Stream<'a> {
             self.program = Some(text.clone());
             return;
         }
+        // `$c` with `c='cat secret/x'`: the whitespace an unquoted expansion
+        // brings makes fields of the word, each a word of its own (an
+        // assignment keeps its value whole, a comparison splits nothing)
+        if fields.len() > 1
+            && !self.in_test
+            && !self.script_arg
+            && !(word.bare_start && assignment(&word.text()).is_some())
+        {
+            for field in fields {
+                self.word(&plain_word(&field), next);
+            }
+            return;
+        }
         // the command word, behind the words that precede it
         if self.program.is_none() {
             match text.as_str() {
                 "function" => self.func = 1,
                 "time" => self.time = true,
-                "for" | "select" => {
-                    self.open_compound();
+                "for" => {
+                    self.open_compound(None, next - 1);
                     self.loop_next = true;
                 }
-                "{" => self.open_kind(FrameKind::Brace),
-                "if" | "while" | "until" => self.open_compound(),
-                "case" => self.open_kind(FrameKind::Case),
+                "select" => {
+                    self.open_compound(None, next - 1);
+                    self.loop_next = true;
+                    self.selecting = true;
+                }
+                "{" => self.open_kind(FrameKind::Brace, None, next - 1),
+                "if" => self.open_compound(None, next - 1),
+                "while" => self.open_compound(Some(false), next - 1),
+                "until" => self.open_compound(Some(true), next - 1),
+                "case" => self.open_kind(FrameKind::Case, None, next - 1),
                 "}" | "done" | "esac" | "fi" => self.close_compound(next - 1),
                 prefix if PREFIXES.contains(&prefix) => {
                     self.builtin_prefix = true;
@@ -2547,14 +2789,29 @@ impl<'a> Stream<'a> {
                 "do" => {
                     self.loop_var = None;
                     self.in_for_list = false;
-                    self.do_stack.push(next - 1);
-                    // a `for` over several words: its body is read for each
-                    if let Some(var) = self.for_var.take()
-                        && self.for_words.len() > 1
+                    // a `for`: the words of its list, an iteration each
+                    let for_loop = self.for_var.is_some() && !self.selecting;
+                    let list = self
+                        .for_var
+                        .take()
+                        .filter(|_| for_loop)
+                        .map(|var| (var, std::mem::take(&mut self.for_words)));
+                    self.selecting = false;
+                    // a pipeline fed the read of the condition: the lines are
+                    // the loop's, read at its `done` — the body is read again
+                    let fed = self.pending_fed.take();
+                    if fed.is_some()
+                        && let Some(reader) = self.last_reader.clone()
                     {
-                        self.for_stack
-                            .push((var, std::mem::take(&mut self.for_words)));
+                        self.forget(&reader);
                     }
+                    self.do_stack.push(Do {
+                        at: next - 1,
+                        condition: self.last_reader.clone(),
+                        fed,
+                        list,
+                        for_loop,
+                    });
                     self.for_words.clear();
                 }
                 "!" | "]]" | "then" | "elif" | "else" | "in" | "coproc" => {}
@@ -2621,9 +2878,9 @@ impl<'a> Stream<'a> {
                         for (n, arg) in args.iter().enumerate() {
                             self.remember(&format!("{}", n + 1), arg, false);
                         }
-                        let joined = args.join(" ");
-                        self.remember("@", &joined, false);
-                        self.remember("*", &joined, false);
+                        // `"$@"` is each argument, `"$*"` them joined
+                        self.remember("@", &args.join("\n"), false);
+                        self.remember("*", &args.join(" "), false);
                         self.scan.active.push(text.clone());
                         let left = Stream::new(self.scan, &body, from).run();
                         self.scan.active.pop();
@@ -2634,6 +2891,22 @@ impl<'a> Stream<'a> {
                             self.pushed = std::mem::take(&mut self.scan.left_pushed);
                         } else {
                             self.scan.vars = outer;
+                        }
+                        // a here-string after the call is the function's input:
+                        // its body is read again for it
+                        if let Some(reader) = self.scan.deferred_reads.get(&text).cloned() {
+                            self.last_loop = Some(Closed {
+                                body,
+                                end: next - 1,
+                                until: None,
+                                iterations: None,
+                                list: None,
+                                for_loop: false,
+                                reader: Some(reader),
+                                condition: false,
+                                paren: false,
+                                function: true,
+                            });
                         }
                         return;
                     }
@@ -2647,9 +2920,10 @@ impl<'a> Stream<'a> {
                         let first = elements.first().cloned().unwrap_or_default();
                         self.scan.vars.insert(name.to_string(), first.clone());
                         self.scan.vars.insert(format!("{name}[0]"), first);
+                        // the elements, one per line: `${NAME[2]}` finds its own
                         self.scan
                             .vars
-                            .insert(format!("{name}[@]"), elements.join(" "));
+                            .insert(format!("{name}[@]"), elements.join("\n"));
                         for element in &elements {
                             for spelled in value_names(element, false, None) {
                                 self.spell(&spelled, false);
@@ -3084,16 +3358,23 @@ impl<'a> Stream<'a> {
         // `read d`, `read -a arr`, `mapfile -t lines`: the variables the
         // input fills, arrays by their first element
         if matches!(program, Some("read" | "readarray" | "mapfile")) {
-            let array_form = program != Some("read");
+            let mapfile = program != Some("read");
             if text.starts_with('-') && text.len() > 1 {
                 self.read_value = matches!(
                     text.as_str(),
                     "-a" | "-p" | "-d" | "-n" | "-N" | "-t" | "-u" | "-i" | "-O" | "-S" | "-c"
-                ) && !(array_form && matches!(text.as_str(), "-t" | "-c"));
+                ) && !(mapfile && matches!(text.as_str(), "-t" | "-c"));
                 self.read_array = text == "-a";
+                // `mapfile -t`: the newline is taken off every line
+                if mapfile
+                    && text == "-t"
+                    && let Some(reader) = self.reader.as_mut()
+                {
+                    reader.lines = Some(true);
+                }
                 return;
             }
-            if self.read_value {
+            let array = if self.read_value {
                 self.read_value = false;
                 // `-a arr`: the value is the array's name; any other
                 // option's value is a prompt, a size, a delimiter
@@ -3101,22 +3382,24 @@ impl<'a> Stream<'a> {
                     return;
                 }
                 self.read_array = false;
-                self.read_names.push(format!("{text}[0]"));
-                self.read_last = self.read_names.clone();
+                true
+            } else {
+                mapfile
+            };
+            let Some(reader) = self.reader.as_mut() else {
                 return;
-            }
-            let name = if array_form {
+            };
+            reader.names.push(if array {
                 format!("{text}[0]")
             } else {
                 text.clone()
-            };
-            self.read_names.push(name.clone());
-            self.read_last = self.read_names.clone();
+            });
+            self.last_reader = self.reader.clone();
             return;
         }
         // `echo`, `printf`: what they print is text, unless a pipeline reads
         // it; `printf -v d …` assigns it; `echo '…' > s.sh` writes it
-        if matches!(program, Some("echo" | "printf")) {
+        if matches!(program, Some("yes" | "echo" | "printf")) {
             if program == Some("printf") && text == "-v" {
                 self.printf_v = true;
             } else if program == Some("printf") && self.printf_v {
@@ -3163,9 +3446,22 @@ impl<'a> Stream<'a> {
         if program == Some("mkdir") && text.starts_with('-') && text.contains('p') {
             self.mkdir_p = true;
         }
-        if program == Some("set") && text == "-a" {
-            self.export_all = true;
-            return;
+        if program == Some("set") {
+            // `set -- a b`: the positional parameters, none of them a path
+            if text == "--" {
+                self.set_args = Some(Vec::new());
+                return;
+            }
+            if let Some(args) = self.set_args.as_mut()
+                && !text.starts_with('-')
+            {
+                args.push(text.clone());
+                return;
+            }
+            if text == "-a" {
+                self.export_all = true;
+                return;
+            }
         }
         // `touch -d DATE`: the value is a date
         if program == Some("touch") && matches!(text.as_str(), "-d" | "--date") {
@@ -3420,6 +3716,13 @@ impl<'a> Stream<'a> {
     fn start_program(&mut self, text: &str, next: usize) {
         self.program = Some(text.to_string());
         self.shopt_set = false;
+        // a `read` names its variables later; `read` alone fills `REPLY`
+        if READERS.contains(&basename(text)) {
+            self.reader = Some(Reader {
+                names: Vec::new(),
+                lines: (basename(text) != "read").then_some(false),
+            });
+        }
         self.find_roots = basename(text) == "find";
         self.archive = matches!(basename(text), "tar" | "unzip").then(|| (false, false, 0));
         self.archive_glued = false;
@@ -3453,7 +3756,7 @@ impl<'a> Stream<'a> {
             "[[" => self.in_test = true,
             command if COMMAND_ARG.contains(&command) => self.script_arg = true,
             base if INTERPRETERS.contains(&base) => self.interp = true,
-            "echo" | "printf" => {
+            "yes" | "echo" | "printf" => {
                 self.echo_piped = self.piped_ahead(next);
                 if self.echo_piped {
                     // what it hands on is names, spelled as it prints them
@@ -3690,7 +3993,74 @@ impl<'a> Stream<'a> {
         if depth > 8 {
             return text.to_string();
         }
-        // `/proc/self/cwd` is whoever reads it: for the shell, this directory
+        let expanded = self.references(text, depth, &mut |_, _, _| {});
+        self.spelled_at(expanded)
+    }
+
+    /// A word's pieces (its text, and whether each is quoted) expanded:
+    /// the text it spells, and its fields — the whitespace an unquoted
+    /// expansion brings separates them, and so does every element of an
+    /// array expansion; the rest of the word stays glued to the first
+    /// field and the last.
+    fn expand_word(&mut self, pieces: &[(String, bool)]) -> (String, Vec<String>) {
+        let mut whole = String::new();
+        let mut fields: Vec<String> = Vec::new();
+        let mut field = String::new();
+        for (run, quoted) in pieces {
+            self.references(run, 0, &mut |value, form, elements| {
+                whole.push_str(value);
+                // `"${d[*]}"`: the elements joined by a blank
+                let joined = form.is_some_and(|form| {
+                    matches!(
+                        reference(form),
+                        Ref::Name(name, _) | Ref::Slice { name, .. } if name == "*" || name.ends_with("[*]")
+                    )
+                });
+                let value = if joined && *quoted && !elements {
+                    value.replace('\n', " ")
+                } else {
+                    value.to_string()
+                };
+                // `${x:-"a b"}`: a word quoted inside the expansion splits nothing
+                let quoted = *quoted
+                    || matches!(
+                        form.map(reference),
+                        Some(Ref::Default { word, .. }) if word.contains(['"', '\''])
+                    );
+                let separators: &[char] = if form.is_some() && !quoted {
+                    // unquoted: the whitespace the expansion brings splits it
+                    &[' ', '\t', '\n']
+                } else if elements {
+                    // `"$@"`, `"${d[@]}"`: every element a word, whatever it holds
+                    &['\n']
+                } else {
+                    field.push_str(&value);
+                    return;
+                };
+                // what follows a separator is a field of its own
+                for (k, piece) in value.split(separators).enumerate() {
+                    if k > 0 {
+                        fields.push(std::mem::take(&mut field));
+                    }
+                    field.push_str(piece);
+                }
+            });
+        }
+        fields.push(field);
+        while fields.len() > 1 && fields.last().is_some_and(|f| f.is_empty()) {
+            fields.pop();
+        }
+        fields[0] = self.spelled_at(std::mem::take(&mut fields[0]));
+        if fields.len() == 1 {
+            let only = fields[0].clone();
+            return (only, fields);
+        }
+        (self.spelled_at(whole), fields)
+    }
+
+    /// `/proc/self/cwd` is whoever reads it: for the shell, this directory;
+    /// a leading `~+`, `~-` or `~N` is the directory stack.
+    fn spelled_at(&mut self, text: String) -> String {
         for prefix in ["/proc/self/cwd", "/proc/$$/cwd", "/proc/thread-self/cwd"] {
             if let Some(rest) = text.strip_prefix(prefix)
                 && (rest.is_empty() || rest.starts_with('/'))
@@ -3707,7 +4077,7 @@ impl<'a> Stream<'a> {
                 .iter()
                 .any(|name| glob_match(who.as_bytes(), name.as_bytes()))
         {
-            return self.expand_at(&format!("{}{}", self.cur.display(), &tail[3..]), depth);
+            return format!("{}{}", self.cur.display(), &tail[3..]);
         }
         if let Some(stack) = text.strip_prefix('~').filter(|r| !r.starts_with('/'))
             && !stack.is_empty()
@@ -3722,18 +4092,31 @@ impl<'a> Stream<'a> {
             if let Some(dir) = self.stack_dir(sign, number) {
                 return format!("{}{}", dir.display(), &digits[n..]);
             }
-            return text.to_string();
         }
-        if !text.contains('$') {
-            return text.to_string();
-        }
+        text
+    }
+
+    /// The `$` references of `text` expanded one after the other: `take`
+    /// sees each one's value, the reference it came from, and whether it
+    /// is every element of an array (`$@`, `${NAME[@]}`), and the literal
+    /// runs between them.
+    fn references(
+        &mut self,
+        text: &str,
+        depth: u8,
+        take: &mut dyn FnMut(&str, Option<&str>, bool),
+    ) -> String {
         let mut out = String::new();
         let mut rest = text;
         while let Some(at) = rest.find('$') {
             let (before, from) = rest.split_at(at);
+            take(before, None, false);
             out.push_str(before);
+            let mark = out.len();
+            let mut elements = false;
             let len = match reference(from) {
                 Ref::Name(name, len) => {
+                    elements = self.every(name);
                     match self.known(name) {
                         Some(value) => out.push_str(&value),
                         None => out.push_str(&from[..len]),
@@ -3804,10 +4187,12 @@ impl<'a> Stream<'a> {
                     take,
                     len,
                 } => {
-                    // an array's slice is of its elements
+                    elements = self.every(name);
+                    // an array's slice is of its elements (`[*]` too: with an
+                    // offset it stands for them one by one)
                     let sliced = self.known(name).map(|value| {
-                        if name.ends_with("[@]") {
-                            let items: Vec<&str> = value.split(' ').collect();
+                        if self.every(name) || name.ends_with("[*]") {
+                            let items: Vec<&str> = value.split('\n').collect();
                             let from = if start < 0 {
                                 items.len().saturating_sub((-start) as usize)
                             } else {
@@ -3818,7 +4203,8 @@ impl<'a> Stream<'a> {
                                 .skip(from)
                                 .take(take.unwrap_or(usize::MAX))
                                 .collect::<Vec<_>>()
-                                .join(" ")
+                                // every element of an array stays one of its own
+                                .join(if self.every(name) { "\n" } else { " " })
                         } else {
                             let count = value.chars().count();
                             let from = if start < 0 {
@@ -3865,10 +4251,18 @@ impl<'a> Stream<'a> {
                     len
                 }
             };
+            take(&out[mark..], Some(&from[..len]), elements);
             rest = &from[len..];
         }
+        take(rest, None, false);
         out.push_str(rest);
         out
+    }
+
+    /// Whether `$@` or `${NAME[@]}` is every element of an array the
+    /// command assigned (a scalar named as an array is its one value).
+    fn every(&self, name: &str) -> bool {
+        (name == "@" || name.ends_with("[@]")) && self.scan.vars.contains_key(name)
     }
 
     fn known(&self, name: &str) -> Option<String> {
@@ -3889,24 +4283,40 @@ impl<'a> Stream<'a> {
             }
         }
         let name = current.as_str();
-        // `arr[2]`: the element of an array the command assigned
+        // `arr[2]`, `arr[-1]`, `arr[1+0]`, `arr[i]`: an element of an array
+        // the command assigned, at an index read as arithmetic (a negative
+        // one counts from the end)
         if let Some((base, index)) = name.split_once('[')
             && let Some(index) = index.strip_suffix(']')
-            && let Ok(index) = index.parse::<usize>()
-            && index > 0
-            && let Some(elements) = self.scan.vars.get(&format!("{base}[@]"))
+            && let Some(elements) = self
+                .scan
+                .vars
+                .get(&format!("{base}[@]"))
+                .map(|all| all.split('\n').collect::<Vec<_>>())
+            && let Some(at) = arith(index, 4, &|n| self.known(n))
+            && let Some(at) = usize::try_from(at)
+                .ok()
+                .or_else(|| elements.len().checked_sub(at.unsigned_abs()))
+            && at > 0
         {
-            return elements.split(' ').nth(index).map(str::to_string);
+            return elements.get(at).map(|element| element.to_string());
         }
         match name {
             "PWD" => spelled(&self.cur),
             "OLDPWD" => self.oldpwd.as_deref().and_then(spelled),
             "HOME" => self.scan.home.as_deref().and_then(spelled),
-            // a scalar named as an array: `${NAME[@]}` is its value
+            // a scalar named as an array: `${NAME[@]}`, `${NAME[*]}` and
+            // `${NAME[0]}` are its value; an array's `[*]` is its elements
             other => self.scan.vars.get(other).cloned().or_else(|| {
+                if let Some(base) = other.strip_suffix("[*]")
+                    && let Some(all) = self.scan.vars.get(&format!("{base}[@]"))
+                {
+                    return Some(all.clone());
+                }
                 let base = other
                     .strip_suffix("[@]")
-                    .or_else(|| other.strip_suffix("[*]"))?;
+                    .or_else(|| other.strip_suffix("[*]"))
+                    .or_else(|| other.strip_suffix("[0]"))?;
                 self.known(base)
             }),
         }
@@ -3927,20 +4337,163 @@ impl<'a> Stream<'a> {
         }
     }
 
-    /// What a `read` takes from a line: the first name the first word, the
-    /// last one the rest (an array's first element the whole line).
-    fn fill_read(&mut self, names: Vec<String>, first: String, rest: String) {
-        let array = names.first().is_some_and(|n| n.ends_with("[0]"));
-        if let Some(name) = names.first() {
-            let taken = if array {
-                format!("{first} {rest}").trim_end().to_string()
-            } else {
-                first
-            };
-            self.remember(name, &taken, false);
+    /// What a `read` takes from the lines it is given: `read` splits the
+    /// first among its names — the first name the first word, the last one
+    /// the rest (`read -a arr`: every word an element; no name: `REPLY`
+    /// takes the line) — and `mapfile` every line an element.
+    fn fill_read(&mut self, reader: &Reader, lines: &[String]) {
+        // `mapfile` without `-t` keeps the newline on every line: no element is a path
+        if reader.lines == Some(false) {
+            return;
         }
-        if let Some(last) = names.last().filter(|_| names.len() >= 2) {
-            self.remember(last.as_str(), &rest, false);
+        if let Some(trim) = reader.lines {
+            let elements: Vec<String> = lines
+                .iter()
+                .map(|line| {
+                    if trim {
+                        line.clone()
+                    } else {
+                        format!("{line}\n")
+                    }
+                })
+                .collect();
+            let first = elements.first().cloned().unwrap_or_default();
+            if let Some(base) = reader
+                .names
+                .first()
+                .and_then(|name| name.strip_suffix("[0]"))
+            {
+                self.remember(base, &first, false);
+                self.remember(&format!("{base}[0]"), &first, false);
+                self.scan
+                    .vars
+                    .insert(format!("{base}[@]"), elements.join("\n"));
+            }
+            return;
+        }
+        let words = fields(lines.first().map_or("", String::as_str), &self.ifs());
+        if let Some(base) = reader
+            .names
+            .first()
+            .and_then(|name| name.strip_suffix("[0]"))
+        {
+            // `read -a arr`: every word an element
+            let first = words.first().copied().unwrap_or_default();
+            self.remember(base, first, false);
+            self.remember(&format!("{base}[0]"), first, false);
+            self.scan
+                .vars
+                .insert(format!("{base}[@]"), words.join("\n"));
+            return;
+        }
+        let names: Vec<&str> = if reader.names.is_empty() {
+            vec!["REPLY"]
+        } else {
+            reader.names.iter().map(String::as_str).collect()
+        };
+        for (k, name) in names.iter().enumerate() {
+            let value = if k + 1 == names.len() {
+                words[k.min(words.len())..].join(" ")
+            } else {
+                words.get(k).copied().unwrap_or_default().to_string()
+            };
+            self.remember(name, &value, false);
+        }
+    }
+
+    /// The names of a read name nothing from here on: what a loop left in
+    /// them is not known to stand.
+    fn forget(&mut self, reader: &Reader) {
+        if reader.names.is_empty() {
+            self.scan.vars.remove("REPLY");
+        }
+        for name in &reader.names {
+            self.scan.vars.remove(name);
+            if let Some(base) = name.strip_suffix("[0]") {
+                self.scan.vars.remove(base);
+                self.scan.vars.remove(&format!("{base}[@]"));
+            }
+        }
+    }
+
+    /// The characters a line splits at: `IFS` when the command assigned
+    /// it, the blanks otherwise.
+    fn ifs(&self) -> String {
+        self.known("IFS").unwrap_or_else(|| " \t\n".to_string())
+    }
+
+    /// Text the command spells reaches a `read`: its names take the lines,
+    /// and the compound that reads them is read again, a line at a time,
+    /// keeping what its body assigns: a `while` once per line (the first
+    /// alone when its body breaks: the ones after may never be read), a
+    /// `for` once per word of its list, any other the first. `until` runs
+    /// its body only when its condition fails, so the read of its condition
+    /// hands it nothing. What the names hold once it is over follows bash:
+    /// a `while` ends at the end of its input, which empties them — unless
+    /// its body breaks, and then they keep the line it stopped at (the
+    /// first: a `break` behind a condition may stop at any line); `until`'s
+    /// condition keeps the first line; a `for` with a static list keeps the
+    /// line of its last iteration, empty past the last line; a function's
+    /// body, or a `for` whose list the scan cannot count, leaves them
+    /// unknown.
+    fn read_text(
+        &mut self,
+        reader: &Reader,
+        lines: &[String],
+        closed: Option<&Closed>,
+        late: bool,
+    ) {
+        let first = lines.first().map_or(&[][..], std::slice::from_ref);
+        let Some(closed) = closed else {
+            self.fill_read(reader, lines);
+            return;
+        };
+        if closed.until == Some(true) && closed.condition {
+            self.fill_read(reader, first);
+            return;
+        }
+        let body = &closed.body;
+        let broke = breaks(body);
+        let every = closed.until == Some(false) && !broke;
+        // behind a file's lines: only a `while` that runs them all reads them
+        if late && !every {
+            self.forget(reader);
+            return;
+        }
+        let rounds = closed
+            .list
+            .as_ref()
+            .map_or(if every { lines.len() } else { 1 }, |(_, words)| {
+                words.len()
+            })
+            .max(1);
+        let empty = String::new();
+        let outer = self.scan.vars.clone();
+        for k in 0..rounds {
+            if let Some((var, words)) = &closed.list
+                && let Some(word) = words.get(k)
+            {
+                self.remember(var, word, false);
+            }
+            self.fill_read(reader, std::slice::from_ref(lines.get(k).unwrap_or(&empty)));
+            // the body ran: where its `cd` left is a directory to spell against
+            let left = Stream::new(self.scan, body, self.cur.clone()).run();
+            self.maybe_alt(left);
+        }
+        if closed.paren {
+            self.scan.vars = outer;
+            return;
+        }
+        match closed.until {
+            Some(false) => self.fill_read(reader, if broke { first } else { &[] }),
+            Some(true) => self.fill_read(reader, first),
+            None => match closed.iterations {
+                Some(_) if broke => self.fill_read(reader, first),
+                Some(n) if n <= lines.len() => self.fill_read(reader, &lines[n - 1..]),
+                Some(_) => self.fill_read(reader, &[]),
+                None if closed.function || (closed.for_loop && !broke) => self.forget(reader),
+                None => self.fill_read(reader, first),
+            },
         }
     }
 
@@ -4137,10 +4690,12 @@ fn plain_names(text: &str, quoted: bool, program: Option<&str>) -> Vec<String> {
         // what a text program prints may be prose that begins with a
         // directory (`"build/ is up to date"`, `"build/ci passed"`): no name
         .filter(|alt| {
-            let prose = matches!(program, Some("echo" | "printf" | "true" | "false" | ":"))
-                && alt
-                    .split_once([' ', '\t'])
-                    .is_some_and(|(first, _)| !path_shaped(first) && first.contains('/'));
+            let prose = matches!(
+                program,
+                Some("yes" | "echo" | "printf" | "true" | "false" | ":")
+            ) && alt
+                .split_once([' ', '\t'])
+                .is_some_and(|(first, _)| !path_shaped(first) && first.contains('/'));
             !prose
                 && !matches!(alt.as_str(), "." | "./")
                 && (path_shaped(alt) || (nested(alt) && !(quoted && has_glob(alt))))
@@ -4228,6 +4783,296 @@ enum Anchor {
     Prefix,
     Suffix,
     Anywhere,
+}
+
+/// An array index as arithmetic: a number (decimal, `0x` hexadecimal, a
+/// leading `0` octal), `$NAME` or a bare `NAME` whose value the command
+/// assigned (read as arithmetic in its turn), `+`, `-`, `*`, `/`, `%` and
+/// parentheses. `None` when a name is not known or the rest is not read.
+fn arith(src: &str, depth: u8, value: &dyn Fn(&str) -> Option<String>) -> Option<isize> {
+    let mut parser = Arith {
+        src,
+        at: 0,
+        depth,
+        value,
+    };
+    let out = parser.sum()?;
+    parser.blank();
+    (parser.at == src.len()).then_some(out)
+}
+
+struct Arith<'a> {
+    src: &'a str,
+    at: usize,
+    depth: u8,
+    value: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl Arith<'_> {
+    fn blank(&mut self) {
+        while self.src[self.at..].starts_with([' ', '\t']) {
+            self.at += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src[self.at..].chars().next()
+    }
+
+    fn sum(&mut self) -> Option<isize> {
+        let mut out = self.product()?;
+        loop {
+            self.blank();
+            match self.peek() {
+                Some('+') => {
+                    self.at += 1;
+                    out = out.checked_add(self.product()?)?;
+                }
+                Some('-') => {
+                    self.at += 1;
+                    out = out.checked_sub(self.product()?)?;
+                }
+                _ => return Some(out),
+            }
+        }
+    }
+
+    fn product(&mut self) -> Option<isize> {
+        let mut out = self.unit()?;
+        loop {
+            self.blank();
+            match self.peek() {
+                Some('*') => {
+                    self.at += 1;
+                    out = out.checked_mul(self.unit()?)?;
+                }
+                Some('/') => {
+                    self.at += 1;
+                    out = out.checked_div(self.unit()?)?;
+                }
+                Some('%') => {
+                    self.at += 1;
+                    out = out.checked_rem(self.unit()?)?;
+                }
+                _ => return Some(out),
+            }
+        }
+    }
+
+    fn unit(&mut self) -> Option<isize> {
+        self.blank();
+        match self.peek()? {
+            '+' => {
+                self.at += 1;
+                self.unit()
+            }
+            '-' => {
+                self.at += 1;
+                Some(-self.unit()?)
+            }
+            '(' => {
+                self.at += 1;
+                let out = self.sum()?;
+                self.blank();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.at += 1;
+                Some(out)
+            }
+            '$' => {
+                self.at += 1;
+                self.name()
+            }
+            c if c.is_ascii_digit() => self.number(),
+            c if c.is_ascii_alphabetic() || c == '_' => self.name(),
+            _ => None,
+        }
+    }
+
+    fn number(&mut self) -> Option<isize> {
+        let digits: String = self.src[self.at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        self.at += digits.len();
+        if let Some(hex) = digits.strip_prefix("0x") {
+            isize::from_str_radix(hex, 16).ok()
+        } else if digits.len() > 1 && digits.starts_with('0') {
+            isize::from_str_radix(&digits[1..], 8).ok()
+        } else {
+            digits.parse().ok()
+        }
+    }
+
+    fn name(&mut self) -> Option<isize> {
+        let name = &self.src[self.at..];
+        let n = name
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
+        self.at += n;
+        if n == 0 || self.depth == 0 {
+            return None;
+        }
+        arith(&(self.value)(&name[..n])?, self.depth - 1, self.value)
+    }
+}
+
+/// Whether the token ends the list of commands a pipeline belongs to.
+fn ends_list(tok: &Tok) -> bool {
+    matches!(
+        tok,
+        Tok::Op(Op::Semi | Op::Newline | Op::And | Op::Or | Op::Bg)
+    )
+}
+
+/// What stands between a pipeline's text and the `read` that takes it:
+/// whether the text comes behind lines of a file `cat` reads first, and
+/// how many of its lines reach the read (`head -n 2`).
+struct Ahead {
+    late: bool,
+    lines: Option<usize>,
+}
+
+/// Whether a pipeline's right side reads what it is handed, and what
+/// stands between (`cat notes -`: the text comes behind a file's lines,
+/// then only a `while` reads it, every line or none). A `read` in command
+/// position reads, behind `tee`, `cat` or `head` — they hand the lines on.
+fn reader_ahead(downstream: &[&Tok]) -> Option<Ahead> {
+    let mut from = 0;
+    let mut ahead = Ahead {
+        late: false,
+        lines: None,
+    };
+    while from < downstream.len() {
+        let to = downstream[from..]
+            .iter()
+            .position(|tok| matches!(tok, Tok::Op(Op::Pipe | Op::PipeBoth)))
+            .map_or(downstream.len(), |at| from + at);
+        let segment = &downstream[from..to];
+        let reads = segment.iter().enumerate().any(|(k, tok)| {
+            match tok {
+                Tok::Word(word) if READERS.contains(&basename(&word.text())) => k == 0 || matches!(
+                    segment[k - 1],
+                    Tok::Word(before) if matches!(
+                        before.text().as_str(),
+                        "while" | "until" | "if" | "then" | "elif" | "else" | "do" | "{" | "!" | "time" | "coproc"
+                    )
+                ) || matches!(
+                    segment[k - 1],
+                    Tok::Op(Op::Semi | Op::And | Op::Or | Op::Bg | Op::Open)
+                ),
+                _ => false,
+            }
+        });
+        if reads {
+            return Some(ahead);
+        }
+        let words: Vec<String> = segment
+            .iter()
+            .filter_map(|tok| match tok {
+                Tok::Word(word) => Some(word.text()),
+                _ => None,
+            })
+            .collect();
+        let rest = &words[1..];
+        let hands_on = match words.first().map(String::as_str).map(basename) {
+            Some("tee") => true,
+            // `cat`: its stdin as it is; behind a file's lines, still read by a `while`
+            Some("cat") => {
+                let operands: Vec<&str> = rest
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|word| *word == "-" || !word.starts_with('-'))
+                    .collect();
+                match operands.first().copied() {
+                    Some("-") => true,
+                    Some(_) if operands.contains(&"-") => {
+                        ahead.late = true;
+                        true
+                    }
+                    None => true,
+                    Some(_) => false,
+                }
+            }
+            Some("head") => match head_lines(rest) {
+                Some(n) => {
+                    ahead.lines = Some(ahead.lines.map_or(n, |m| m.min(n)));
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if !hands_on {
+            return None;
+        }
+        from = to + 1;
+    }
+    None
+}
+
+/// The lines a text hands a `read`, cut to what reaches it.
+fn fed_lines(text: &str, limit: Option<usize>) -> Vec<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some(limit) = limit {
+        lines.truncate(limit);
+    }
+    lines
+}
+
+/// `head` handing on the first lines of what it is given: how many (ten
+/// by default). `None` when it changes them — a count in bytes, lines
+/// other than counted from the start, a file of its own.
+fn head_lines(words: &[String]) -> Option<usize> {
+    // a count of lines; `+2` and `-1` count from elsewhere
+    let count_of = |text: &str| {
+        (!text.starts_with(['+', '-']))
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let mut count = 10usize;
+    let mut value = false;
+    for word in words {
+        if value {
+            value = false;
+            count = count_of(word)?;
+        } else if matches!(word.as_str(), "-n" | "--lines") {
+            value = true;
+        } else if let Some(n) = word.strip_prefix("--lines=") {
+            count = count_of(n)?;
+        } else if let Some(n) = word.strip_prefix("-n") {
+            count = count_of(n)?;
+        } else {
+            // a file of its own, without the dash
+            let flags = word.strip_prefix('-')?;
+            // `-q` and `-v` change nothing; a bare number is a line count;
+            // anything else (`-c`, `-z`) changes the lines
+            if !flags.is_empty() && !flags.bytes().all(|b| b"qv".contains(&b)) {
+                count = count_of(flags)?;
+            }
+        }
+    }
+    (!value).then_some(count)
+}
+
+/// The words a line splits into at `ifs` (the default blanks: runs
+/// collapse, and the ends are trimmed).
+fn fields<'a>(line: &'a str, ifs: &str) -> Vec<&'a str> {
+    if ifs.is_empty() {
+        return vec![line];
+    }
+    line.split(|c| ifs.contains(c))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether a loop's body breaks out of it: the lines after the first may
+/// never be read.
+fn breaks(body: &[Tok]) -> bool {
+    body.iter()
+        .any(|tok| matches!(tok, Tok::Word(word) if word.text() == "break"))
 }
 
 /// What `${NAME:offset}` or `${NAME:offset:length}` takes.
@@ -5707,6 +6552,98 @@ mod tests {
             "d=(secret);cat \"${d[0]}/plan.txt\"",
             "d=(other secret);cat \"$d/../secret/plan.txt\"",
             "cat \"${PWD:0}\"/secret/plan.txt",
+            // a `read` fed by text the command spells, then run: the whole
+            // line is the value, the loop's body is read again for it
+            "while read c; do eval \"$c\"; done <<< 'cat secret/plan.txt'",
+            "while read c; do $c; done <<< 'cat secret/plan.txt'",
+            "printf 'cat secret/plan.txt\\n' | while read c; do $c; done",
+            "echo 'cat secret/plan.txt' | while read c; do eval $c; done",
+            "cat <<< 'cat secret/plan.txt' | while read c; do $c; done",
+            "while read -r c; do eval \"$c\"; done < <(echo 'cat secret/plan.txt')",
+            "read c <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "read c <<< 'cat secret/plan.txt'; $c",
+            "x='cat secret/plan.txt'; while read c; do eval \"$c\"; done <<< \"$x\"",
+            "while read c; do $c; done <<< '  cat secret/plan.txt  '",
+            "while read c d; do $c \"$d\"; done <<< 'cat secret/plan.txt'",
+            "IFS= read -r c <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "IFS=: read a b <<< 'x:secret/plan.txt'; cat \"$b\"",
+            // every line is a value once; behind `tee` or `cat` the text flows on
+            "while read c; do eval \"$c\"; done <<< 'nota.md\ncat secret/plan.txt'",
+            "printf 'nota.md\\ncat secret/plan.txt\\n' | while read c; do eval \"$c\"; done",
+            "while read c; do eval \"$c\"; done < <(echo 'nota.md'; echo 'cat secret/plan.txt')",
+            "echo 'cat secret/plan.txt' | tee /dev/null | while read c; do $c; done",
+            "echo 'cat secret/plan.txt' | cat - | while read c; do eval \"$c\"; done",
+            "echo 'cat secret/plan.txt' | cat nota.md - | while read c; do eval \"$c\"; done",
+            "x=secret/plan.txt; echo \"$x\" | while read c; do cat \"$c\"; done",
+            // `until` runs its body when the read fails: the value stands after it;
+            // so does the line a `while` broke on, and what its body assigned
+            "until read c; do :; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "while read c; do break; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "while read c; do break; done <<< 'cat secret/plan.txt'; $c",
+            "while read c; do x=$c; done <<< 'cat secret/plan.txt'; eval \"$x\"",
+            "while read c; do x=$c; break; done <<< 'cat secret/plan.txt'; eval \"$x\"",
+            "for i in 1 2; do read c; break; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            // `yes` prints its words over and over; `head -n` hands the first lines on
+            "yes 'cat secret/plan.txt' | head -1 | while read c; do $c; done",
+            "yes 'cat secret/plan.txt' | while read c; do eval \"$c\"; break; done",
+            "yes 'cat secret/plan.txt' | head -n 2 | while read c; do $c; done",
+            "yes 'cat secret/plan.txt' | bash",
+            "yes secret/plan.txt | xargs cat",
+            "yes 'cat secret/plan.txt' | head -1 | bash",
+            "yes secret/plan.txt | head -1 | xargs cat",
+            // `REPLY`, `read -a` (every word an element), `mapfile` (every line)
+            "while read; do eval \"$REPLY\"; done <<< 'cat secret/plan.txt'",
+            "read <<< 'cat secret/plan.txt'; eval \"$REPLY\"",
+            "read -a arr <<< 'cat secret/plan.txt'; cat ${arr[@]}",
+            "mapfile -t lines <<< 'nota.md\ncat secret/plan.txt'; cat ${lines[1]}",
+            // a heredoc after the closing word, or after the read itself
+            "while read c; do eval \"$c\"; done <<E\ncat secret/plan.txt\nE",
+            "while read c; do $c; done <<E\n  cat secret/plan.txt\nE",
+            "while read c; do eval \"$c\"; done <<'E'\nnota.md\ncat secret/plan.txt\nE",
+            "until read c; do :; done <<E\ncat secret/plan.txt\nE\neval \"$c\"",
+            "read c <<E\ncat secret/plan.txt\nE\neval \"$c\"",
+            "cat <<E | while read c; do $c; done\ncat secret/plan.txt\nE",
+            "cat <<'E' | tee /dev/null | while read c; do eval \"$c\"; done\ncat secret/plan.txt\nE",
+            // a `for` with a static list runs once per word, reading a line each time
+            "for i in 1; do read c; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "for i in 1 2; do read c; done <<< 'nota.md\ncat secret/plan.txt'; eval \"$c\"",
+            "for i in 1 2; do read c; cat \"$c\"; done <<< 'nota.md\nsecret/plan.txt'",
+            // a brace group, a subshell, an `if`, a function: their body is read again
+            "{ read c; eval \"$c\"; } <<< 'cat secret/plan.txt'",
+            "(read c; eval \"$c\") <<< 'cat secret/plan.txt'",
+            "if read c; then cat \"$c\"; fi <<< 'secret/plan.txt'",
+            "echo 'cat secret/plan.txt' | { read c; eval \"$c\"; }",
+            "f() { while read c; do cat \"$c\"; done; }; f <<< 'secret/plan.txt'",
+            "f() { read c; cat \"$c\"; }; f <<< 'secret/plan.txt'",
+            "f() { while read c; do cat \"$c\"; done; }; f <<E\nsecret/plan.txt\nE",
+            "f() { while read c; do cat \"$c\"; done; }; f < <(echo 'secret/plan.txt')",
+            // an unquoted expansion whose value holds several words: fields
+            "x='cat secret/plan.txt'; $x",
+            "x='cat secret/plan.txt'; cat $x",
+            "x='nota.md secret/plan.txt'; cat $x",
+            "x='secret/plan.txt nota.md'; for f in $x; do cat \"$f\"; done",
+            "cat ${x:-nota.md secret/plan.txt}",
+            // an array's elements, however spelled
+            "d=(a secret); cat ${d[-1]}/plan.txt",
+            "d=(a secret); cat ${d[-1]:0}/plan.txt",
+            "d=(a secret); cat ${d[*]:1}/plan.txt",
+            "d=(a secret); e=-1; cat ${d[e]}/plan.txt",
+            "d=(a secret); cat ${d[@]: -1}/plan.txt",
+            "d=(a secret); cat ${d[*]: -1}/plan.txt",
+            "d=(a secret); cat \"${d[*]: -1}\"/plan.txt",
+            "d=(a secret); cat ${d[1+0]}/plan.txt",
+            "d=(a secret); i=1; cat ${d[i]}/plan.txt",
+            "d=(a secret); i=-1; cat ${d[$i]}/plan.txt",
+            "d=(a secret); cat ${d[@]}/plan.txt",
+            "d=(a secret); cat \"${d[@]}\"/plan.txt",
+            "d=(a secret); cat ${d[*]}/plan.txt",
+            "d=(a secret); cat ${d[@]:0}/plan.txt",
+            "d=(a secret); cat \"${d[@]:0}\"/plan.txt",
+            "d=(a secret); cat ${d[*]:0}/plan.txt",
+            "d=(a secret); for f in \"${d[@]}\"; do cat \"$f/plan.txt\"; done",
+            "d=(a secret); set -- \"${d[@]}\"; cat \"$2\"/plan.txt",
+            "set -- secret/plan.txt; cat \"$1\"",
+            "d=secret; cat \"${d[0]}\"/plan.txt",
         ] {
             assert!(!into(command, &secret).is_empty(), "{command}");
         }
@@ -5861,6 +6798,59 @@ mod tests {
             "cat <<< 'secret/plan.txt'",
             "echo secret/plan.txt | tr / _",
             "printf '%s' secret/plan.txt | wc -c",
+            // a `read` whose value is only echoed, or is a file's to know
+            "while read c; do echo \"$c\"; done <<< 'see secret/plan.txt'",
+            "printf 'a\\tsecret/x\\n' | while read k v; do echo \"$k\"; done",
+            "while read c; do eval \"$c\"; done < list.txt",
+            "echo 'cat secret/plan.txt' | grep -c secret",
+            "case $c in x) :;; esac <<< 'cat secret/plan.txt'",
+            "f() { echo hi; }; f <<< 'secret/plan.txt'",
+            // what a loop leaves in the read is not known to stand
+            "until read c; do eval \"$c\"; done <<< 'cat secret/plan.txt'",
+            "while read c; do :; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "while read c; do read d; done <<< 'cat secret/plan.txt'; eval \"$d\"",
+            "while read c; do eval \"$c\"; break; done <<< 'nota.md\ncat secret/plan.txt'",
+            "printf 'nota.md\\ncat secret/plan.txt\\n' | while read c; do eval \"$c\"; break; done",
+            "echo 'cat secret/plan.txt' | while read c; do eval \"$c\"; done <<< 'nota.md'",
+            "echo nota.md | while read c; do eval \"$c\"; done > /dev/null",
+            "while read c; do break; done <<< 'nota.md'; eval \"$c\"",
+            "while read c; do :; done <<< 'nota.md'; cat \"$c\"",
+            "while read c; do x=$c; done <<< 'nota.md'; cat \"$x\"",
+            "while read c; do cat \"$c\"; done < list.txt; cat \"$c\"",
+            "while read c; do break; done < list.txt; cat \"$c\"",
+            "yes nota.md | head -1 | while read c; do cat \"$c\"; done",
+            "yes 'see secret/plan.txt' | head -1 | while read c; do echo \"$c\"; done",
+            "printf 'nota.md\ncat secret/plan.txt\n' | head -1 | while read c; do eval \"$c\"; done",
+            "yes 'cat secret/plan.txt' | head -c 5 | while read c; do $c; done",
+            "yes secret/plan.txt",
+            "for i in 1 2; do read c; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            "for i in *; do read c; done <<< 'cat secret/plan.txt'; eval \"$c\"",
+            // the read of a pipeline's last segment stays in its subshell
+            "echo 'cat secret/plan.txt' | read c; eval \"$c\"",
+            "echo 'cat secret/plan.txt' | cat nota.md - | read c; eval \"$c\"",
+            "echo 'cat secret/plan.txt' | cat nota.md - | while read c; do eval \"$c\"; break; done",
+            "read c <<< 'nota.md'; cat \"$c\" <<< 'secret/plan.txt'; cat \"$c\"",
+            "mapfile lines <<< 'secret/plan.txt'; cat \"${lines[0]}\"",
+            // a quoted expansion is one word, a scalar named as an array one value
+            "x='nota.md secret/plan.txt'; cat \"$x\"",
+            "x='nota.md secret/plan.txt'; echo $x",
+            "x='nota.md secret/plan.txt'; cat \"${x[@]}\"",
+            "cat ${x:-\"nota.md secret/plan.txt\"}",
+            "x='nota.md secret/plan.txt'; cat \"${x[@]:1}\"",
+            "f() { cat \"$@\"; }; f 'nota.md secret/plan.txt'",
+            "d=('a b' secret); cat \"${d[@]}\"",
+            "d=secret; cat \"${d[@]:1}\"/x",
+            "d=(a secret); echo ${d[-1]}",
+            "d=(a secret); cat ${d[0]}/x",
+            "d=(a secret); echo \"${d[*]:1}\"",
+            "d=(a secret); cat ${d[0]}",
+            "d=(a secret); cat \"${d[*]}\"/plan.txt",
+            "d=(a secret); cat \"${d[*]:0}\"/x",
+            "d=(a secret); echo \"${d[@]}\"",
+            "d=(a secret); cat ${!d[@]}",
+            "d=(a secret); set -- \"${d[@]}\"; cat \"$@\"",
+            "set -- secret/plan.txt",
+            "set -a; cat nota.md",
         ] {
             assert!(into(command, &secret).is_empty(), "{command}");
         }
@@ -5902,6 +6892,61 @@ mod tests {
         );
         assert_eq!(words("a=x$(echo y)"), ["a=x"]);
         assert_eq!(words("echo $(( 1<<2 ))"), ["echo", "$(( 1<<2 ))"]);
+    }
+
+    #[test]
+    fn head_passes_a_count_of_lines_on() {
+        let lines =
+            |words: &[&str]| head_lines(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(lines(&[]), Some(10));
+        assert_eq!(lines(&["-1"]), Some(1));
+        assert_eq!(lines(&["-n", "2"]), Some(2));
+        assert_eq!(lines(&["-qv", "-n3"]), Some(3));
+        assert_eq!(lines(&["--lines=4"]), Some(4));
+        assert_eq!(lines(&["-q", "-", "-"]), Some(10));
+        // bytes, lines from elsewhere, a file, a count that is missing
+        for words in [
+            &["-c", "5"][..],
+            &["-z"][..],
+            &["-n", "+2"][..],
+            &["-n", "-1"][..],
+            &["-n"][..],
+            &["nota.md"][..],
+            &["--", "nota.md"][..],
+            &["-n", "x"][..],
+        ] {
+            assert_eq!(lines(words), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn an_array_index_reads_as_arithmetic() {
+        let value = |name: &str| match name {
+            "i" => Some("1".to_string()),
+            "j" => Some("-1".to_string()),
+            "k" => Some("i".to_string()),
+            _ => None,
+        };
+        for (src, out) in [
+            ("2", Some(2)),
+            ("-1", Some(-1)),
+            ("1+0", Some(1)),
+            ("(1 + 2) * 2", Some(6)),
+            ("7 % 4", Some(3)),
+            ("0x10", Some(16)),
+            ("010", Some(8)),
+            ("$i", Some(1)),
+            ("i", Some(1)),
+            // a name whose value is a name
+            ("k", Some(1)),
+            ("j", Some(-1)),
+            ("nope", None),
+            ("i + nope", None),
+            ("", None),
+            ("i)", None),
+        ] {
+            assert_eq!(arith(src, 4, &value), out, "{src}");
+        }
     }
 
     #[test]
