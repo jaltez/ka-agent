@@ -800,6 +800,34 @@ mod tests {
     }
 
     #[test]
+    fn the_scratch_tree_is_never_read_by_anyone() {
+        let rt = runtime(cfg_with_guest());
+        let root = rt.sh.paths.root().to_path_buf();
+        // the preflight gate's copy of the engine `.env`, a private
+        // conversation's engine files
+        let scratch = [
+            "tmp/preflight-1a2b3c/.config/ka/.env",
+            "tmp/private-engine-4d5e6f/waypoints.json",
+        ];
+        for who in [
+            Principal::new(ka_agent_core::OPERATOR_USER, ka_agent_core::ADMIN_ROLE),
+            Principal::new("guest", "guest"),
+        ] {
+            let scope = rt.file_scope_for(&who);
+            for path in scratch {
+                assert_eq!(
+                    scope.refusal(&scope.landing(&root.join(path).display().to_string())),
+                    Some(ka_agent_core::fs::Refusal::Denied(
+                        ka_agent_core::fs::resolve(&root.join("tmp"))
+                    )),
+                    "{} reads {path}",
+                    who.username
+                );
+            }
+        }
+    }
+
+    #[test]
     fn role_budget_caps_follow_the_config() {
         let mut cfg = cfg_with_guest();
         cfg.budgets.daily_usd = Some(10.0);

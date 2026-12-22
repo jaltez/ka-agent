@@ -20,7 +20,8 @@
 //! Failed references render as visible `[ref …]` markers — never a silent
 //! drop. Total expansion budget: 24 000 chars.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::PathBuf;
 
 use ka_agent_core::FileScope;
 
@@ -34,6 +35,10 @@ const REF_BUDGET: usize = 24_000;
 const DIR_MAX_ENTRIES: usize = 50;
 /// Directory listings: max depth.
 const DIR_MAX_DEPTH: usize = 2;
+/// The most path components one reference may spell. A deeper tree is
+/// nobody's to read through a message, and resolving one costs its depth
+/// squared.
+const REF_MAX_COMPONENTS: usize = 64;
 
 /// One source a reference pulled into the message (provenance for the
 /// share-time check). The store owns the type: it stages and records it.
@@ -138,20 +143,59 @@ async fn expand_word(
 }
 
 /// `@<path>`: file content or a shallow directory listing, inside what the
-/// caller may read. A path outside that is refused before anything is read.
+/// caller may read. A path outside that is refused before anything is
+/// opened, and what is opened is checked again by where its descriptor
+/// really is: a link swapped after the first check reads nothing.
 fn path_ref(scope: &FileScope, who: &ka_agent_core::Principal, rel: &str, token: &str) -> String {
-    let path = scope.landing(rel);
-    if let Some(why) = scope.refusal(&path) {
-        // the record of a reference stopped at the boundary: who tried, and
-        // where the reference really landed
+    use ka_agent_core::fs::Opened;
+    let spelled = scope.spelling(rel);
+    // the record of a reference stopped at the boundary: who tried, and
+    // where the reference really landed
+    let refuse = |why: ka_agent_core::fs::Refusal| {
         eprintln!("refs: @{rel} refused for {}: {why}", who.username);
         if who.is_admin() {
-            return format!("[ref {token}: not allowed — {why}]");
+            format!("[ref {token}: not allowed — {why}]")
+        } else {
+            format!("[ref {token}: outside your granted paths]")
         }
-        return format!("[ref {token}: outside your granted paths]");
+    };
+    if spelled.components().count() > REF_MAX_COMPONENTS {
+        return format!("[ref {token}: not found]");
     }
-    if path.is_file() {
-        match read_bounded(&path) {
+    // a path that goes under `/proc` — spelled there, or through a link
+    // that leads there — is never touched: another process's `root`,
+    // `cwd` or descriptors lead into its mount namespace
+    if ka_agent_core::fs::links_into_proc(&spelled).unwrap_or(false) {
+        return refuse(ka_agent_core::fs::Refusal::Denied(PathBuf::from("/proc")));
+    }
+    let path = ka_agent_core::fs::resolve(&spelled);
+    if let Some(why) = scope.refusal(&path) {
+        return refuse(why);
+    }
+    let opened = match ka_agent_core::fs::open_target(&path) {
+        Ok(opened) => opened,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return format!("[ref {token}: not found]");
+        }
+        Err(e) if ka_agent_core::fs::on_pseudo_filesystem(&e) => {
+            return refuse(ka_agent_core::fs::Refusal::Denied(PathBuf::from("/proc")));
+        }
+        Err(_) => return format!("[ref {token}: unreadable]"),
+    };
+    let real = match &opened {
+        Opened::File { real, .. } => real,
+        Opened::Dir(dir) => &dir.real,
+    };
+    if let Some(why) = scope.refusal(real) {
+        return refuse(why);
+    }
+    match opened {
+        Opened::File { file, .. } => match read_bounded(&file) {
             Ok(content) => {
                 let truncated = content.chars().count() > REF_ITEM_MAX;
                 let body = ka_agent_core::truncate_at_char(&content, REF_ITEM_MAX);
@@ -163,30 +207,28 @@ fn path_ref(scope: &FileScope, who: &ka_agent_core::Principal, rel: &str, token:
                 format!("--- {token} ---\n{body}{ellipsis}")
             }
             Err(_) => format!("[ref {token}: unreadable]"),
+        },
+        Opened::Dir(dir) => {
+            let mut lines = Vec::new();
+            let mut count = 0usize;
+            list_dir(scope, &dir, "", 1, &mut count, &mut lines);
+            let mut body = lines.join("\n");
+            if count >= DIR_MAX_ENTRIES {
+                body.push_str("\n… (more entries omitted)");
+            }
+            format!("--- {token} ---\n{body}")
         }
-    } else if path.is_dir() {
-        let mut lines = Vec::new();
-        let mut count = 0usize;
-        list_dir(scope, &path, "", 1, &mut count, &mut lines);
-        let mut body = lines.join("\n");
-        if count >= DIR_MAX_ENTRIES {
-            body.push_str("\n… (more entries omitted)");
-        }
-        format!("--- {token} ---\n{body}")
-    } else {
-        format!("[ref {token}: not found]")
     }
 }
 
-/// Read at most `REF_ITEM_MAX` chars' worth of bytes from the source (4
-/// bytes is the widest UTF-8 char, +4 guarantees the truncation flag is
-/// detectable for any content). Never loads an unbounded file — `/dev/zero`
-/// or a multi-GB log costs the same as a small note.
-fn read_bounded(path: &Path) -> std::io::Result<String> {
+/// Read at most `REF_ITEM_MAX` chars' worth of bytes from the open source
+/// (4 bytes is the widest UTF-8 char, +4 guarantees the truncation flag is
+/// detectable for any content). Never loads an unbounded file — a
+/// multi-GB log costs the same as a small note.
+fn read_bounded(mut file: &File) -> std::io::Result<String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
-    f.by_ref()
+    file.by_ref()
         .take((REF_ITEM_MAX as u64) * 4 + 4)
         .read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -197,13 +239,13 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
 /// holds.
 fn list_dir(
     scope: &FileScope,
-    dir: &Path,
+    dir: &ka_agent_core::fs::Dir,
     prefix: &str,
     depth: usize,
     count: &mut usize,
     out: &mut Vec<String>,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = dir.entries() else {
         return;
     };
     let mut names: Vec<_> = entries.flatten().collect();
@@ -216,19 +258,24 @@ fn list_dir(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if scope
-            .refusal(&ka_agent_core::fs::resolve(&entry.path()))
-            .is_some()
-        {
+        let child = dir.real.join(name);
+        let into_proc = ka_agent_core::fs::links_into_proc(&child).unwrap_or(false);
+        if into_proc || scope.refusal(&child).is_some() {
             continue;
         }
-        let is_dir = entry.path().is_dir();
+        // a subdirectory is opened and located like the first one: its
+        // kind is read off the descriptor, never off the name
+        let sub = ka_agent_core::fs::Dir::open(&child).ok();
+        let is_dir = sub.is_some();
         out.push(format!("{prefix}{name}{}", if is_dir { "/" } else { "" }));
         *count += 1;
-        if is_dir && depth < DIR_MAX_DEPTH {
+        if let Some(sub) = sub
+            && depth < DIR_MAX_DEPTH
+            && scope.refusal(&sub.real).is_none()
+        {
             list_dir(
                 scope,
-                &entry.path(),
+                &sub,
                 &format!("{prefix}{name}/"),
                 depth + 1,
                 count,
@@ -855,6 +902,258 @@ mod tests {
         }
         assert!(text.contains("[ref @missing.txt: not found]"), "{text}");
         assert_eq!(sources.len(), 2, "one provenance row per file read");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_after_the_check_reads_nothing() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = temp_root("swap");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        for dir in [&ws, &outside, &ws.join("visible")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("inside.txt"), "INSIDE\n").unwrap();
+        std::fs::write(ws.join("visible/a.txt"), "A\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE-SECRET-BYTES\n").unwrap();
+        let scope = ka_agent_core::FileScope {
+            roots: Some(vec![ws.clone()]),
+            ..ka_agent_core::FileScope::workspace_only(ws.clone())
+        };
+        let member = ka_agent_core::Principal::new("alice", "member");
+        // while the reference is resolved, `link` and `dirlink` keep
+        // flipping between the workspace and the outside
+        let stop = Arc::new(AtomicBool::new(false));
+        let flipper = {
+            let (ws, stop) = (ws.clone(), Arc::clone(&stop));
+            let flips = [
+                (
+                    vec![ws.join("inside.txt"), outside.join("secret.txt")],
+                    "link",
+                ),
+                (vec![ws.join("visible"), outside.clone()], "dirlink"),
+            ];
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for (targets, name) in &flips {
+                        for target in targets {
+                            let _ = std::os::unix::fs::symlink(target, ws.join("next"));
+                            let _ = std::fs::rename(ws.join("next"), ws.join(name));
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(ws.join("link"));
+                let _ = std::fs::remove_file(ws.join("dirlink"));
+            })
+        };
+        let mut leaks = Vec::new();
+        for _ in 0..4_000 {
+            if path_ref(&scope, &member, "link", "@link").contains("OUTSIDE-SECRET") {
+                leaks.push("content");
+            }
+            let listing = path_ref(&scope, &member, "dirlink", "@dirlink");
+            if listing.contains("secret.txt") {
+                leaks.push("listing");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            leaks.is_empty(),
+            "a link swapped after the check was followed: {leaks:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_through_another_process_root_reads_nothing() {
+        let root = temp_root("ns");
+        let (ws, outside) = (root.join("ws"), root.join("outside"));
+        for dir in [&ws, &ws.join("m"), &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE-SECRET-BYTES\n").unwrap();
+        // the worker: a mount namespace of its own, the outside bound into
+        // its view of the workspace
+        let mut worker = std::process::Command::new("unshare");
+        worker
+            .args(["-Urm", "sh", "-c"])
+            .arg(format!(
+                "mount --bind '{}' '{}/m' && exec sleep 600",
+                outside.display(),
+                ws.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let Ok(mut child) = worker.spawn() else {
+            eprintln!("no unshare on this machine: skipped");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                eprintln!("the worker exited ({status}): no user namespace here, skipped");
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+            let mounts =
+                std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap_or_default();
+            if mounts.contains(&format!("{}/m", ws.display())) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never mounted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // here the mount point is empty; a link through the worker's root
+        // spells what the worker bound there
+        assert!(std::fs::read_dir(ws.join("m")).unwrap().next().is_none());
+        std::os::unix::fs::symlink(
+            format!("/proc/{pid}/root{}/m/secret.txt", ws.display()),
+            ws.join("l"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(format!("/proc/{pid}/root{}/m", ws.display()), ws.join("dl"))
+            .unwrap();
+        let member_scope = ka_agent_core::FileScope {
+            roots: Some(vec![ws.clone()]),
+            ..ka_agent_core::FileScope::workspace_only(ws.clone())
+        };
+        let member = ka_agent_core::Principal::new("alice", "member");
+        let operator_scope = ka_agent_core::FileScope::workspace_only(ws.clone());
+        let operator = ka_agent_core::Principal::operator();
+        let direct = format!("/proc/{pid}/root{}/m/secret.txt", ws.display());
+        let mut leaks = Vec::new();
+        for (scope, who, spelled) in [
+            (&member_scope, &member, "l"),
+            (&member_scope, &member, "dl"),
+            (&operator_scope, &operator, "l"),
+            (&operator_scope, &operator, "dl"),
+            (&operator_scope, &operator, direct.as_str()),
+        ] {
+            let out = path_ref(scope, who, spelled, "@x");
+            if out.contains("OUTSIDE-SECRET") {
+                leaks.push(spelled.to_string());
+            }
+        }
+        assert_eq!(
+            path_ref(&member_scope, &member, "l", "@l"),
+            "[ref @l: outside your granted paths]"
+        );
+        assert_eq!(
+            path_ref(&operator_scope, &operator, "l", "@l"),
+            "[ref @l: not allowed — inside /proc]"
+        );
+        // the listing of the workspace shows neither link
+        let listed = path_ref(&operator_scope, &operator, ".", "@.");
+        assert!(
+            !listed.lines().any(|line| line == "l" || line == "dl/"),
+            "{listed}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            leaks.is_empty(),
+            "outside delivered through the worker's namespace: {leaks:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_procfs_inside_the_workspace_reads_nothing() {
+        let root = temp_root("procfs");
+        let ws = root.join("ws");
+        let proc = ws.join("proc");
+        std::fs::create_dir_all(&proc).unwrap();
+        // a root worker mounts procfs inside its own workspace: the rule
+        // holds by what the filesystem is, not by where it is spelled
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "proc", "proc"])
+            .arg(&proc)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mounted {
+            eprintln!("no procfs to mount here: skipped");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let operator_scope = ka_agent_core::FileScope::workspace_only(ws.clone());
+        let operator = ka_agent_core::Principal::operator();
+        let member_scope = ka_agent_core::FileScope {
+            roots: Some(vec![ws.clone()]),
+            ..ka_agent_core::FileScope::workspace_only(ws.clone())
+        };
+        let member = ka_agent_core::Principal::new("alice", "member");
+        let mut leaks = Vec::new();
+        for (scope, who, spelled) in [
+            (&operator_scope, &operator, "proc/self/environ"),
+            (&operator_scope, &operator, "proc/1/cmdline"),
+            (&operator_scope, &operator, "proc"),
+            (&member_scope, &member, "proc/self/environ"),
+        ] {
+            let out = path_ref(scope, who, spelled, "@x");
+            if out.contains("--- @x ---") {
+                leaks.push(spelled.to_string());
+            }
+        }
+        assert_eq!(
+            path_ref(&operator_scope, &operator, "proc/self/environ", "@x"),
+            "[ref @x: not allowed — inside /proc]"
+        );
+        assert_eq!(
+            path_ref(&member_scope, &member, "proc/1/cmdline", "@x"),
+            "[ref @x: outside your granted paths]"
+        );
+        let _ = std::process::Command::new("umount").arg(&proc).status();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            leaks.is_empty(),
+            "procfs read inside the workspace: {leaks:?}"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_over_deep_spelling_costs_nothing() {
+        let root = temp_root("deep");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let scope = ka_agent_core::FileScope::workspace_only(&ws);
+        let operator = ka_agent_core::Principal::operator();
+        let started = std::time::Instant::now();
+        let deep = format!("{}f.txt", "a/".repeat(1_200));
+        assert_eq!(
+            path_ref(&scope, &operator, &deep, "@deep"),
+            "[ref @deep: not found]"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        // a deep but plausible tree still reads
+        let tree = ws.join(format!("{}dir", "a/".repeat(40)));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("note.md"), "DEEP-NOTE\n").unwrap();
+        let out = path_ref(
+            &scope,
+            &operator,
+            &format!("{}dir/note.md", "a/".repeat(40)),
+            "@n",
+        );
+        assert!(out.contains("DEEP-NOTE"), "{out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

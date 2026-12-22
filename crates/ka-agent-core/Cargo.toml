@@ -15,5 +15,11 @@ thiserror = { workspace = true }
 jiff = { workspace = true }
 toml_edit = { workspace = true }
 
+# `openat2` for `fs`: the kernel refuses magic links instead of following
+# them into another process's mount namespace; the safe API, so
+# `unsafe_code = "forbid"` holds
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true

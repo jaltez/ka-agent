@@ -1228,7 +1228,7 @@ impl Runtime {
 
     /// Ka-agent's own files the engine may never write (the `__guard`
     /// list): the live config, store, secrets, memory, engine homes, every
-    /// other profile root and every other role's root. A role's own root
+    /// other instance root and every other role's root. A role's own root
     /// (and workspace) stays writable; admin blocks the whole `roles/`
     /// tree.
     fn guard_write_paths(&self, username: &str, role: &str) -> Vec<std::path::PathBuf> {
@@ -1279,14 +1279,20 @@ impl Runtime {
                 }
             }
         }
+        // An instance kept beside the profiles (`<base>/<x>`) is not the
+        // engine's to write either.
+        out.extend(foreign_roots(root, &base, &self.workspaces()));
         out
     }
 
     /// Files the engine may never read: the secret store, the admin token,
-    /// the engine `.env` and the backups (which hold copies of all three),
-    /// the same of every other profile, and (for a role) the profile's own
-    /// memory, notes, strands and store. `@path` references are held to
-    /// this list too (`file_scope_for`).
+    /// the engine `.env`, the backups (the store, memory, notes and
+    /// config: identities, the pairing code, every conversation) and the
+    /// scratch tree (the preflight gate's `.env`, private conversations'
+    /// engine files) — all but the backups for every other instance under
+    /// the base directory too — and (for a role) the profile's own memory,
+    /// notes, strands and store. `@path` references are held to this list
+    /// too (`file_scope_for`).
     fn guard_read_paths(&self, username: &str, role: &str) -> Vec<std::path::PathBuf> {
         let root = self.sh.paths.root();
         let base = ka_agent_core::layout::base_dir();
@@ -1294,8 +1300,8 @@ impl Runtime {
             root.join("secrets"),
             root.join("admin.token"),
             self.sh.paths.engine_home().join(".config/ka/.env"),
-            // complete backups hold copies of all of the above
             root.join("backups"),
+            root.join("tmp"),
         ];
         // Every other user's root, and the pre-users role trees.
         let own = self.sh.paths.user_root(username);
@@ -1320,16 +1326,20 @@ impl Runtime {
                 root.join("config.toml"),
             ]);
         }
-        if let Ok(entries) = std::fs::read_dir(base.join("profiles")) {
-            for e in entries.flatten() {
-                if e.path() != root {
-                    out.push(e.path().join("secrets"));
-                    out.push(e.path().join("admin.token"));
-                    out.push(e.path().join("engine-home/.config/ka/.env"));
-                }
-            }
+        let workspaces = self.workspaces();
+        for instance in foreign_instances(root, &base) {
+            out.extend(instance_files(&instance, &workspaces));
         }
         out
+    }
+
+    /// Every configured workspace, resolved: the operator's and each role's.
+    fn workspaces(&self) -> Vec<std::path::PathBuf> {
+        let root = self.sh.paths.root();
+        std::iter::once(self.cfg().workspace_path())
+            .chain(self.cfg().roles.iter().map(|r| r.workspace_path(root)))
+            .map(|ws| ka_agent_core::fs::resolve(&ws))
+            .collect()
     }
 
     /// Register the approval profile: exact tool names the engine never
@@ -1466,6 +1476,81 @@ fn sweep_orphan_private_engine_dirs(root: &std::path::Path, keep: &Session) {
     }
 }
 
+/// Every ka-agent instance under `base` but the acting one: the base
+/// directory itself (the default profile's config lives there) and, a
+/// level down or under `profiles/`, every directory that carries an
+/// instance's identity file — its config or its store, as `list_profiles`
+/// reads it. An instance rooted elsewhere (`KA_AGENT_DATA_DIR`) is not
+/// known to this one.
+fn foreign_instances(root: &std::path::Path, base: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let is_instance =
+        |dir: &std::path::Path| dir.join("config.toml").is_file() || dir.join("state.db").is_file();
+    let mut out = Vec::new();
+    if root != base {
+        out.push(base.to_path_buf());
+    }
+    for parent in [base.to_path_buf(), base.join("profiles")] {
+        let Ok(entries) = std::fs::read_dir(&parent) else {
+            continue;
+        };
+        out.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|dir| dir != root && is_instance(dir)),
+        );
+    }
+    out
+}
+
+/// The other instances as whole directories, for the write list: one
+/// holding the acting root or a configured workspace (resolved, as
+/// `workspaces` are) is left out — its files are the engine's to write.
+fn foreign_roots(
+    root: &std::path::Path,
+    base: &std::path::Path,
+    workspaces: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let root = ka_agent_core::fs::resolve(root);
+    foreign_instances(&root, base)
+        .into_iter()
+        .map(|dir| ka_agent_core::fs::resolve(&dir))
+        .filter(|dir| !root.starts_with(dir) && !workspaces.iter().any(|ws| ws.starts_with(dir)))
+        .collect()
+}
+
+/// What is never read inside an instance, its own users included: the
+/// secret store, the admin token, the engine `.env` and the scratch tree
+/// (the preflight gate's `.env`, private conversations' engine files) —
+/// less what lies inside a configured workspace that sits inside the
+/// instance (resolved, as `Runtime::workspaces` gives them): a project of
+/// the operator's with a `config.toml` of its own keeps its own files. A
+/// workspace above the instance vouches for nothing: it holds every
+/// instance under it.
+fn instance_files(
+    instance: &std::path::Path,
+    workspaces: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let inside = ka_agent_core::fs::resolve(instance);
+    let inside: Vec<&std::path::PathBuf> = workspaces
+        .iter()
+        .filter(|ws| ws.starts_with(&inside))
+        .collect();
+    [
+        "secrets",
+        "admin.token",
+        "engine-home/.config/ka/.env",
+        "tmp",
+    ]
+    .into_iter()
+    .map(|part| instance.join(part))
+    .filter(|entry| {
+        let entry = ka_agent_core::fs::resolve(entry);
+        !inside.iter().any(|ws| entry.starts_with(ws))
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1513,5 +1598,95 @@ mod tests {
     #[test]
     fn split_never_returns_empty_vec() {
         assert_eq!(split_final_text("", 10), vec![String::new()]);
+    }
+
+    #[test]
+    fn foreign_instances_are_found_wherever_their_root_sits() {
+        let base = std::env::temp_dir().join(format!("ka-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in [
+            "profiles/default",
+            "profiles/work",
+            "tgtest",
+            "locks",
+            "skills",
+        ] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        // an instance's identity file: its config, or its store
+        std::fs::write(base.join("config.toml"), "").unwrap();
+        std::fs::write(base.join("profiles/work/config.toml"), "").unwrap();
+        std::fs::write(base.join("tgtest/state.db"), "").unwrap();
+        std::fs::write(base.join("profiles/default/state.db"), "").unwrap();
+        let mut found = super::foreign_instances(&base.join("profiles/work"), &base);
+        found.sort();
+        let mut want = vec![
+            base.clone(),
+            base.join("profiles/default"),
+            base.join("tgtest"),
+        ];
+        want.sort();
+        assert_eq!(
+            found, want,
+            "the base, the default profile, an instance at the base's first level"
+        );
+        // an instance pinned elsewhere (`KA_AGENT_DATA_DIR`) knows all of them
+        let mut found = super::foreign_instances(std::path::Path::new("/srv/ka"), &base);
+        found.sort();
+        want.push(base.join("profiles/work"));
+        want.sort();
+        assert_eq!(found, want);
+        // what is never read in another instance: its scratch tree too
+        let never = super::instance_files(&base.join("tgtest"), &[]);
+        for path in [
+            "tgtest/secrets",
+            "tgtest/admin.token",
+            "tgtest/engine-home/.config/ka/.env",
+            "tgtest/tmp",
+        ] {
+            assert!(never.contains(&base.join(path)), "{path}");
+        }
+        // a project of the operator's with a `config.toml` of its own
+        // looks like an instance; what lies inside their workspace is
+        // theirs to read — spelled straight or not
+        std::fs::create_dir_all(base.join("proj/secrets")).unwrap();
+        std::fs::write(base.join("proj/config.toml"), "").unwrap();
+        let project = ka_agent_core::fs::resolve(&base.join("x/../proj"));
+        assert!(
+            super::instance_files(&base.join("proj"), std::slice::from_ref(&project)).is_empty()
+        );
+        assert_eq!(super::instance_files(&base.join("proj"), &[]).len(), 4);
+        // a workspace above the instance, or inside it but not around the
+        // entry, vouches for nothing; one at the instance itself: its files
+        // are its user's
+        let above = ka_agent_core::fs::resolve(&base);
+        assert_eq!(
+            super::instance_files(&base.join("tgtest"), std::slice::from_ref(&above)).len(),
+            4
+        );
+        let nested = ka_agent_core::fs::resolve(&base.join("tgtest/workspace"));
+        assert_eq!(
+            super::instance_files(&base.join("tgtest"), std::slice::from_ref(&nested)).len(),
+            4
+        );
+        let itself = ka_agent_core::fs::resolve(&base.join("tgtest"));
+        assert!(
+            super::instance_files(&base.join("tgtest"), std::slice::from_ref(&itself)).is_empty()
+        );
+        // whole directories for the write list: never one holding the
+        // acting root or a workspace
+        let mut roots = super::foreign_roots(&base.join("profiles/work"), &base, &[project]);
+        roots.sort();
+        let mut want_roots = vec![base.join("profiles/default"), base.join("tgtest")];
+        want_roots.sort();
+        assert_eq!(roots, want_roots);
+        let pinned = std::path::Path::new("/srv/ka");
+        assert!(super::foreign_roots(pinned, &base, &[]).contains(&base));
+        assert!(
+            !super::foreign_roots(pinned, &base, &[base.join("profiles/other/workspace")])
+                .contains(&base),
+            "a workspace under the base leaves the base writable"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
