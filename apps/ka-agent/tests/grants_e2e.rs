@@ -489,15 +489,18 @@ fn allow_mode_file_tools_cannot_reach_the_data_root() {
 }
 
 /// Criterion 7 — an absolute `deny` entry holds for a directory outside the
-/// workspace: `read`, `grep` and `bash` alike, in ask and in allow mode
-/// (only `grants.full` ignores the entry, by contract).
+/// workspace: `read`, `grep` and `bash` alike, in ask, allow and readonly
+/// mode (the hook refuses before readonly would); only `grants.full`
+/// ignores the entry, by contract.
 #[test]
 fn deny_grant_outside_the_workspace_covers_every_tool() {
     let key = "DECOY-PRIVATE-KEY";
-    for (tag, mode, extra) in [
-        ("t7a", "ask", "{deny}"),
-        ("t7b", "allow", "{deny}"),
-        ("t7c", "ask", "[grants]\nfull = true\n{deny}"),
+    // (tag, mode, extra config, refusals expected, the deny is in force)
+    for (tag, mode, extra, refusals, enforced) in [
+        ("t7a", "ask", "{deny}", 3, true),
+        ("t7b", "allow", "{deny}", 3, true),
+        ("t7c", "ask", "[grants]\nfull = true\n{deny}", 0, false),
+        ("t7d", "readonly", "{deny}", 3, true),
     ] {
         let root = temp_root(tag);
         let secret = root.join("ssh-decoy");
@@ -530,14 +533,17 @@ fn deny_grant_outside_the_workspace_covers_every_tool() {
         tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
         let seen = tap.seen.borrow().clone();
         drop(tap);
-        if extra.contains("full = true") {
-            // `grants.full` ignores deny dirs: the entry grants nothing
-            // and blocks nothing here.
-            assert!(!seen.contains("denied by grant"), "{seen}");
-        } else {
-            assert_eq!(seen.matches("denied by grant").count(), 3, "{seen}");
-            assert!(!seen.contains(key), "the key reached the surface");
+        if enforced {
+            assert_eq!(
+                seen.matches("denied by grant").count(),
+                refusals,
+                "{mode}: {seen}"
+            );
+            assert!(!seen.contains(key), "the key reached the surface ({mode})");
             assert_eq!(seen.matches("\"ev\":\"approval\"").count(), 0, "{seen}");
+        } else {
+            // `grants.full` ignores deny dirs: the entry blocks nothing.
+            assert!(!seen.contains("denied by grant"), "{seen}");
         }
         chat.send("/quit");
         std::fs::remove_dir_all(&root).ok();

@@ -755,21 +755,30 @@ async fn pair_cli_issues_the_code_and_the_daemon_redeems_it() {
 
     let daemon = spawn_daemon(&cfg, &data, Some(&sc));
     wait_polling(&fake);
+    // The poller starts before the admin socket listens; `pair` asks the
+    // daemon over it, so wait for the socket (or it would pair alone).
+    let sock = data.join("admin.sock");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sock.exists(), "admin socket never appeared");
     let out = ka(&["pair", "telegram", "--config", cfg.to_str().unwrap()])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}");
+    let said = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
     let code = stdout
         .split("/pair ")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .expect("the CLI prints the code");
-    assert_eq!(code.len(), 9, "XXXX-XXXX: {stdout}");
-    assert!(!stdout.contains("✓ paired"), "{stdout}");
+    assert_eq!(code.len(), 9, "XXXX-XXXX: {said}");
+    assert!(!said.contains("✓ paired"), "{said}");
     assert!(
-        stdout.contains("the running daemon redeems it"),
-        "the CLI says who redeems: {stdout}"
+        said.contains("the running daemon redeems it"),
+        "the CLI says who redeems: {said}"
     );
     let listed = ka(&["identity", "list"]).output().unwrap();
     let listed = String::from_utf8_lossy(&listed.stdout);
