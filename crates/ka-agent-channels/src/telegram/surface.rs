@@ -131,6 +131,59 @@ pub(super) struct TrackedMsg {
 /// The tracked-message ring cap: old entries drop off the front.
 const TRACKED_MAX: usize = 200;
 
+/// The outbox row behind one delivered chunk: its turn and its 0-based
+/// chunk index. The row's status is this channel's to write (SEED §3.7):
+/// the runtime's handoff leaves it `queued`, and from the moment the
+/// channel takes the chunk until the API answers, nothing else may call
+/// it delivered. Without the store (tests; a private session, which
+/// writes no rows) every operation is a no-op.
+pub(super) struct ChunkRow<'a> {
+    store: Option<&'a ka_agent_store::Store>,
+    turn: ka_agent_core::TurnId,
+    index: u32,
+}
+
+impl<'a> ChunkRow<'a> {
+    pub(super) fn new(store: Option<&'a ka_agent_store::Store>, turn: &str, index: u32) -> Self {
+        Self {
+            store,
+            turn: ka_agent_core::TurnId(turn.to_string()),
+            index,
+        }
+    }
+
+    /// The send starts now: the row goes (back) to `queued`, the one
+    /// state the next start's drain delivers — a crash mid-send finds the
+    /// chunk undelivered instead of sent.
+    pub(super) fn in_flight(&self) {
+        self.write(|store| store.requeue_chunk(&self.turn, self.index));
+    }
+
+    /// The send is over. `Some(message_id)`: the API took the message,
+    /// the row is `sent` with its id. `None`: refused or never attempted
+    /// — the row is `failed`, for the channel's retry pass within a poll
+    /// cycle and the startup drain after a restart.
+    pub(super) fn settle(&self, sent: Option<i64>) {
+        self.write(|store| match sent {
+            Some(message_id) => store.mark_sent(&self.turn, self.index, message_id),
+            None => store.mark_chunk_failed(&self.turn, self.index),
+        });
+    }
+
+    fn write(&self, op: impl FnOnce(&ka_agent_store::Store) -> ka_agent_store::Result<()>) {
+        let Some(store) = self.store else {
+            return;
+        };
+        if let Err(e) = op(store) {
+            eprintln!(
+                "telegram: outbox chunk {}/{}: {e}",
+                self.turn,
+                self.index + 1
+            );
+        }
+    }
+}
+
 /// The reply being streamed in one chat's live turn.
 #[derive(Default)]
 struct Draft {
@@ -471,7 +524,8 @@ impl SurfaceInner {
     /// One chunk of a settled answer (`AgentEvent::FinalChunk`). With voice
     /// out on, an answer that is this one chunk is spoken as a voice note
     /// instead ([`Self::speak`]); voice out off, a later chunk of a split
-    /// answer, or any speech failure sends today's text message.
+    /// answer, or any speech failure sends today's text message. Either
+    /// way the chunk's outbox row is this task's to settle.
     fn final_chunk(self: &Arc<Self>, env: &Envelope, index: u32, turn: &str, text: &str) {
         let chat = self.dest(env);
         let inner = Arc::clone(self);
@@ -501,6 +555,11 @@ impl SurfaceInner {
             None
         };
         tokio::spawn(async move {
+            // From here to the API's answer the row says undelivered —
+            // through the voice hold too: the next start's drain delivers
+            // whatever a crash leaves in flight.
+            let row = ChunkRow::new(inner.store.as_deref(), &turn, index.saturating_sub(1));
+            row.in_flight();
             if voicing {
                 if voice::opens_answer(index) {
                     tokio::time::sleep(voice::CHUNK_HOLD).await;
@@ -515,52 +574,41 @@ impl SurfaceInner {
                         return;
                     }
                     if let Some(chat) = chat
-                        && inner.speak(chat, &text).await
+                        && let Some(message_id) = inner.speak(chat, &text).await
                     {
+                        row.settle(Some(message_id));
                         return;
                     }
-                } else if let Some(chat) = chat {
+                } else if let Some(chat) = chat
+                    && let Some(first) = first
+                {
                     // A split answer is text: the held first chunk goes
                     // out ahead of this one.
-                    if let Some(first) = first {
-                        inner.send_chunk(Some(chat), &turn, 1, &first).await;
-                    }
+                    let held = ChunkRow::new(inner.store.as_deref(), &turn, 0);
+                    held.in_flight();
+                    inner.send_chunk(Some(chat), &held, &first).await;
                 }
             }
-            inner.send_chunk(chat, &turn, index, &text).await;
+            inner.send_chunk(chat, &row, &text).await;
         });
     }
 
-    /// Today's delivery of one final chunk: the text message, and the
-    /// outbox requeue when it could not be sent.
-    async fn send_chunk(&self, chat: Option<i64>, turn: &str, index: u32, text: &str) {
+    /// Today's delivery of one final chunk: the text message, then its
+    /// outbox row settled by how the send went ([`ChunkRow::settle`]) —
+    /// `None` is a refusal (flood control after the retry, network) or no
+    /// attempt at all (no chat known yet).
+    async fn send_chunk(&self, chat: Option<i64>, row: &ChunkRow<'_>, text: &str) {
         let sent = match chat {
             Some(chat) => self.send_rich(chat, text).await,
             None => None,
         };
-        if sent.is_none()
-            && let Some(store) = self.store.as_ref()
-        {
-            // The send failed (flood control after the retry, no chat
-            // known yet, network) or was never attempted: mark the outbox
-            // row `failed` so the channel's retry pass redelivers it within
-            // a poll cycle — and the startup drain after a restart. No
-            // row (private session): there was nothing to mark; the loss
-            // window is the one between the runtime's handoff and this
-            // send.
-            let chunk_index = index.saturating_sub(1);
-            if let Err(e) =
-                store.mark_chunk_failed(&ka_agent_core::TurnId(turn.to_string()), chunk_index)
-            {
-                eprintln!("telegram: fail chunk {turn}/{}: {e}", chunk_index + 1);
-            }
-        }
+        row.settle(sent);
     }
 
-    /// Speak `text` into `chat` as one voice note: `true` when it went
-    /// out. A failure answers `false` — the text follows — after one
+    /// Speak `text` into `chat` as one voice note: the message id when it
+    /// went out. A failure answers `None` — the text follows — after one
     /// Notice per daemon run names the reason ([`Self::voice_unavailable`]).
-    async fn speak(self: &Arc<Self>, chat: i64, text: &str) -> bool {
+    async fn speak(self: &Arc<Self>, chat: i64, text: &str) -> Option<i64> {
         let spoken = match voice::Out::global().speak(&voice::speech_text(text)).await {
             Ok(bytes) => {
                 match self
@@ -576,19 +624,19 @@ impl SurfaceInner {
                     )
                     .await
                 {
-                    Ok(_) => true,
+                    Ok(message_id) => Some(message_id),
                     Err(e) => {
                         self.voice_unavailable(chat, format!("sendVoice: {e}"));
-                        false
+                        None
                     }
                 }
             }
             Err(reason) => {
                 self.voice_unavailable(chat, reason);
-                false
+                None
             }
         };
-        if spoken {
+        if spoken.is_some() {
             self.voice_noted.store(false, Ordering::Release);
         }
         spoken

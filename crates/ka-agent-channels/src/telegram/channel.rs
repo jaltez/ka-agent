@@ -1,7 +1,7 @@
 // TelegramChannel: the long-poll loop, gate, dispatch and callbacks. Split from telegram.rs (moves only).
 
 use super::client::TelegramClient;
-use super::surface::{SurfaceInner, TrackedKind, TrackedMsg, take_surface_state};
+use super::surface::{ChunkRow, SurfaceInner, TrackedKind, TrackedMsg, take_surface_state};
 use super::*;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -186,9 +186,10 @@ impl TelegramChannel {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
 
-        // Crash recovery (SEED §3.7): chunks queued but never delivered go
-        // out first, oldest first, before any new traffic. Without a known
-        // chat they wait for the operator's first message.
+        // Crash recovery (SEED §3.7): chunks the record cannot call
+        // delivered — queued, in flight when the last run died, or refused
+        // — go out first, oldest first, before any new traffic. Without a
+        // known chat they wait for the operator's first message.
         let recover = self
             .store
             .latest_session_for_user(ka_agent_core::OPERATOR_USER)
@@ -397,6 +398,12 @@ impl TelegramChannel {
         }
     }
 
+    /// Deliver recovered chunks — the startup drain's and the retry
+    /// pass's — oldest first, settling each row by how its send went:
+    /// `sent` with the API's message id, or `failed` for the next pass
+    /// when the API refused, so a chunk the startup drain could not
+    /// deliver is retried within a poll cycle and not only at the next
+    /// start.
     async fn deliver_recovered(
         &self,
         client: &TelegramClient,
@@ -410,13 +417,17 @@ impl TelegramChannel {
                 // flood control turns the recovery into refusals.
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            let row = ChunkRow::new(
+                Some(self.store.as_ref()),
+                chunk.turn.as_str(),
+                chunk.chunk_index,
+            );
             match client.send_message(chat, &chunk.text, None).await {
-                Ok(message_id) => {
-                    self.store
-                        .mark_sent(&chunk.turn, chunk.chunk_index, message_id)
-                        .ok();
+                Ok(message_id) => row.settle(Some(message_id)),
+                Err(e) => {
+                    eprintln!("telegram: recovered chunk: {e}");
+                    row.settle(None);
                 }
-                Err(e) => eprintln!("telegram: recovered chunk: {e}"),
             }
         }
     }

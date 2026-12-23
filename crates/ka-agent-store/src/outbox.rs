@@ -26,9 +26,10 @@ impl Store {
 
     /// Every undelivered chunk for a session, oldest turn first — the
     /// crash-recovery read a channel drains at startup (SEED §3.7). Both
-    /// never-attempted (`queued`, the durable copy a cycle's turns push
-    /// before the `idle` handoff) and attempted-and-refused (`failed`)
-    /// rows go out: a restart must not lose either.
+    /// unconfirmed (`queued`: the durable copy a cycle's turns push before
+    /// the `idle` handoff, and a row handed to a channel that never
+    /// confirmed its send) and attempted-and-refused (`failed`) rows go
+    /// out: a restart must not lose either.
     pub fn pending_chunks_for_session(
         &self,
         session: &SessionId,
@@ -102,7 +103,10 @@ impl Store {
         collect_rows(rows)
     }
 
-    /// Mark a chunk delivered with its channel message id.
+    /// Mark a chunk delivered with its channel message id — the channel's
+    /// own report, after the API took the message. No row changed (a
+    /// private session writes no outbox rows) is still success: there was
+    /// nothing to settle.
     pub fn mark_sent(
         &self,
         turn: &TurnId,
@@ -110,26 +114,36 @@ impl Store {
         channel_message_id: i64,
     ) -> Result<()> {
         let conn = self.lock();
-        let changed = conn.execute(
+        conn.execute(
             "UPDATE outbox SET status = 'sent', channel_message_id = ?3
              WHERE turn = ?1 AND chunk_index = ?2",
             params![turn.as_str(), chunk_index as i64, channel_message_id],
         )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!(
-                "outbox chunk {}/{}",
-                turn, chunk_index
-            )));
-        }
+        Ok(())
+    }
+
+    /// Put a chunk back to `queued` for as long as its send is in flight:
+    /// until the channel reports the API's answer the record says
+    /// undelivered, so a crash mid-send leaves it to the next start's
+    /// drain instead of calling it sent. No row changed (a private
+    /// session) is still success, as for [`Self::mark_chunk_failed`].
+    pub fn requeue_chunk(&self, turn: &TurnId, chunk_index: u32) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE outbox SET status = 'queued', channel_message_id = NULL
+             WHERE turn = ?1 AND chunk_index = ?2",
+            params![turn.as_str(), chunk_index as i64],
+        )?;
         Ok(())
     }
 
     /// Chunk rows whose delivery was attempted and refused, for one
     /// session, oldest first — the in-run retry read the channel's poll
-    /// loop drains. Distinct from `queued` on purpose: a queued row has
-    /// not been handed to the surfaces yet (the `idle` boundary still
-    /// owes it a `FinalChunk`), so an in-run redelivery here would
-    /// duplicate it; a failed row's attempt already happened.
+    /// loop drains. Distinct from `queued` on purpose: a queued row is
+    /// either not handed to the surfaces yet (the `idle` boundary still
+    /// owes it a `FinalChunk`) or in flight on a channel that reports its
+    /// sends, so an in-run redelivery here would duplicate it; a failed
+    /// row's attempt is over.
     pub fn failed_chunks_for_session(
         &self,
         session: &SessionId,
@@ -199,8 +213,48 @@ mod tests {
         let pending = store.pending_chunks(&turn).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].text, "b");
-        let err = store.mark_sent(&turn, 9, 1).unwrap_err();
-        assert!(matches!(err, StoreError::NotFound { .. }), "{err}");
+        let sent = store.chunks_for_turn(&turn).unwrap();
+        assert_eq!(sent[0].channel_message_id, Some(4242));
+        // A private session writes no row: settling one of its chunks
+        // changes nothing and is still success, as failing one is.
+        store.mark_sent(&turn, 9, 1).unwrap();
+        store.requeue_chunk(&turn, 9).unwrap();
+        assert_eq!(store.chunks_for_turn(&turn).unwrap().len(), 2);
+    }
+
+    /// A chunk in flight goes back to `queued` — what the startup drain
+    /// reads — and leaves it again only through the channel's report:
+    /// `sent` with the message id, or `failed` for the retry pass.
+    #[test]
+    fn requeued_chunk_is_pending_until_the_channel_reports() {
+        let store = Store::open_in_memory().unwrap();
+        let s = session();
+        store.insert_session(&s).unwrap();
+        let t = Turn::new(s.id.clone(), "one".into());
+        store.insert_turn(&t).unwrap();
+        store
+            .push_chunk(&OutboxChunk::new(t.id.clone(), 0, "a".into()))
+            .unwrap();
+        store.mark_sent(&t.id, 0, 7).unwrap();
+
+        store.requeue_chunk(&t.id, 0).unwrap();
+        let row = &store.chunks_for_turn(&t.id).unwrap()[0];
+        assert_eq!(row.status, OutboxStatus::Queued, "in flight, not sent");
+        assert_eq!(row.channel_message_id, None);
+        assert_eq!(
+            store.pending_chunks_for_session(&s.id).unwrap().len(),
+            1,
+            "the startup drain redelivers what the crash interrupted"
+        );
+        // The in-run retry pass leaves a row in flight alone: its send
+        // is still running.
+        assert!(store.failed_chunks_for_session(&s.id).unwrap().is_empty());
+
+        store.mark_sent(&t.id, 0, 9).unwrap();
+        assert!(store.pending_chunks_for_session(&s.id).unwrap().is_empty());
+        store.requeue_chunk(&t.id, 0).unwrap();
+        store.mark_chunk_failed(&t.id, 0).unwrap();
+        assert_eq!(store.failed_chunks_for_session(&s.id).unwrap().len(), 1);
     }
 
     #[test]

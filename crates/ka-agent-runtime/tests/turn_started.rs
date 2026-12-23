@@ -272,7 +272,9 @@ async fn engine_turns_inside_one_runtime_turn_are_announced_once() {
 /// crash or restart mid-cycle lost every turn the store already called
 /// done while their text lived only in the in-memory buffer. The rows
 /// are cumulative (each finish rewrites them from the whole buffered
-/// text) and the handoff marks them sent when the final chunks go out.
+/// text). For a source no channel settles — `console` here — the handoff
+/// marks them sent when the final chunks go out; a channel's own turn
+/// stays queued for the channel to settle (below).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cycle_turns_keep_the_answer_durable_in_the_outbox() {
@@ -288,8 +290,8 @@ async fn cycle_turns_keep_the_answer_durable_in_the_outbox() {
     })
     .await;
     // `Session Idle` can be announced by the finish handler before the
-    // `Idle` delivery boundary runs. Wait for the chunk the boundary emits
-    // after `mark_sent`, then inspect the durable row.
+    // `Idle` delivery boundary runs. Wait for the chunk the boundary
+    // emits, then inspect the durable row.
     wait_until("cycle delivered", &rec, |evs| {
         evs.iter()
             .any(|e| matches!(e, AgentEvent::FinalChunk { .. }))
@@ -305,7 +307,60 @@ async fn cycle_turns_keep_the_answer_durable_in_the_outbox() {
     assert_eq!(
         chunks[0].status,
         ka_agent_core::OutboxStatus::Sent,
-        "the idle handoff marks the row sent"
+        "for a source no channel settles, the handoff marks the row sent"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A turn Telegram delivers hands its answer over `queued`: the row is
+/// `sent` only once the channel has the API's answer. Before the fix the
+/// handoff called it sent before anything went out, so a daemon killed
+/// while the send was in flight left nothing for the next start's drain
+/// — the answer was lost (`chaos.kill_during_send`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_turn_hands_its_answer_over_queued() {
+    let steps = r#"{"text": "part one. part two."}"#;
+    let (rt, store, rec, root) = runtime_with("outbox-queued", steps);
+    store
+        .link_identity_as("telegram", "42", "test", "admin")
+        .unwrap();
+
+    rt.handle_message("do the work", "telegram:42")
+        .await
+        .unwrap();
+    wait_until("cycle delivered", &rec, |evs| {
+        evs.iter()
+            .any(|e| matches!(e, AgentEvent::FinalChunk { .. }))
+    })
+    .await;
+    // The handoff is the last write the runtime makes on the row: let the
+    // cycle settle before reading it.
+    wait_until("cycle done", &rec, |evs| {
+        evs.iter()
+            .any(|e| matches!(e, AgentEvent::Session { status } if status == "Idle"))
+    })
+    .await;
+
+    let sid = rt.session_id_for(&op()).unwrap();
+    let turns = store.latest_turns_for_session(&sid, 1, 0).unwrap();
+    let chunks = store.chunks_for_turn(&turns[0].id).unwrap();
+    assert_eq!(chunks.len(), 1, "one chunk row for the whole answer");
+    assert_eq!(chunks[0].text, "part one. part two.");
+    assert_eq!(
+        chunks[0].status,
+        ka_agent_core::OutboxStatus::Queued,
+        "the handoff leaves the row for the channel to settle"
+    );
+    assert_eq!(chunks[0].channel_message_id, None);
+    assert_eq!(
+        store
+            .latest_session_for_user(ka_agent_core::OPERATOR_USER)
+            .unwrap()
+            .map(|s| store.pending_chunks_for_session(&s.id).unwrap().len()),
+        Some(1),
+        "what no channel confirmed, the next start's drain delivers"
     );
 
     let _ = std::fs::remove_dir_all(&root);

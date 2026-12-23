@@ -77,6 +77,32 @@ pub fn split_final_text(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// Whether the channel behind a turn's source reports how its sends went:
+/// it answers each `FinalChunk` by settling the chunk's outbox row itself
+/// — `sent` once the API took the message, `failed` when it did not.
+/// Telegram and WhatsApp do; Matrix, Slack and Discord and the local chat
+/// surfaces (console, web, terminals) never touch the outbox.
+pub(crate) fn channel_settles_outbox(source: Option<&str>) -> bool {
+    source.is_some_and(|s| s.starts_with("telegram:") || s.starts_with("whatsapp:"))
+}
+
+/// Write one final chunk's outbox row at the `idle` handoff: the durable
+/// copy the next start's drain delivers (SEED §3.7). `settled_by_channel`
+/// is [`channel_settles_outbox`] for the turn's source: a channel that
+/// reports its sends settles the row when the API answers, so the row
+/// stays `queued` from here — a crash while the send is in flight finds
+/// it undelivered and redelivers it. Where nothing reports, the handoff
+/// is the row's last word: it is marked sent now, since a `queued` row
+/// nobody settles would come back from every later start's drain.
+fn handoff_chunk(sh: &Shared, turn: &TurnId, index: u32, text: &str, settled_by_channel: bool) {
+    sh.store
+        .push_chunk(&OutboxChunk::new(turn.clone(), index, text.to_string()))
+        .ok();
+    if !settled_by_channel {
+        sh.store.mark_sent(turn, index, index as i64).ok();
+    }
+}
+
 /// How the engine words its grant-only ask (the bash gate's `Gate::Allow`
 /// arm): the permission gate already allowed the call; only the paths it
 /// needs beyond the sandbox policy are left to decide.
@@ -1233,12 +1259,14 @@ pub(super) async fn drive(
                 // text lived only in the in-memory buffer. The rows are
                 // cumulative — every finish rewrites them from the whole
                 // buffered text — and `idle` still owns the actual
-                // handoff: it re-pushes the final split and marks the rows
-                // sent as its `FinalChunk` events go out. A send that is
-                // refused later goes to `failed`, which the channel's
-                // retry pass redelivers in-run. Private conversations
-                // write no rows (their answers never outlive the session;
-                // delivery rides the FinalChunk events only).
+                // handoff: it re-pushes the final split before its
+                // `FinalChunk` events go out, and the rows become `sent`
+                // only through the delivering channel's own report
+                // ([`handoff_chunk`]). A send that is refused goes to
+                // `failed`, which the channel's retry pass redelivers
+                // in-run. Private conversations write no rows (their
+                // answers never outlive the session; delivery rides the
+                // FinalChunk events only).
                 if let Some(tid) = turn_result {
                     let silent = full_text.trim_start().starts_with("[SILENT]");
                     if !private && !silent && !full_text.trim().is_empty() {
@@ -1352,7 +1380,7 @@ pub(super) async fn drive(
                 // `[SILENT]`: a scheduled turn with nothing to say delivers
                 // nothing (the turn still finishes).
                 let silent = text.trim_start().starts_with("[SILENT]");
-                let (scheduled, briefing) = {
+                let (scheduled, briefing, settled_by_channel) = {
                     let g = st.lock();
                     let source = g
                         .live
@@ -1361,6 +1389,7 @@ pub(super) async fn drive(
                     (
                         source.is_some_and(|s| is_scheduled(Some(s))),
                         source == Some(crate::briefing::SOURCE),
+                        channel_settles_outbox(source),
                     )
                 };
                 // The briefing's header travels with its answer, and a
@@ -1397,11 +1426,7 @@ pub(super) async fn drive(
                         // the answer — a private conversation delivers
                         // through the FinalChunk events only.
                         if !private {
-                            let mut oc = OutboxChunk::new(tid.clone(), i as u32, chunk.clone());
-                            sh.store.push_chunk(&oc).ok();
-                            oc.status = ka_agent_core::OutboxStatus::Sent;
-                            oc.channel_message_id = Some(i as i64);
-                            sh.store.mark_sent(&oc.turn, oc.chunk_index, i as i64).ok();
+                            handoff_chunk(&sh, tid, i as u32, chunk, settled_by_channel);
                         }
                         let index = if parts.len() > 1 { i as u32 + 1 } else { 1 };
                         emit(AgentEvent::FinalChunk {
@@ -1484,8 +1509,8 @@ pub(super) async fn drive(
                     // earns one nudge; a nudge turn never nudges again —
                     // that is the loop bound), and when the re-ask comes
                     // back empty too, deliver an explicit message through
-                    // the hardened chunk pipeline — a queued outbox row
-                    // plus a FinalChunk — never a bare Notice, which a
+                    // the hardened chunk pipeline — an outbox row plus
+                    // a FinalChunk — never a bare Notice, which a
                     // surface with no known chat drops on the floor.
                     if text.trim().is_empty()
                         && let Some(tid) = &turn_id
@@ -1553,9 +1578,7 @@ pub(super) async fn drive(
                             }
                             give_up.push_str("\n\n/retry or rephrase.");
                             if !private {
-                                let oc = OutboxChunk::new(tid.clone(), 0, give_up.clone());
-                                sh.store.push_chunk(&oc).ok();
-                                sh.store.mark_sent(tid, 0, 0).ok();
+                                handoff_chunk(&sh, tid, 0, &give_up, settled_by_channel);
                             }
                             emit(AgentEvent::FinalChunk {
                                 index: 1,

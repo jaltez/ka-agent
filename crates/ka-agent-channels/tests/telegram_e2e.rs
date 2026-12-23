@@ -2810,6 +2810,134 @@ async fn a_refused_final_chunk_marks_the_outbox_row_failed() {
     }
 }
 
+/// P6: a final chunk the API takes settles its own outbox row — `sent`,
+/// with the API's message id. The runtime's handoff leaves the row
+/// `queued` for exactly this report: until it lands, the row is what the
+/// next start's drain delivers, so a daemon killed while the send is in
+/// flight loses nothing — and a sent one leaves nothing to redeliver.
+/// Before the fix the surface never wrote `sent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivered_final_chunk_settles_its_outbox_row() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    let store = Arc::new(Store::open(&dir.join("state.db")).unwrap());
+    let session = ka_agent_core::Session::new(dir.clone());
+    store.insert_session(&session).unwrap();
+    let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+    store.insert_turn(&turn).unwrap();
+    store
+        .push_chunk(&ka_agent_core::OutboxChunk::new(
+            turn.id.clone(),
+            0,
+            "the answer".into(),
+        ))
+        .unwrap();
+    let surface = TelegramSurface::new(
+        base,
+        "tok-settle".to_string(),
+        Some(7),
+        Some(Arc::clone(&store)),
+    );
+    surface.emit(&env(
+        1,
+        AgentEvent::FinalChunk {
+            index: 1,
+            turn: turn.id.to_string(),
+            text: "the answer".into(),
+        },
+    ));
+    server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("the answer"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("answer sent");
+    wait_until("the row settles", Duration::from_secs(10), || {
+        store.chunks_for_turn(&turn.id).unwrap()[0].status == ka_agent_core::OutboxStatus::Sent
+    })
+    .await;
+    let row = &store.chunks_for_turn(&turn.id).unwrap()[0];
+    assert_eq!(
+        row.channel_message_id,
+        Some(1),
+        "the row carries the message the API answered with"
+    );
+    assert!(
+        store
+            .pending_chunks_for_session(&session.id)
+            .unwrap()
+            .is_empty(),
+        "a confirmed send leaves nothing for the next start's drain"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P6: the startup drain's refusal is not where a recovered chunk waits
+/// for the next start. Its row goes to `failed`, and the poll loop's
+/// retry pass redelivers it within a cycle. Before the fix a `queued` row
+/// the drain could not send stayed `queued` — pending for a drain that
+/// only ever runs at startup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_startup_drain_is_retried_on_the_poll_loop() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    let db_path = dir.join("state.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    // The operator's latest session carries an answer no channel
+    // confirmed before the last run died.
+    let session = ka_agent_core::Session::new(dir.clone());
+    store.insert_session(&session).unwrap();
+    let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+    store.insert_turn(&turn).unwrap();
+    store
+        .push_chunk(&ka_agent_core::OutboxChunk::new(
+            turn.id.clone(),
+            0,
+            "the interrupted answer".into(),
+        ))
+        .unwrap();
+    // The API refuses the startup drain's attempt, and only that one.
+    server.fail_method("sendMessage", 500, None, 1);
+    let mut stack = spawn_on(
+        server,
+        base,
+        db_path,
+        Arc::clone(&store),
+        vec![42],
+        "tok-drain",
+        Some(7),
+    );
+    wait_until(
+        "the retry pass redelivers it",
+        Duration::from_secs(15),
+        || texts_with(&stack.server, "the interrupted answer").len() == 2,
+    )
+    .await;
+    wait_until(
+        "the redelivery settles the row",
+        Duration::from_secs(10),
+        || store.chunks_for_turn(&turn.id).unwrap()[0].status == ka_agent_core::OutboxStatus::Sent,
+    )
+    .await;
+    let row = &store.chunks_for_turn(&turn.id).unwrap()[0];
+    assert_eq!(row.status, ka_agent_core::OutboxStatus::Sent);
+    assert_eq!(
+        row.channel_message_id,
+        Some(1),
+        "the refused attempt spent no message id"
+    );
+    stop(&mut stack).await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// M3c: the poll loop's retry pass redelivers a `failed` chunk within a
 /// poll cycle — the in-run counterpart of the startup drain (SEED §3.7),
 /// so a transient refusal costs one poll interval instead of silence
