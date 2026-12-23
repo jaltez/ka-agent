@@ -56,6 +56,9 @@ pub struct Terminal {
     /// The `/model` completion table (vendors and their selectors),
     /// built once at construction.
     models: complete::Models,
+    /// The commands Tab offers: the table filtered by what the local
+    /// surface's role may run.
+    commands: complete::Commands,
     width: usize,
     /// Rows between the live area's first row and the cursor (0 = the
     /// cursor is on the first row): the next redraw moves up exactly this
@@ -66,12 +69,14 @@ pub struct Terminal {
 impl Terminal {
     /// Enter the terminal. `None` when the session is not a TTY or raw mode
     /// cannot be enabled (the caller falls back to the line path).
-    /// `models` is the precomputed `/model` completion table.
+    /// `models` is the precomputed `/model` completion table and
+    /// `commands` the precomputed command table.
     pub fn start(
         workspace: std::path::PathBuf,
         name: String,
         model: String,
         models: complete::Models,
+        commands: complete::Commands,
     ) -> Option<Self> {
         if !raw::is_tty() {
             return None;
@@ -94,6 +99,7 @@ impl Terminal {
             verbosity: false,
             workspace,
             models,
+            commands,
             width,
             cursor_up: 0,
         };
@@ -208,10 +214,13 @@ impl Terminal {
                     // The candidates print above the live area, so they
                     // survive the redraw instead of being erased by it.
                     let workspace = self.workspace.clone();
-                    if let Some(row) =
-                        self.cycle
-                            .tab(&mut self.editor, &workspace, &self.models, self.width)
-                    {
+                    if let Some(row) = self.cycle.tab(
+                        &mut self.editor,
+                        &workspace,
+                        &self.models,
+                        &self.commands,
+                        self.width,
+                    ) {
                         self.begin_permanent();
                         println!("{}", paint::dim(&row));
                     }

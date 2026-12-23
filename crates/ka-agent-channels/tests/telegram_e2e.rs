@@ -1936,6 +1936,30 @@ fn push_photo_message(
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_sets_the_bot_profile_descriptions() {
     let mut stack = spawn_channel(vec![42], "tok-profile").await;
+    // The command menu: Telegram rejects the whole call (`BOT_COMMAND_INVALID`)
+    // unless every name is `[a-z0-9_]{1,32}` and there are 1–100 of them.
+    let menu = stack
+        .server
+        .await_capture(|c| c.method == "setMyCommands", Duration::from_secs(5))
+        .expect("setMyCommands at startup");
+    let names: Vec<&str> = menu.body["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["command"].as_str().unwrap())
+        .collect();
+    assert!(!names.is_empty() && names.len() <= 100, "{menu:?}");
+    for name in &names {
+        assert!(
+            !name.is_empty()
+                && name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "{name} is not a command name Telegram accepts"
+        );
+    }
+    assert!(names.contains(&"skill_doctor"), "{names:?}");
     let description = stack
         .server
         .await_capture(|c| c.method == "setMyDescription", Duration::from_secs(5))

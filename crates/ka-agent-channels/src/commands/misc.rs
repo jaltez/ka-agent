@@ -7,9 +7,9 @@ pub(super) fn run_help<'a>(ctx: Ctx<'a>) -> CmdFuture<'a> {
     Box::pin(async move {
         let topic = ctx.args.trim_start_matches('/');
         if topic.is_empty() {
-            Outcome::Reply(help_text())
+            Outcome::Reply(help_text(ctx.runtime, &ctx.principal.role))
         } else {
-            match help_for(topic) {
+            match help_for(ctx.runtime, &ctx.principal.role, topic) {
                 Some(h) => Outcome::Reply(h),
                 None => Outcome::Reply(format!("unknown command /{topic} — /help lists them")),
             }

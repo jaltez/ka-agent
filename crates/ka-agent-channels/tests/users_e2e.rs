@@ -256,6 +256,55 @@ async fn identities_resolve_to_users_with_their_own_sessions() {
     stop(&mut stack).await;
 }
 
+/// A role with three commands: `/help` lists exactly those and the
+/// help/status floor, and a typo suggests only what the member may use.
+#[tokio::test(flavor = "multi_thread")]
+async fn help_and_suggestions_show_a_role_only_its_own_commands() {
+    let mut stack = spawn_stack("help", vec![role("dev", &["remind", "skills", "history"])]);
+    stack
+        .store
+        .link_identity_as("telegram", "88", "test", "dev")
+        .unwrap();
+    let chat = 800;
+
+    stack.server.push_text_message(1, chat, 88, "/help");
+    let help = await_text(&stack, chat, "Tip: just talk to me").await;
+    let listed: Vec<&str> = help
+        .lines()
+        .filter_map(|l| l.strip_prefix('/'))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        listed,
+        ["help", "status", "history", "remind", "skills"],
+        "{help}"
+    );
+
+    // A topic outside the list answers as unknown.
+    stack.server.push_text_message(2, chat, 88, "/help config");
+    let reply = await_text(&stack, chat, "unknown command /config").await;
+    assert!(reply.contains("/help lists them"), "{reply}");
+
+    // `mode` is a typo away from `model`, which is not this role's: no
+    // suggestion; `skill` is theirs and gets one.
+    stack.server.push_text_message(3, chat, 88, "/modee");
+    let reply = await_text(&stack, chat, "unknown command /modee").await;
+    assert_eq!(reply, "unknown command /modee — /help lists them");
+    stack.server.push_text_message(4, chat, 88, "/skils");
+    let reply = await_text(&stack, chat, "unknown command /skils").await;
+    assert_eq!(
+        reply,
+        "unknown command /skils — did you mean /skills? (/help lists them all)"
+    );
+
+    // The operator's `/help` is still the whole table (chunked by length;
+    // the first chunk already names admin-only commands).
+    stack.server.push_text_message(5, 900, 42, "/help");
+    let full = await_text(&stack, 900, "/help [command]").await;
+    assert!(full.contains("/update") && full.contains("/cleanup"), "{full}");
+    stop(&mut stack).await;
+}
+
 /// Two users' turns overlap: no head-of-line blocking behind one long turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_users_turns_overlap() {
