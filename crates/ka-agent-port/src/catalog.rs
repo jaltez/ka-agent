@@ -221,6 +221,20 @@ pub fn validate_selector(sel: &str) -> Result<SelectorInfo, String> {
         .ok_or_else(unknown)
 }
 
+/// Whether `model`'s catalog row takes image input (`input` carries
+/// `image`). Absent, unparsable or unknown selectors take none — the
+/// scripted speaker's row is not in this catalog — so no image is ever
+/// sent to a wire that would refuse the whole request for it.
+pub fn takes_images(model: Option<&str>) -> bool {
+    model
+        .and_then(|m| ka_dialect::parse_selector(m.trim()).ok())
+        .is_some_and(|sel| {
+            catalog()
+                .get(&sel.model_id())
+                .is_some_and(|d| d.input.contains(&ka_dialect::dialects::Modality::Image))
+        })
+}
+
 /// `<engine_home>/.config/ka/.env` — where ka resolves provider keys.
 pub fn engine_env_path(engine_home: &Path) -> PathBuf {
     engine_home.join(".config").join("ka").join(".env")
@@ -457,6 +471,18 @@ mod tests {
                 .get("anthropic/claude-sonnet-5")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn only_vision_rows_take_images() {
+        // curated rows carry `input`; an effort suffix is not part of the id
+        assert!(takes_images(Some("anthropic/claude-sonnet-5")));
+        assert!(takes_images(Some("openai/gpt-5.1@high")));
+        // a text row, an unknown one (the scripted speaker's), no model at all
+        assert!(!takes_images(Some("ollama/qwen3-32b")));
+        assert!(!takes_images(Some("scen/m")));
+        assert!(!takes_images(Some("nonsense")));
+        assert!(!takes_images(None));
     }
 
     #[test]

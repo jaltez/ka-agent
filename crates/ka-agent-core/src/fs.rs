@@ -476,6 +476,72 @@ impl FileScope {
             .is_some_and(|roots| inside(path, roots).is_none())
             .then_some(Refusal::OutsideRoots)
     }
+
+    /// Open what a reference spelled `rel` names — a file to read, a
+    /// directory to list — and only where this scope may read it. The
+    /// landing is refused before anything is opened, and what is opened
+    /// is checked again by where its descriptor really is: a link swapped
+    /// after the first check reads nothing. A path that goes under
+    /// `/proc` — spelled there, or through a link that leads there — is
+    /// never touched: another process's `root`, `cwd` or descriptors lead
+    /// into its mount namespace. `@reference` expansion and the image
+    /// input a turn attaches both read through this one walk.
+    pub fn open_reference(&self, rel: &str) -> Result<Opened, OpenRefusal> {
+        let spelled = self.spelling(rel);
+        if spelled.components().count() > REF_MAX_COMPONENTS {
+            return Err(OpenRefusal::NotFound);
+        }
+        if links_into_proc(&spelled).unwrap_or(false) {
+            return Err(OpenRefusal::Refused(Refusal::Denied(PathBuf::from("/proc"))));
+        }
+        let path = resolve(&spelled);
+        if let Some(why) = self.refusal(&path) {
+            return Err(OpenRefusal::Refused(why));
+        }
+        let opened = match open_target(&path) {
+            Ok(opened) => opened,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(OpenRefusal::NotFound);
+            }
+            Err(e) if on_pseudo_filesystem(&e) => {
+                return Err(OpenRefusal::Refused(Refusal::Denied(PathBuf::from(
+                    "/proc",
+                ))));
+            }
+            Err(_) => return Err(OpenRefusal::Unreadable),
+        };
+        let real = match &opened {
+            Opened::File { real, .. } => real,
+            Opened::Dir(dir) => &dir.real,
+        };
+        if let Some(why) = self.refusal(real) {
+            return Err(OpenRefusal::Refused(why));
+        }
+        Ok(opened)
+    }
+}
+
+/// The most path components one reference may spell. A deeper tree is
+/// nobody's to read through a message, and resolving one costs its depth
+/// squared.
+const REF_MAX_COMPONENTS: usize = 64;
+
+/// Why [`FileScope::open_reference`] opened nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenRefusal {
+    /// Nothing is there of that name — or the spelling is too deep to be
+    /// anybody's.
+    NotFound,
+    /// There, but not opened: not a regular file or a directory, or the
+    /// open itself failed.
+    Unreadable,
+    /// Outside what the scope may read.
+    Refused(Refusal),
 }
 
 #[cfg(test)]
@@ -616,6 +682,58 @@ mod tests {
             operator.refusal(&operator.landing("../secrets/token")),
             Some(Refusal::Denied(std::fs::canonicalize(&secrets).unwrap()))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reference_is_opened_only_where_the_scope_may_read_it() {
+        let dir = scratch("open-ref");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "x").unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        let role = FileScope {
+            roots: Some(vec![ws.clone()]),
+            ..FileScope::workspace_only(ws.clone())
+        };
+        // inside: held by its descriptor, located where it really is
+        let opened = role.open_reference("note.txt").unwrap();
+        let Opened::File { real, .. } = opened else {
+            panic!("a file, not a directory");
+        };
+        assert_eq!(real, std::fs::canonicalize(ws.join("note.txt")).unwrap());
+        assert!(matches!(
+            role.open_reference("."),
+            Ok(Opened::Dir(_))
+        ));
+        // refused before the open, with the scope's own reason
+        assert_eq!(
+            role.open_reference("../outside.txt").err(),
+            Some(OpenRefusal::Refused(Refusal::OutsideRoots))
+        );
+        assert_eq!(
+            role.open_reference("/proc/self/environ").err(),
+            Some(OpenRefusal::Refused(Refusal::Denied(PathBuf::from(
+                "/proc"
+            ))))
+        );
+        let mut denied = role.clone();
+        denied.denied.push(ws.join("secret"));
+        assert_eq!(
+            denied.open_reference("secret/plan.txt").err(),
+            Some(OpenRefusal::Refused(Refusal::Denied(
+                std::fs::canonicalize(ws.join("secret")).unwrap_or_else(|_| ws.join("secret"))
+            )))
+        );
+        // nothing there, under a file, or spelled too deep
+        assert_eq!(role.open_reference("missing.txt").err(), Some(OpenRefusal::NotFound));
+        assert_eq!(
+            role.open_reference("note.txt/deeper").err(),
+            Some(OpenRefusal::NotFound)
+        );
+        let deep = vec!["a"; 65].join("/");
+        assert_eq!(role.open_reference(&deep).err(), Some(OpenRefusal::NotFound));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

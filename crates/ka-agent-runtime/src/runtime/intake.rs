@@ -475,11 +475,21 @@ pub(super) async fn drain_queue(
     let recall = Runtime { sh: Arc::clone(sh) }
         .recall_block_for(who, &item.source, &item.text)
         .unwrap_or_default();
+    // An `@path` reference to an image is never text: under a model that
+    // takes images the file rides along as an image input, and under any
+    // other the wire says it is saved and named. The queue carries the
+    // reference, so a queued photo attaches exactly like a direct one.
+    let images = ka_agent_port::images::inputs(
+        &Runtime { sh: Arc::clone(sh) }.file_scope_for(who),
+        &item.text,
+        ka_agent_port::catalog::takes_images(model.as_deref()),
+    );
     let wire = format!(
-        "{}\n{}{}",
+        "{}\n{}{}{}",
         context_line(sh, &item.source),
         recall,
-        item.text
+        item.text,
+        images.notes
     );
     let allowed_tools = narrow_tools(
         Runtime { sh: Arc::clone(sh) }.role_toolset(&who.role),
@@ -524,7 +534,7 @@ pub(super) async fn drain_queue(
     match port
         .submit_full(
             wire,
-            Vec::new(),
+            images.payloads,
             attach.attach.clone(),
             model,
             allowed_tools,
@@ -1884,11 +1894,20 @@ impl Runtime {
         let recall = self
             .recall_block_for(who, source.unwrap_or("console"), text)
             .unwrap_or_default();
+        // An `@path` reference to an image is never text: under a model
+        // that takes images the file rides along as an image input, and
+        // under any other the wire says it is saved and named.
+        let images = ka_agent_port::images::inputs(
+            &self.file_scope_for(who),
+            text,
+            ka_agent_port::catalog::takes_images(model.as_deref()),
+        );
         let wire = format!(
-            "{}{}\n{}{text}",
+            "{}{}\n{}{text}{}",
             context_line(&self.sh, source.unwrap_or("console")),
             agent_preamble,
-            recall
+            recall,
+            images.notes
         );
         if let Some(a) = &agent {
             let _ = self.sh.store.meta_set(
@@ -1931,7 +1950,7 @@ impl Runtime {
             live.engine_idle = false;
         }
         match port
-            .submit_full(wire, Vec::new(), skills, model, allowed_tools)
+            .submit_full(wire, images.payloads, skills, model, allowed_tools)
             .await
         {
             Ok(()) => record_skill_attach(&self.sh, who, &st, sid.as_str(), &attach),
