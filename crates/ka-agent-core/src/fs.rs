@@ -492,7 +492,9 @@ impl FileScope {
             return Err(OpenRefusal::NotFound);
         }
         if links_into_proc(&spelled).unwrap_or(false) {
-            return Err(OpenRefusal::Refused(Refusal::Denied(PathBuf::from("/proc"))));
+            return Err(OpenRefusal::Refused(Refusal::Denied(PathBuf::from(
+                "/proc",
+            ))));
         }
         let path = resolve(&spelled);
         if let Some(why) = self.refusal(&path) {
@@ -703,10 +705,7 @@ mod tests {
             panic!("a file, not a directory");
         };
         assert_eq!(real, std::fs::canonicalize(ws.join("note.txt")).unwrap());
-        assert!(matches!(
-            role.open_reference("."),
-            Ok(Opened::Dir(_))
-        ));
+        assert!(matches!(role.open_reference("."), Ok(Opened::Dir(_))));
         // refused before the open, with the scope's own reason
         assert_eq!(
             role.open_reference("../outside.txt").err(),
@@ -727,13 +726,19 @@ mod tests {
             )))
         );
         // nothing there, under a file, or spelled too deep
-        assert_eq!(role.open_reference("missing.txt").err(), Some(OpenRefusal::NotFound));
+        assert_eq!(
+            role.open_reference("missing.txt").err(),
+            Some(OpenRefusal::NotFound)
+        );
         assert_eq!(
             role.open_reference("note.txt/deeper").err(),
             Some(OpenRefusal::NotFound)
         );
         let deep = vec!["a"; 65].join("/");
-        assert_eq!(role.open_reference(&deep).err(), Some(OpenRefusal::NotFound));
+        assert_eq!(
+            role.open_reference(&deep).err(),
+            Some(OpenRefusal::NotFound)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

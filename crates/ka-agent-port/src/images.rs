@@ -75,7 +75,11 @@ pub fn inputs(scope: &FileScope, text: &str, takes_images: bool) -> ImageInputs 
             continue;
         }
         let mut bytes = Vec::new();
-        if file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
+        if file
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             out.notes.push_str(&format!("\n[ref {word}: unreadable]"));
         } else if bytes.len() > MAX_BYTES {
             out.notes.push_str(&format!(
@@ -93,7 +97,9 @@ pub fn inputs(scope: &FileScope, text: &str, takes_images: bool) -> ImageInputs 
 /// reference forms (`@turn:`, `@session:`, `@http(s)://`, `@kb:`).
 fn reference_path(word: &str) -> Option<&str> {
     let rest = word.strip_prefix('@')?;
-    let other_form = ["turn:", "t:", "session:", "s:", "http://", "https://", "kb:"];
+    let other_form = [
+        "turn:", "t:", "session:", "s:", "http://", "https://", "kb:",
+    ];
     (!other_form.iter().any(|form| rest.starts_with(form))).then_some(rest)
 }
 
@@ -213,7 +219,11 @@ mod tests {
         );
         assert_eq!(out, ImageInputs::default(), "{out:?}");
         // the same image named twice rides along once
-        let out = inputs(&role, "@attachments/photo-1.jpg @attachments/photo-1.jpg", true);
+        let out = inputs(
+            &role,
+            "@attachments/photo-1.jpg @attachments/photo-1.jpg",
+            true,
+        );
         assert_eq!(out.payloads, vec![jpeg("Zm9vYmFy")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
