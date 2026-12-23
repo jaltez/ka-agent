@@ -63,6 +63,16 @@ impl AuditRecord {
     }
 }
 
+/// The audit chain as last verified: every record links to the one
+/// before it (how many), or the first one that does not (its seq, and
+/// why — a hash mismatch, or a `prev_hash` that links elsewhere).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AuditChain {
+    Intact { records: usize },
+    Broken { seq: i64, why: String },
+}
+
 /// Actions worth auditing, as constants to avoid string drift.
 pub mod actions {
     pub const SESSION_NEW: &str = "session.new";

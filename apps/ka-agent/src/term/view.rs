@@ -872,6 +872,7 @@ mod tests {
             private: false,
             throttled_since_ms: None,
             last_recap: None,
+            audit_chain: None,
         });
         absorb(&mut v, &AgentEvent::Hello { report }, false);
         assert!(

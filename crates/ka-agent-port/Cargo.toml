@@ -23,9 +23,13 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
 sha2 = { workspace = true }
-fs2 = { workspace = true }
 toml = { workspace = true }
 jiff = { workspace = true }
+
+# The credential lock's file fallback (Linux holds it as an abstract
+# socket name instead): `token_lock.rs`.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+fs2 = { workspace = true }
 
 [features]
 # Builds the scripted-speaker test worker binary (`ka-port-test-worker`)

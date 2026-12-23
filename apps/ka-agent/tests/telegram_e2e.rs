@@ -748,7 +748,9 @@ async fn pair_cli_issues_the_code_and_the_daemon_redeems_it() {
             .env_remove("KA_MODEL");
         cmd
     };
-    let link = ka(&["identity", "link", "telegram", "42"]).output().unwrap();
+    let link = ka(&["identity", "link", "telegram", "42"])
+        .output()
+        .unwrap();
     assert!(link.status.success());
 
     let daemon = spawn_daemon(&cfg, &data, Some(&sc));

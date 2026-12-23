@@ -431,6 +431,9 @@ fn main() -> std::process::ExitCode {
         Command::Transcript { session, out } => ops::transcript(session.as_deref(), out),
         Command::Export { out } => ops::export(&out),
         Command::Purge { confirm } => ops::purge(confirm),
+        Command::Audit { action } => match action {
+            cli::AuditAction::Verify => ops::audit_verify(),
+        },
         Command::Identity { action } => identity::identity_action(action),
         Command::User { action } => user_cli::user_action(action),
         Command::Kb { action } => user_cli::kb_action(action),

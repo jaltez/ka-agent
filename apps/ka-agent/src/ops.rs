@@ -375,6 +375,44 @@ pub fn purge(confirm: bool) -> std::process::ExitCode {
     }
 }
 
+/// `ka-agent audit verify`: recompute the audit log's hash chain. Exit 0
+/// when every record links to the one before it; exit 1 naming the first
+/// record that does not (rewritten, removed or inserted outside the store).
+pub fn audit_verify() -> std::process::ExitCode {
+    let paths = Paths::new(Paths::default_root());
+    if !paths.state_db().exists() {
+        eprintln!(
+            "ka-agent: no store at {} — run `ka-agent setup`",
+            paths.state_db().display()
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    let store = match Store::open(&paths.state_db()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ka-agent: store: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match store.verify_audit_chain() {
+        Ok(records) => {
+            println!("audit chain intact: {records} records");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(ka_agent_store::StoreError::BrokenAuditChain { seq, why }) => {
+            eprintln!(
+                "ka-agent: audit chain broken at record {seq}: {why} — \
+                 it was rewritten, removed or inserted outside ka-agent"
+            );
+            std::process::ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("ka-agent: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// `ka-agent transcript <session> [-o PATH]`: one session's transcript as
 /// the self-contained HTML page `ka export --html` writes. The session is
 /// the operator's own (the CLI acts as the operator); a missing strand
