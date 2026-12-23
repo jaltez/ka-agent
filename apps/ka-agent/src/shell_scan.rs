@@ -31,11 +31,14 @@
 //! managers': `npm install` writes the `node_modules` beside the nearest
 //! `package.json` up from where it stands, so that directory is named for
 //! the subcommands of `npm`, `pnpm`, `yarn` and `bun` that put, move or
-//! remove packages there — behind `sudo` or `env`, after a `cd` — and for
-//! the directory the command moves the install to (`--prefix`, `-C`,
-//! `--cwd`, `--dir`; yarn's `--modules-folder` names its own). A global
-//! install (`-g`, `yarn global add`), `--dry-run` and a lockfile-only run
-//! write nothing there. Everything else of theirs is read like any word.
+//! remove packages there — behind `sudo` or `env`, after a `cd` — and the
+//! directory the command moves the install to is read in its place
+//! (`--prefix`, `-C`, `--cwd`, `--dir`; `--modules-folder` and
+//! `--modules-dir` name their own). A global install (`-g`, `yarn global
+//! add`) lands in the manager's own directory — for npm, the prefix the
+//! command gave — and `--dry-run` and a lockfile-only run write nothing:
+//! none of them names that directory. Everything else of theirs is read
+//! like any word.
 //!
 //! What stays out of reach, by design: a path a program derives without
 //! naming it (`cd $X` for a `$X` never assigned,
@@ -43,10 +46,10 @@
 //! count hands a `read`, a command that walks the whole workspace
 //! without naming what it meets (`tar -cf x .`, `grep -r x .`), and the
 //! other `node_modules` a workspace install writes (`npm install -w a
-//! -w b`). Read the
-//! other way, a `while` whose body breaks is taken to stop at its first
-//! line: a `break` behind a condition may stop at any. The sandbox is the
-//! hard boundary; this scan is the guard in front of it.
+//! -w b`). Read the other way, a `while` whose body breaks is taken to
+//! stop at its first line: a `break` behind a condition may stop at any.
+//! The sandbox is the hard boundary; this scan is the guard in front of
+//! it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
