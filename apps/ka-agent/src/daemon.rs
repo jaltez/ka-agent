@@ -47,8 +47,8 @@ impl Surface for LogSurface {
 
 /// The exit code of a configuration the daemon cannot run with (sysexits
 /// `EX_CONFIG`): a channel stopped for good, the Bot API having refused
-/// the bot token. The installed service does not restart on it — the
-/// token has to be fixed first.
+/// the bot token. The systemd unit does not restart on it — the token has
+/// to be fixed first.
 pub const EXIT_CONFIG: u8 = 78;
 
 /// The exact refusal when another runtime holds the data root.
@@ -121,8 +121,7 @@ pub async fn run_daemon(
     match fatal {
         None => eprintln!("ka-agent: shutting down"),
         Some(reason) => eprintln!(
-            "ka-agent: {reason} — exiting with code {EXIT_CONFIG}; the service is not restarted: \
-             fix the cause, then start it again"
+            "ka-agent: {reason} — exiting with code {EXIT_CONFIG}; fix the cause before starting it again"
         ),
     }
     host.shutdown();
