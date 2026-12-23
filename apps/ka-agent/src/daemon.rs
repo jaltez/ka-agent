@@ -61,28 +61,6 @@ impl LogSurface {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::LogSurface;
-
-    /// The journal's error line names the turn it belongs to: it used to
-    /// be the one line of a turn that nothing linked back to it.
-    #[test]
-    fn an_error_line_names_its_turn() {
-        assert_eq!(
-            LogSurface::error_line("auth", Some("01J9TURN"), "provider said no"),
-            "! [auth] 01J9TURN · provider said no"
-        );
-        // Outside a turn the line is what it always was.
-        assert_eq!(
-            LogSurface::error_line("cron", None, "sweep failed"),
-            "! [cron] sweep failed"
-        );
-    }
-}
-
 /// The exact refusal when another runtime holds the data root.
 pub fn lock_held_text(root: &Path) -> String {
     format!(
@@ -226,5 +204,27 @@ pub fn status_client(json: bool) -> std::process::ExitCode {
             eprintln!("ka-agent: bad status reply: {e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::LogSurface;
+
+    /// The journal's error line names the turn it belongs to: it used to
+    /// be the one line of a turn that nothing linked back to it.
+    #[test]
+    fn an_error_line_names_its_turn() {
+        assert_eq!(
+            LogSurface::error_line("auth", Some("01J9TURN"), "provider said no"),
+            "! [auth] 01J9TURN · provider said no"
+        );
+        // Outside a turn the line is what it always was.
+        assert_eq!(
+            LogSurface::error_line("cron", None, "sweep failed"),
+            "! [cron] sweep failed"
+        );
     }
 }
