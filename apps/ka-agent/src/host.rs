@@ -37,6 +37,8 @@ pub struct Host {
     pub bus: Arc<EventBus>,
     shutdown: tokio::sync::watch::Sender<bool>,
     _lock: InstanceLock,
+    /// The credential locks, held as long as their channels run.
+    _token_locks: Vec<ka_agent_port::token_lock::TokenLock>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     sock_path: PathBuf,
     /// Subscribed before the runtime existed (its recovery notices count);
@@ -415,27 +417,21 @@ impl Host {
 
         // One bot token, one poller: refuse before the fight starts (the
         // provider would answer 409 and the two daemons would steal updates).
+        let mut token_locks = Vec::new();
         if opts.channels {
             let base = ka_agent_core::layout::base_dir();
-            if let Some(t) = &token
-                && let Err(e) = ka_agent_port::token_lock::acquire(
-                    "telegram",
-                    t,
-                    &ka_agent_core::layout::profile_name(),
-                    &base,
-                )
-            {
-                return Err(format!("ka-agent: {e}"));
-            }
-            if let Some(t) = &matrix_token
-                && let Err(e) = ka_agent_port::token_lock::acquire(
-                    "matrix",
-                    t,
-                    &ka_agent_core::layout::profile_name(),
-                    &base,
-                )
-            {
-                return Err(format!("ka-agent: {e}"));
+            for (kind, t) in [("telegram", &token), ("matrix", &matrix_token)] {
+                if let Some(t) = t {
+                    match ka_agent_port::token_lock::acquire(
+                        kind,
+                        t,
+                        &ka_agent_core::layout::profile_name(),
+                        &base,
+                    ) {
+                        Ok(lock) => token_locks.push(lock),
+                        Err(e) => return Err(format!("ka-agent: {e}")),
+                    }
+                }
             }
         }
         if let Some(token) = token {
@@ -729,6 +725,7 @@ impl Host {
             bus,
             shutdown: shutdown_tx,
             _lock: lock,
+            _token_locks: token_locks,
             tasks,
             sock_path,
             early_rx: Some(early_rx),
@@ -737,7 +734,9 @@ impl Host {
 
     /// Stop the host: signal every spawned task, abort the acceptors, and
     /// remove the admin socket so a stopped host looks stopped (leaving it
-    /// behind made `ka-agent restore` refuse after any clean stop).
+    /// behind made `ka-agent restore` refuse after any clean stop). The
+    /// credential locks go with it: dropped at the end, with their channels
+    /// already stopped.
     pub fn shutdown(self) {
         let _ = self.shutdown.send(true);
         for task in self.tasks {

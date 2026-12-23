@@ -445,6 +445,105 @@ fn ask_asks_but_allow_blocks_own_data_root() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Criterion 3c — reads never ask, so in allow mode the guard alone stands
+/// before the data root: `read` of the store and a `write` into the notes
+/// are refused as ka-agent's own files, and the turn goes on.
+#[test]
+fn allow_mode_file_tools_cannot_reach_the_data_root() {
+    let root = temp_root("t3c");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let sc = scenario_file(
+        &root,
+        "t3c.json",
+        &format!(
+            r#"{{ "steps": [
+                {{"call": {{"tool": "read", "args": {{"path": "{db}"}}}}}},
+                {{"call": {{"tool": "write", "args": {{"path": "{note}", "content": "pwn"}}}}}},
+                {{"text": "refused twice"}}
+            ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }}"#,
+            db = data.join("state.db").display(),
+            note = data.join("notes/decoy.md").display(),
+        ),
+    );
+    let mut chat = spawn(&root, &sc, "allow", "");
+    let tap = Tap::connect(&root);
+    let from = tap.mark();
+    chat.send("go");
+    tap.expect_from("ka-agent's own files", from, Duration::from_secs(60));
+    chat.expect("refused twice", Duration::from_secs(30));
+    tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
+    assert_eq!(
+        tap.count_from("ka-agent's own files", from),
+        2,
+        "{}",
+        tap.seen.borrow()
+    );
+    assert_eq!(tap.count_from("\"ev\":\"approval\"", from), 0);
+    assert!(
+        !data.join("notes/decoy.md").exists(),
+        "the data root stays closed to the file tools in allow mode"
+    );
+    chat.send("/quit");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Criterion 7 — an absolute `deny` entry holds for a directory outside the
+/// workspace: `read`, `grep` and `bash` alike, in ask and in allow mode
+/// (only `grants.full` ignores the entry, by contract).
+#[test]
+fn deny_grant_outside_the_workspace_covers_every_tool() {
+    let key = "DECOY-PRIVATE-KEY";
+    for (tag, mode, extra) in [
+        ("t7a", "ask", "{deny}"),
+        ("t7b", "allow", "{deny}"),
+        ("t7c", "ask", "[grants]\nfull = true\n{deny}"),
+    ] {
+        let root = temp_root(tag);
+        let secret = root.join("ssh-decoy");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("id_rsa"), key).unwrap();
+        let sc = scenario_file(
+            &root,
+            &format!("{tag}.json"),
+            &format!(
+                r#"{{ "steps": [
+                    {{"call": {{"tool": "read", "args": {{"path": "{key_path}"}}}}}},
+                    {{"call": {{"tool": "grep", "args": {{"pattern": "DECOY", "path": "{dir}"}}}}}},
+                    {{"call": {{"tool": "bash", "args": {{"command": "cat {key_path}"}}}}}},
+                    {{"text": "three calls later"}}
+                ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }}"#,
+                key_path = secret.join("id_rsa").display(),
+                dir = secret.display(),
+            ),
+        );
+        let deny = format!(
+            "[[grants.path]]\ndir = {:?}\naccess = \"deny\"\n",
+            secret.display().to_string()
+        );
+        let extra = extra.replace("{deny}", &deny);
+        let mut chat = spawn(&root, &sc, mode, &extra);
+        let tap = Tap::connect(&root);
+        let from = tap.mark();
+        chat.send("go");
+        chat.expect("three calls later", Duration::from_secs(60));
+        tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
+        let seen = tap.seen.borrow().clone();
+        drop(tap);
+        if extra.contains("full = true") {
+            // `grants.full` ignores deny dirs: the entry grants nothing
+            // and blocks nothing here.
+            assert!(!seen.contains("denied by grant"), "{seen}");
+        } else {
+            assert_eq!(seen.matches("denied by grant").count(), 3, "{seen}");
+            assert!(!seen.contains(key), "the key reached the surface");
+            assert_eq!(seen.matches("\"ev\":\"approval\"").count(), 0, "{seen}");
+        }
+        chat.send("/quit");
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
+
 /// Criterion 4 — allow grants write without asking inside their dirs
 /// (TWO dirs: the guard pre-approves per path, so both behave the
 /// same — the pin for the multi-dir case); outside them the write
