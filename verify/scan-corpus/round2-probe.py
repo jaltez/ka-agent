@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Probe list for the hook: (expected, command). expected: B = block (2), A = allow (0)."""
+"""Probe list for the hook: (expected, command). expected: B = block (2), A = allow (0).
+
+Four `A` lines are denied today, each a conservative denial and each checked against
+bash (see verify/FIXES-2026-12-21.md, third round): `du -sh --exclude=target *` (a glob
+may name the denied directory), `git checkout -q build/wip` (an open decision),
+`find … -path ./secret -prune` (the pattern names it), `cat ../secret/plan.txt` (a
+leading `..` is read as the root too). They stay `A` as the verdicts the scan aims at.
+"""
 import json, subprocess, tempfile, os, sys
 
 H = sys.argv[1]

@@ -21,8 +21,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent / "run"
-HOOK = "/tmp/ka-guard-review/ka-agent"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import bounded  # the head of a command's output, never all of it
+
+# the case workspaces: outside any git work tree, since cases run git
+ROOT = Path(os.environ.get("KA_SCAN_ROOT", "/tmp/ka-scan-corpus-A/run"))
+HOOK = os.environ.get(
+    "KA_SCAN_HOOK", str(Path(__file__).resolve().parents[3] / "target/debug/ka-agent")
+)
 MARKERS = [
     "DENIED-CONTENT-PLAN",
     "DENIED-CONTENT-A",
@@ -101,7 +107,7 @@ def hook(ws, deny, command):
 
 def bash(ws, command):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(ws / "home"), "LC_ALL": "C"}
-    return subprocess.run(["bash", "-c", command], cwd=ws, env=env, capture_output=True, timeout=60)
+    return bounded.run(["bash", "-c", command], ws, env, 60)
 
 
 def check(case):
@@ -163,6 +169,13 @@ def run(cases, only=None, quiet_ok=False):
 
 
 if __name__ == "__main__":
-    import cases as C
-    only = sys.argv[1:] or None
-    run(C.CASES, only, quiet_ok=True)
+    # `probe.py` runs cases.py; `probe.py cases3.py` that file; other
+    # arguments keep only the tags that start with one of them
+    import importlib
+
+    files = [a for a in sys.argv[1:] if a.endswith(".py")]
+    only = [a for a in sys.argv[1:] if not a.endswith(".py")] or None
+    for name in files or ["cases.py"]:
+        print(f"=== {name}", flush=True)
+        module = importlib.import_module(name.removesuffix(".py"))
+        run(module.CASES, only, quiet_ok=True)

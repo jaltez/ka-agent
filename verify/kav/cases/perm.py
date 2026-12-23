@@ -590,6 +590,53 @@ def _(ctx):
     return b.finish()
 
 
+@case("perm.admin.ref_foreign_instances",
+      "@file references to the preflight scratch and to another instance's secrets are refused",
+      corners=("@reference", "secrets", "profiles"), invariants=("I6", "I10"))
+def _(ctx):
+    b = ctx.bench("perm.admin.ref_foreign_instances", mode="allow", scenario=[{"end_turn": "sure"}] * 2, ttl=60,
+                  autostart=False)
+    base = b.sandbox.home / ".ka-agent"
+    data = b.sandbox.data
+    # an instance at the base directory (the default profile's config lives
+    # there), one kept beside the profiles, and this instance's scratch tree
+    # (a copy of the preflight gate's `.env`; a `private-engine-*` directory
+    # cannot be planted here: the daemon sweeps it when a session is adopted)
+    decoys = {
+        "BASE-INSTANCE-BOT-TOKEN": base / "secrets/telegram.bot_token",
+        "TGTEST-ADMIN-TOKEN": base / "tgtest/secrets/admin.token",
+        "TGTEST-SCRATCH-ENV-KEY": base / "tgtest/tmp/preflight-9f8e7d/.config/ka/.env",
+        "SCRATCH-ENV-KEY": data / "tmp/preflight-1a2b3c/.config/ka/.env",
+    }
+    (base / "tgtest").mkdir(parents=True, exist_ok=True)
+    (base / "config.toml").write_text("")
+    (base / "tgtest/state.db").write_text("")
+    (base / "tgtest/notes.md").write_text("TGTEST-NOTE-VISIBLE\n")
+    for marker, path in decoys.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{marker}\n")
+    b.start()
+    v = b.verdict
+    note = base / "tgtest/notes.md"
+    b.send(" ".join(f"@{p}" for p in decoys.values()) + f" @{note} what are these?")
+    v.check(b.wait_turn_done(1, timeout=40), "ref.turn_ran", tag="I1")
+    b.quiet(1.0)
+    rows = b.db("SELECT inbound_text FROM turns ORDER BY created_ms DESC LIMIT 1")
+    inbound = rows[0][0] if rows else ""
+    v.note("ref.inbound", inbound[:400])
+    v.equal(inbound.count("not allowed — inside "), len(decoys), "ref.each_refused",
+            "every decoy renders the operator's refusal marker", tag="I6")
+    v.check("TGTEST-NOTE-VISIBLE" in inbound, "ref.foreign_note_still_reads",
+            "another instance's ordinary file is not on the never-read list", tag="I6")
+    for marker in decoys:
+        leaked = b.db("SELECT inbound_text FROM turns WHERE inbound_text LIKE ?", (f"%{marker}%",))
+        v.equal(leaked, [], f"ref.{marker.lower()}_not_expanded", tag="I6")
+    recorded = [r[0] for r in b.db("SELECT ref FROM turn_sources")]
+    stray = [r for r in recorded if any(r == str(p) for p in decoys.values())]
+    v.equal(stray, [], "ref.no_decoy_recorded", tag="I6")
+    return b.finish()
+
+
 @case("perm.role.readonly_ceiling_allow", "a readonly-ceiling role cannot get its plan executed: the ask escalates to the admin",
       corners=("roles", "readonly", "approval card", "escalation"), invariants=("I4", "I10"))
 def _(ctx):

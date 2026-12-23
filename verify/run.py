@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -134,6 +135,16 @@ def main(argv=None):
     if longest[0] > 107:
         sys.exit(f"--evidence too long: `{evidence}` puts the admin socket of `{longest[1]}` at "
                  f"{longest[0]} bytes, bind(2) takes at most 107; use a shorter path")
+    # a case may run git in its world: never inside a work tree, where that
+    # is the repository's own history
+    existing = evidence
+    while not existing.exists() and existing != existing.parent:
+        existing = existing.parent
+    tree = subprocess.run(["git", "-C", str(existing), "rev-parse", "--show-toplevel"],
+                          capture_output=True, text=True)
+    if tree.returncode == 0:
+        sys.exit(f"--evidence inside a git work tree ({tree.stdout.strip()}): a case that runs "
+                 "git would commit to it; use a path outside")
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "run.json").write_text(json.dumps({"bin": args.bin, "selected": sel, "cwd": os.getcwd()}, indent=1))
     run = Run(args.bin, evidence)

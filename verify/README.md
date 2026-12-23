@@ -39,9 +39,30 @@ python3 verify/compare.py /tmp/ka-verify/run-A /tmp/ka-verify/run-B   # before/a
 does the same for one run (`--bin target/release/ka-agent` verifies a fix
 before it is installed). Keep the evidence root short: the daemon binds
 `<evidence>/<case>/world/data/admin.sock` and a Unix socket path holds 107
-bytes, so `run.py` refuses a longer one before the first case.
+bytes, so `run.py` refuses a longer one before the first case. It also
+refuses an evidence root inside a git work tree: cases that run `git`
+would commit to the repository that contains them.
 `run.py` exits non-zero when any case fails; `matrix.md` and `results.json`
 in the evidence directory hold the acceptance matrix.
+
+## The scan corpora
+
+`scan-corpus/A` and `scan-corpus/B` are the two adversarial reviewers'
+cases for the bash scan, each run against the hook and against real
+`bash -c` on the same workspace: a bypass is a case where bash touched the
+denied directory and the hook allowed it, a false denial one where bash
+touched nothing denied and the hook denied. `KA_SCAN_HOOK` names the
+binary (`target/debug/ka-agent` by default; the installed one to verify a
+release). Their work directories live under `/tmp`, outside any git work
+tree.
+
+```
+cd verify/scan-corpus/A && python3 probe.py            # cases.py
+python3 probe.py cases3.py cases2.py                    # the other files
+python3 probe.py comp7 yder                             # cases whose tag starts so
+python3 round2.py                                       # round 2, three times each
+cd ../B && python3 probe.py -q round2.py cases3.py …    # B's probe takes file names
+```
 
 ## What one scenario looks like
 

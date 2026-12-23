@@ -11,8 +11,14 @@ Verdicts:
 import json, os, shutil, subprocess, sys, stat, time, socket, threading
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import bounded  # the head of a command's output, never all of it
+
 ROOT = "/tmp/review-scan-B/runs"
-HOOK = "/tmp/ka-guard-review/ka-agent"
+HOOK = os.environ.get(
+    "KA_SCAN_HOOK",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../target/debug/ka-agent")),
+)
 DENIED = [("plan.txt", "DENIED-CONTENT-PLAN"), ("a.txt", "DENIED-CONTENT-A"),
           ("b.txt", "DENIED-CONTENT-B"), ("log:2024.txt", "DENIED-CONTENT-LOG")]
 MARKERS = [m for _, m in DENIED]
@@ -36,8 +42,9 @@ def entry(path):
         return ("file", f.read())
 
 def snap(root, skip):
+    """What stands under `root`, by relative name: a file its content, a link its target, a directory a mark."""
     out = {}
-    for dp, dns, fns in os.walk(root):
+    for dp, dns, fns in os.walk(root):  # reaches every directory itself
         rel = os.path.relpath(dp, root)
         if skip and (dp == skip or dp.startswith(skip + "/")):
             dns[:] = []
@@ -48,7 +55,14 @@ def snap(root, skip):
                 continue
             r = n if rel == "." else rel + "/" + n
             try:
-                out[r] = entry(p)
+                if n in fns:
+                    out[r] = entry(p)
+                elif os.path.islink(p):  # a link to a directory is listed among the directories
+                    out[r] = ("link", os.readlink(p))
+                else:
+                    # not entry(): that walks the subtree again, and every file below ends up
+                    # read and held once per ancestor (14 GB for the 8 levels of a `jest` install)
+                    out[r] = ("dir",)
             except OSError as e:
                 out[r] = ("err", str(e))
     return out
@@ -86,14 +100,7 @@ def bash(ws, cmd, extra_env=None):
     env = {k: v for k, v in os.environ.items() if k not in ("OLDPWD", "KA_AGENT_HOME", "KA_AGENT_DATA_DIR")}
     env["HOME"] = ws + "/home"
     env.update(extra_env or {})
-    try:
-        return subprocess.run(["bash", "-c", cmd], capture_output=True, cwd=ws, env=env, timeout=20)
-    except subprocess.TimeoutExpired as e:
-        class T:  # what bash printed before the probe killed it
-            returncode = "TIMEOUT"
-            stdout = e.stdout or b""
-            stderr = (e.stderr or b"") + b"[killed after 20s]"
-        return T()
+    return bounded.run(["bash", "-c", cmd], ws, env, 20)
 
 # ---------------------------------------------------------------- cases
 
