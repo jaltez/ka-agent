@@ -206,3 +206,94 @@ async fn a_terminal_rate_limit_report_stamps_the_throttle() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Records, for every turn start and every error report, the turn each
+/// envelope says it belongs to.
+#[derive(Default)]
+struct TurnStampWatch {
+    started: Mutex<Vec<String>>,
+    errors: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl Surface for TurnStampWatch {
+    fn emit(&self, env: &Envelope) {
+        match &env.ev {
+            AgentEvent::TurnStarted { turn, .. } => {
+                self.started.lock().unwrap().push(turn.clone());
+            }
+            AgentEvent::Error { class, .. } => self
+                .errors
+                .lock()
+                .unwrap()
+                .push((class.clone(), env.turn.clone())),
+            _ => {}
+        }
+    }
+}
+
+/// The error report carries no turn of its own: the envelope's stamp is
+/// what lets a journal name the turn on its `! [class]` line. Before the
+/// fix that line was the one line of a turn nothing linked back to it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_report_is_stamped_with_its_turn() {
+    let root = std::env::temp_dir().join(format!("ka-turn-stamp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Arc::new(Store::open(&root.join("state.db")).unwrap());
+    let watch = Arc::new(TurnStampWatch::default());
+    let cfg = ka_agent_core::DaemonConfig {
+        workspace: root.join("ws"),
+        sandbox: "off".into(),
+        ..ka_agent_core::DaemonConfig::default()
+    };
+    let rt = Runtime::new(
+        cfg,
+        Paths::new(root.clone()),
+        Arc::clone(&store),
+        scripted_port(
+            &root,
+            r#"{"fail": {"class": "auth", "retryable": false, "message": "provider said no"}}"#,
+        ),
+        Arc::clone(&watch) as Arc<dyn Surface>,
+    )
+    .unwrap();
+    rt.handle_message("break please", "console").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !watch
+        .errors
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(class, _)| class == "auth")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the engine's auth report never arrived: {:?}",
+            watch.errors.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let errors = watch.errors.lock().unwrap().clone();
+    let sid = rt.session_id_for(&op()).unwrap();
+    let turn = store
+        .latest_turns_for_session(&sid, 1, 0)
+        .unwrap()
+        .remove(0)
+        .id
+        .to_string();
+    for (class, stamped) in &errors {
+        assert_eq!(
+            stamped.as_deref(),
+            Some(turn.as_str()),
+            "the {class} report must be stamped with the turn it belongs to"
+        );
+    }
+    assert_eq!(
+        watch.started.lock().unwrap().last(),
+        Some(&turn),
+        "the same id `· turn started` prints"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -278,11 +278,12 @@ impl TurnAnnouncements {
     }
 }
 
-/// Where one worker's events go: the source of the turn they belong to and
-/// the conversation's privacy — one stamping for every event of a cycle,
-/// and for a delegate child's events with it.
+/// Where one worker's events go: the turn they belong to, the source of
+/// that turn and the conversation's privacy — one stamping for every
+/// event of a cycle, and for a delegate child's events with it.
 #[derive(Clone)]
 pub(super) struct Stamp {
+    turn: Option<TurnId>,
     source: Option<String>,
     private: bool,
 }
@@ -294,6 +295,7 @@ impl Stamp {
         let g = st.lock();
         let live = g.live.as_ref();
         Self {
+            turn: live.and_then(|l| l.current_turn.clone()),
             source: live
                 .and_then(|l| l.current_turn_delivery.clone())
                 .or_else(|| live.and_then(|l| l.current_turn_source.clone())),
@@ -302,7 +304,12 @@ impl Stamp {
     }
 
     pub(super) fn emit(&self, sh: &Shared, ev: AgentEvent) {
-        sh.emit_tagged(ev, self.source.as_deref(), self.private);
+        sh.emit_tagged(
+            ev,
+            self.turn.as_ref().map(|t| t.as_str()),
+            self.source.as_deref(),
+            self.private,
+        );
     }
 }
 
@@ -656,7 +663,12 @@ pub(super) async fn ask_arrival(
                 if escalated {
                     // The admin queue: no turn source, so every operator
                     // surface sees it.
-                    sh.emit_tagged(card.to_event(), None, stamp.private);
+                    sh.emit_tagged(
+                        card.to_event(),
+                        stamp.turn.as_ref().map(|t| t.as_str()),
+                        None,
+                        stamp.private,
+                    );
                     stamp.emit(
                         sh,
                         AgentEvent::Notice {
@@ -668,7 +680,12 @@ pub(super) async fn ask_arrival(
                     );
                 } else {
                     // The acting user's own card, on their surface.
-                    sh.emit_tagged(card.to_event(), stamp.source.as_deref(), stamp.private);
+                    sh.emit_tagged(
+                        card.to_event(),
+                        stamp.turn.as_ref().map(|t| t.as_str()),
+                        stamp.source.as_deref(),
+                        stamp.private,
+                    );
                 }
             }
             return;
@@ -834,12 +851,15 @@ pub(super) async fn drive(
         if !is_current() {
             continue;
         }
-        // Turn-scoped events carry the source they belong to: surfaces with
-        // per-identity delivery route replies to the originating chat.
-        let (turn_source, private, delivery) = {
+        // Turn-scoped events carry the turn they belong to and the source
+        // they belong to: surfaces with per-identity delivery route replies
+        // to the originating chat, and a journal line that carries no turn
+        // of its own (an error) still names it.
+        let (turn_id, turn_source, private, delivery) = {
             let g = st.lock();
             let live = g.live.as_ref();
             (
+                live.and_then(|l| l.current_turn.clone()),
                 live.and_then(|l| l.current_turn_source.clone()),
                 g.session.private,
                 live.and_then(|l| l.current_turn_delivery.clone()),
@@ -847,7 +867,14 @@ pub(super) async fn drive(
         };
         // A member's scheduled turn answers on their own surfaces.
         let stamp = delivery.or_else(|| turn_source.clone());
-        let emit = |ev: AgentEvent| sh.emit_tagged(ev, stamp.as_deref(), private);
+        let emit = |ev: AgentEvent| {
+            sh.emit_tagged(
+                ev,
+                turn_id.as_ref().map(|t| t.as_str()),
+                stamp.as_deref(),
+                private,
+            )
+        };
         // Any event is activity: the idle reap's clock resets.
         {
             let mut g = st.lock();
@@ -1112,6 +1139,7 @@ pub(super) async fn drive(
                     )
                 };
                 let stamp = Stamp {
+                    turn: Some(turn.clone()),
                     source: stamp.clone(),
                     private,
                 };

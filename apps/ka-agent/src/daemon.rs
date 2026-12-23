@@ -38,10 +38,48 @@ impl Surface for LogSurface {
                 ..
             } => eprintln!("· turn {stop} · ${cost_usd:.4} · {tokens} tokens"),
             AgentEvent::Notice { text } => eprintln!("» {text}"),
-            AgentEvent::Error { class, message, .. } => eprintln!("! [{class}] {message}"),
+            AgentEvent::Error { class, message, .. } => {
+                eprintln!("{}", Self::error_line(class, env.turn.as_deref(), message))
+            }
             AgentEvent::Approval { id, question, .. } => eprintln!("» approval {id}: {question}"),
             _ => {}
         }
+    }
+}
+
+impl LogSurface {
+    /// The journal's line for an error report. Inside a turn it names the
+    /// turn, as `· turn started (…) <turn>` does: every line of a turn can
+    /// then be followed back to it. The id leads the line — a report can
+    /// wrap, and the id has to stay on the line a `! [class]` search
+    /// finds. Outside a turn (a scheduler error), the line as it was.
+    fn error_line(class: &str, turn: Option<&str>, message: &str) -> String {
+        match turn {
+            Some(turn) => format!("! [{class}] {turn} · {message}"),
+            None => format!("! [{class}] {message}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::LogSurface;
+
+    /// The journal's error line names the turn it belongs to: it used to
+    /// be the one line of a turn that nothing linked back to it.
+    #[test]
+    fn an_error_line_names_its_turn() {
+        assert_eq!(
+            LogSurface::error_line("auth", Some("01J9TURN"), "provider said no"),
+            "! [auth] 01J9TURN · provider said no"
+        );
+        // Outside a turn the line is what it always was.
+        assert_eq!(
+            LogSurface::error_line("cron", None, "sweep failed"),
+            "! [cron] sweep failed"
+        );
     }
 }
 

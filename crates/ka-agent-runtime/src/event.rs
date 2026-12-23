@@ -154,6 +154,12 @@ pub struct Envelope {
     /// envelope.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// The turn the event belongs to, stamped with the source on every
+    /// event a live turn produces — so a line that carries none of its
+    /// own (an error report) still names the turn in a journal.
+    /// Unset (and off the wire) outside a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
     #[serde(flatten)]
     pub ev: AgentEvent,
 }
@@ -166,6 +172,7 @@ impl Envelope {
             at_ms: ka_agent_core::now_ms(),
             source: None,
             private: false,
+            turn: None,
             ev,
         }
     }
@@ -177,6 +184,7 @@ impl Envelope {
             at_ms: ka_agent_core::now_ms(),
             source: source.map(str::to_string),
             private: false,
+            turn: None,
             ev,
         }
     }
@@ -185,6 +193,12 @@ impl Envelope {
     /// conversation.
     pub fn private(mut self, private: bool) -> Self {
         self.private = private;
+        self
+    }
+
+    /// The same envelope, stamped with the turn it belongs to.
+    pub fn turn(mut self, turn: Option<&str>) -> Self {
+        self.turn = turn.map(str::to_string);
         self
     }
 }
@@ -214,6 +228,24 @@ mod tests {
         );
         let back: Envelope = serde_json::from_value(v).unwrap();
         assert_eq!(back, env);
+    }
+
+    #[test]
+    fn the_turn_stamp_rides_the_wire_only_when_set() {
+        let unstamped = Envelope::new(1, AgentEvent::Note { text: "n".into() });
+        assert_eq!(unstamped.turn, None);
+        assert!(
+            serde_json::to_value(&unstamped)
+                .unwrap()
+                .get("turn")
+                .is_none(),
+            "an event outside a turn keeps today's wire shape"
+        );
+        let stamped = Envelope::from(2, AgentEvent::Note { text: "n".into() }, Some("console"))
+            .turn(Some("01J8TURN"));
+        let wire = serde_json::to_value(&stamped).unwrap();
+        assert_eq!(wire["turn"], "01J8TURN");
+        assert_eq!(serde_json::from_value::<Envelope>(wire).unwrap(), stamped);
     }
 
     #[test]
