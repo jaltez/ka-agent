@@ -963,11 +963,15 @@ impl SurfaceInner {
                 })
             })
         };
-        let posted = posted.or_else(|| self.posted_card(id));
-        let Some(posted) = posted else {
+        // The record a post leaves for a restart goes with the card,
+        // whichever process posted it.
+        let leftover = self.posted_card(id);
+        if leftover.is_some() {
+            self.forget_card(id);
+        }
+        let Some(posted) = posted.or(leftover) else {
             return;
         };
-        self.forget_card(id);
         self.edit_settled(&posted, status);
     }
 
@@ -983,10 +987,14 @@ impl SurfaceInner {
         let Some(store) = &self.store else {
             return;
         };
-        let json = serde_json::to_string(posted).ok();
-        if let Some(json) = json
-            && let Err(e) = store.meta_set(&card_key(id), &json)
-        {
+        let kept = serde_json::to_string(posted)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                store
+                    .meta_set(&card_key(id), &json)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = kept {
             eprintln!("telegram: keep approval card {id}: {e}");
         }
     }
