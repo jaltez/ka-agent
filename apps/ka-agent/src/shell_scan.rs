@@ -27,11 +27,23 @@
 //! is a directory (`rm -rf secret`) is read for the programs whose
 //! operands are directories.
 //!
+//! One directory a command never names is read by convention, the package
+//! managers': `npm install` writes the `node_modules` beside the nearest
+//! `package.json` up from where it stands, so that directory is named for
+//! the subcommands of `npm`, `pnpm`, `yarn` and `bun` that put, move or
+//! remove packages there — behind `sudo` or `env`, after a `cd` — and for
+//! the directory the command moves the install to (`--prefix`, `-C`,
+//! `--cwd`, `--dir`; yarn's `--modules-folder` names its own). A global
+//! install (`-g`, `yarn global add`), `--dry-run` and a lockfile-only run
+//! write nothing there. Everything else of theirs is read like any word.
+//!
 //! What stays out of reach, by design: a path a program derives without
 //! naming it (`cd $X` for a `$X` never assigned,
 //! `python3 -c "open(…)"`), what a file or a filter other than a line
-//! count hands a `read`, and a command that walks the whole workspace
-//! without naming what it meets (`tar -cf x .`, `grep -r x .`). Read the
+//! count hands a `read`, a command that walks the whole workspace
+//! without naming what it meets (`tar -cf x .`, `grep -r x .`), and the
+//! other `node_modules` a workspace install writes (`npm install -w a
+//! -w b`). Read the
 //! other way, a `while` whose body breaks is taken to stop at its first
 //! line: a `break` behind a condition may stop at any. The sandbox is the
 //! hard boundary; this scan is the guard in front of it.
@@ -1136,6 +1148,62 @@ const PREFIX_VALUE_FLAGS: [&str; 12] = [
 /// or `-f` gave it.
 const SEARCHERS: [&str; 6] = ["grep", "egrep", "fgrep", "rg", "ag", "ack"];
 
+/// The package managers that install into a `node_modules` the command
+/// never names.
+const PKG_MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
+
+/// Their subcommands that put, move or remove packages in the `node_modules`
+/// the install writes, with the aliases npm and pnpm spell (`npm help
+/// install` on npm 11, `pnpm help -a`, `yarn help`, `bun <command> --help`).
+const PKG_WRITES: [&str; 46] = [
+    "install",
+    "add",
+    "i",
+    "in",
+    "ins",
+    "inst",
+    "insta",
+    "instal",
+    "isnt",
+    "isnta",
+    "isntal",
+    "isntall",
+    "ci",
+    "clean-install",
+    "ic",
+    "install-clean",
+    "isntall-clean",
+    "update",
+    "u",
+    "up",
+    "upgrade",
+    "udpate",
+    "uninstall",
+    "unlink",
+    "remove",
+    "rm",
+    "r",
+    "un",
+    "install-test",
+    "it",
+    "install-ci-test",
+    "cit",
+    "clean-install-test",
+    "sit",
+    "link",
+    "ln",
+    "dedupe",
+    "ddp",
+    "prune",
+    "rebuild",
+    "rb",
+    "upgrade-interactive",
+    "autoclean",
+    "fetch",
+    "clean",
+    "a",
+];
+
 /// The letter a short-option cluster ends in when its value, glued or
 /// apart, is a directory: `cp -rt dir`, `cmake -Bsecret`.
 /// A directory option (`-C`, `--target-directory`), unabbreviated or as
@@ -1333,6 +1401,243 @@ struct Cd {
     no_cd: bool,
     /// `cd -P`: the directory is followed through its links.
     physical: bool,
+}
+
+/// The value an option of a package manager takes: where it runs instead
+/// of the directory in effect — exactly where it installs (`--prefix`) or
+/// one whose nearest `package.json` decides (`--cwd`, `--dir`, `-C`) — or
+/// the directory the packages land in itself (`--modules-folder`).
+#[derive(Clone, Copy)]
+enum PkgValue {
+    Base { exact: bool },
+    Modules,
+}
+
+/// A package manager's command: where its install lands, and whether this
+/// one writes there.
+struct Pkg {
+    /// `npm`: its `-C` is its `--prefix`, and a global install behind one
+    /// lands in it.
+    npm: bool,
+    /// The directory in effect where the command stands.
+    cwd: PathBuf,
+    /// The option read before takes the next word as its value.
+    value: Option<PkgValue>,
+    /// `--prefix DIR`, `-C DIR`, `--cwd DIR`, `--dir DIR`, as spelled: the
+    /// install lands under it.
+    base: Option<(String, bool)>,
+    /// `--modules-folder DIR`, `--modules-dir DIR`, as spelled: the
+    /// packages land in DIR itself.
+    modules: Option<String>,
+    /// A subcommand that writes there was read.
+    writes: bool,
+    /// `-g`, `--global`, or `yarn global`: the install lands in the
+    /// manager's own directory.
+    global: bool,
+    /// `--dry-run`.
+    dry_run: bool,
+    /// `--package-lock-only`, `--lockfile-only`.
+    lock_only: bool,
+    /// `--` was read: what follows is the subcommand's own.
+    operands: bool,
+}
+
+/// Where a package manager's install lands from `dir`: the nearest
+/// directory up from it holding a `package.json` or a `node_modules` —
+/// npm's `prefix` — or `dir` itself.
+fn install_root(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|dir| {
+            ["package.json", "node_modules"]
+                .iter()
+                .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+        })
+        .map_or_else(|| dir.to_path_buf(), Path::to_path_buf)
+}
+
+impl Pkg {
+    fn new(name: &str, cwd: PathBuf) -> Self {
+        Self {
+            npm: name == "npm",
+            cwd,
+            value: None,
+            base: None,
+            modules: None,
+            writes: false,
+            global: false,
+            dry_run: false,
+            lock_only: false,
+            operands: false,
+        }
+    }
+
+    /// What an option of the manager names: the directory it runs in, or
+    /// the one the packages land in. npm's `-C` is its `--prefix`; for the
+    /// others it changes the directory.
+    fn value(flag: &str, npm: bool) -> Option<PkgValue> {
+        match flag {
+            "--prefix" => Some(PkgValue::Base { exact: true }),
+            "-C" => Some(PkgValue::Base { exact: npm }),
+            "--cwd" | "--dir" => Some(PkgValue::Base { exact: false }),
+            "--modules-folder" | "--modules-dir" => Some(PkgValue::Modules),
+            _ => None,
+        }
+    }
+
+    /// The value of `--prefix`, `-C`, `--cwd`, `--dir`, `--modules-folder`,
+    /// `--modules-dir` is kept as spelled.
+    fn set(&mut self, text: &str, value: PkgValue) {
+        match value {
+            PkgValue::Base { exact } => self.base = Some((text.to_string(), exact)),
+            PkgValue::Modules => self.modules = Some(text.to_string()),
+        }
+    }
+
+    /// An argument of the manager's: true when the word is read here and
+    /// nowhere else. The manager's options are read wherever they stand,
+    /// before or after the subcommand; a subcommand that writes there ends
+    /// the words read as subcommands — any other word before it is an
+    /// option's value, read no further here. Everything else falls through
+    /// to the reading of any word.
+    fn word(&mut self, s: &mut Stream, text: &str, next: usize) -> bool {
+        if let Some(value) = self
+            .value
+            .take()
+            .filter(|_| text != "-" && !text.starts_with('-'))
+        {
+            self.set(text, value);
+            // apart, the directory is a path the command names, as any
+            // directory flag's value is; glued, it is the install's alone
+            s.spell(text, false);
+            return true;
+        }
+        if self.operands {
+            return false;
+        }
+        if text == "--" {
+            self.operands = true;
+            return true;
+        }
+        if text.starts_with('-') {
+            // `--prefix=DIR`: the value names a path as any `--flag=value`
+            // does, and the install lands under it
+            if let Some((flag, value, _)) = assignment(text)
+                && let Some(kind) = Self::value(flag, self.npm)
+            {
+                self.set(value, kind);
+                return false;
+            }
+            if let Some(rest) = text.strip_prefix("-C").filter(|rest| !rest.is_empty()) {
+                self.set(rest, PkgValue::Base { exact: self.npm });
+                return true;
+            }
+            match text {
+                "-g" | "--global" => self.global = true,
+                "--dry-run" => self.dry_run = true,
+                "--package-lock-only" | "--lockfile-only" => self.lock_only = true,
+                // a short cluster: `-Dg` is `--save-dev --global`
+                cluster
+                    if cluster.len() > 2
+                        && cluster[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                        && cluster.contains('g') =>
+                {
+                    self.global = true
+                }
+                _ => {
+                    return match Self::value(text, self.npm) {
+                        Some(value) => {
+                            self.value = Some(value);
+                            true
+                        }
+                        None => false,
+                    };
+                }
+            }
+            return true;
+        }
+        if !self.writes {
+            if PKG_WRITES.contains(&text) {
+                self.writes = true;
+                return true;
+            }
+            // `yarn global add`: the install is the manager's own
+            if text == "global" {
+                self.global = true;
+                return true;
+            }
+            // `npm audit fix`, `pnpm audit --fix`: an install in all but name
+            if text == "audit"
+                && matches!(s.toks.get(next), Some(Tok::Word(word)) if matches!(word.text().as_str(), "fix" | "--fix"))
+            {
+                self.writes = true;
+            }
+        }
+        false
+    }
+
+    /// The command is over: the directory this one writes is spelled —
+    /// `<where it installs>/node_modules`, or the directory the packages
+    /// land in themselves — in every directory the command may run in. A
+    /// global install, a dry run and a lockfile-only run write nothing
+    /// there: a global one lands in the manager's own directory, which for
+    /// npm is the prefix the command gave.
+    fn written(self, s: &mut Stream) {
+        if !self.writes || self.dry_run || self.lock_only {
+            return;
+        }
+        let mut dirs = vec![self.cwd.clone()];
+        for dir in s.alt.iter().chain(s.alts.iter()) {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        let home = s.scan.home.clone();
+        if self.global {
+            let mut prefix = match self.base {
+                Some((prefix, true)) => Some(prefix),
+                _ => None,
+            };
+            // `npm_config_prefix=DIR npm i -g`: the assignment's value, as
+            // the shell spells it
+            if prefix.is_none()
+                && self.npm
+                && let Some(value) = ["npm_config_prefix", "NPM_CONFIG_PREFIX"]
+                    .iter()
+                    .find_map(|name| s.scan.vars.get(*name).cloned())
+            {
+                prefix = Some(s.expand(&value));
+            }
+            if let Some(prefix) = prefix {
+                for dir in &dirs {
+                    if let Some(path) = spelled_path(&prefix, dir, home.as_deref()) {
+                        s.named(lexical(&path));
+                    }
+                }
+            }
+            return;
+        }
+        for dir in &dirs {
+            if let Some(modules) = &self.modules {
+                if let Some(path) = spelled_path(modules, dir, home.as_deref()) {
+                    s.named(lexical(&path));
+                }
+                continue;
+            }
+            let root = match &self.base {
+                Some((base, exact)) => {
+                    // as spelled, against the directory in effect
+                    spelled_path(base, dir, home.as_deref()).map(|base| {
+                        let base = lexical(&base);
+                        if *exact { base } else { install_root(&base) }
+                    })
+                }
+                None => Some(install_root(dir)),
+            };
+            if let Some(root) = root {
+                s.named(root.join("node_modules"));
+            }
+        }
+    }
 }
 
 /// An `ln` collecting its operands.
@@ -1642,6 +1947,9 @@ struct Stream<'a> {
     mkdir_p: bool,
     /// A message option (`-m`) was read: the next word is text.
     message_next: bool,
+    /// The package manager whose command is being read, and whether this
+    /// one writes its install.
+    pkg: Option<Pkg>,
 }
 
 impl<'a> Stream<'a> {
@@ -1747,6 +2055,7 @@ impl<'a> Stream<'a> {
             bare_operands: false,
             mkdir_p: false,
             message_next: false,
+            pkg: None,
         }
     }
 
@@ -2314,6 +2623,10 @@ impl<'a> Stream<'a> {
                     self.scan.aliases.push((link, target));
                 }
             }
+        }
+        // a package manager's command is over: where it installs is spelled
+        if let Some(pkg) = self.pkg.take() {
+            pkg.written(self);
         }
         self.program = None;
         self.operand = None;
@@ -2949,6 +3262,14 @@ impl<'a> Stream<'a> {
             return;
         }
         // an argument
+        // a package manager reads its options and its subcommand here first
+        if let Some(mut pkg) = self.pkg.take() {
+            let read = pkg.word(self, &text, next);
+            self.pkg = Some(pkg);
+            if read {
+                return;
+            }
+        }
         if self.in_test {
             if text == "]]" {
                 self.in_test = false;
@@ -3726,7 +4047,11 @@ impl<'a> Stream<'a> {
         self.find_roots = basename(text) == "find";
         self.archive = matches!(basename(text), "tar" | "unzip").then(|| (false, false, 0));
         self.archive_glued = false;
-        match basename(text) {
+        let base = basename(text);
+        self.pkg = PKG_MANAGERS
+            .contains(&base)
+            .then(|| Pkg::new(base, self.cur.clone()));
+        match base {
             "cd" => {
                 self.cd = Some(Cd {
                     pushd: false,
@@ -3943,6 +4268,17 @@ impl<'a> Stream<'a> {
         } else {
             self.conditional = None;
         }
+    }
+
+    /// A directory the command names outright: through the symlinks it
+    /// made before.
+    fn named(&mut self, path: PathBuf) {
+        let path = self.scan.through_aliases(path);
+        self.scan.out.push(BashPath {
+            path,
+            cd: false,
+            pattern: false,
+        });
     }
 
     /// A path the command names, spelled against the directory in effect,
@@ -7063,5 +7399,316 @@ mod tests {
                 len: 7
             }
         );
+    }
+
+    /// A fresh tree of packages under the temp dir: `root/` holds a
+    /// `package.json`, so a package manager standing in `sub/deeper/` or in
+    /// `vendor/` installs into `root/`; `src/` holds a `package.json` of
+    /// its own. `HOME` is `<root>/home/u`.
+    fn packages() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ka-scan-pkg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        for dir in ["ws/sub/deeper", "ws/src", "ws/vendor", "home/u"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("ws/package.json"), "{\"name\": \"root\"}\n").unwrap();
+        std::fs::write(root.join("ws/src/package.json"), "{\"name\": \"src\"}\n").unwrap();
+        root
+    }
+
+    /// The paths a command names, run from `tree/ws/<from>`, as they read
+    /// from `ws/`.
+    fn pkg_rels(tree: &Path, command: &str, from: &str) -> Vec<String> {
+        let ws = tree.join("ws");
+        bash_paths(command, &ws.join(from), Some(&tree.join("home/u")))
+            .iter()
+            .map(|p| {
+                p.path.strip_prefix(&ws).map_or_else(
+                    |_| p.path.display().to_string(),
+                    |rel| rel.display().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// A package manager's install writes a directory the command never
+    /// names: the scan names it, for every subcommand that writes there
+    /// and wherever the command stands.
+    #[test]
+    fn a_package_manager_install_names_the_directory_it_writes() {
+        let modules = ws().join("ws/node_modules");
+        for command in [
+            // every manager, every subcommand that puts, moves or removes packages
+            "npm install",
+            "npm install --save-dev jest",
+            "npm install ./sh --cache secret",
+            "npm ci --no-audit --no-fund",
+            "npm i",
+            "npm in",
+            "npm isntall",
+            "npm ic",
+            "npm update",
+            "npm upgrade jest",
+            "npm uninstall jest",
+            "npm un jest",
+            "npm rm jest",
+            "npm dedupe",
+            "npm prune",
+            "npm link",
+            "npm ln dep",
+            "npm rebuild",
+            "npm install-test",
+            "npm it",
+            "npm audit fix",
+            "pnpm install",
+            "pnpm add x",
+            "pnpm up",
+            "pnpm rm x",
+            "pnpm fetch",
+            "pnpm clean",
+            "pnpm ln",
+            "yarn install",
+            "yarn add x",
+            "yarn upgrade",
+            "yarn upgrade-interactive",
+            "yarn remove x",
+            "yarn link",
+            "bun install",
+            "bun add x",
+            "bun remove x",
+            "bun update",
+            // behind a prefix, with its value
+            "sudo npm install",
+            "sudo -u app npm install",
+            "env npm install",
+            "nice -n 5 npm install",
+            "nohup npm install",
+            "command npm install",
+            "time npm install",
+            "npm --loglevel verbose install",
+            "npm --offline install",
+            "npm install --ignore-scripts",
+            // the options end at `--`, not the install
+            "npm install --",
+            // a pipeline, a redirect, the background, a compound, a function, a shell
+            "npm ci --no-audit --no-fund 2>&1 | head -2; echo ok",
+            "npm install > log 2>&1",
+            "npm install &",
+            "(npm install)",
+            "{ npm install; }",
+            "if npm install; then :; fi",
+            "npm install || true",
+            "f() { npm install; }; f",
+            "bash -c 'npm install'",
+            "trap 'npm install' EXIT",
+            "eval 'npm install'",
+            "npm --version && npm install",
+            "npm install; npm --version",
+        ] {
+            assert!(!into(command, &modules).is_empty(), "{command}");
+        }
+        // the directory in effect at the command word
+        assert_eq!(rels("npm install"), ["node_modules"]);
+        assert_eq!(
+            into("cd sub && npm install", &ws().join("ws/sub/node_modules")),
+            ["sub/node_modules"]
+        );
+        // nothing above it: the install is the directory's own
+        assert_eq!(
+            rels("cd secret && npm install"),
+            ["secret", "secret/node_modules"]
+        );
+        // the scan resumes behind `||` where the `cd` left, as for any path
+        assert_eq!(
+            into(
+                "cd sub || true; npm install",
+                &ws().join("ws/sub/node_modules")
+            ),
+            ["sub/node_modules"]
+        );
+        assert!(into("cd sub || true; npm install", &modules).is_empty());
+        assert!(!into("npm --prefix . install", &modules).is_empty());
+        // where it stands without a `package.json` of its own, the install
+        // is the nearest one's; a prefix is taken as it comes
+        let tree = packages();
+        assert_eq!(
+            pkg_rels(&tree, "npm install", "sub/deeper"),
+            ["node_modules"]
+        );
+        assert_eq!(pkg_rels(&tree, "npm install", "src"), ["src/node_modules"]);
+        assert_eq!(pkg_rels(&tree, "npm install", "vendor"), ["node_modules"]);
+        assert_eq!(
+            pkg_rels(&tree, "cd sub/deeper && npm ci", ""),
+            ["sub/deeper", "node_modules"]
+        );
+        assert_eq!(
+            pkg_rels(&tree, "cd src && npm install", ""),
+            ["src", "src/node_modules"]
+        );
+        assert_eq!(
+            pkg_rels(&tree, "npm --prefix vendor install", ""),
+            ["vendor", "vendor/node_modules"]
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    /// What writes nothing there names nothing: the subcommands that only
+    /// read or run, a global install, a dry run, a lockfile-only run, and
+    /// words that only mention the install.
+    #[test]
+    fn a_package_manager_command_that_writes_nothing_there_names_nothing() {
+        let modules = ws().join("ws/node_modules");
+        for command in [
+            "npm --version",
+            "npm run build",
+            "npm run build -- --cwd secret",
+            "npm test",
+            "npm start",
+            "npm ls",
+            "npm init -y",
+            "npm cache verify",
+            "npm audit",
+            "npm audit signatures",
+            "npm exec -- tsc",
+            "npm install --dry-run",
+            "npm ci --dry-run",
+            "npm install --package-lock-only",
+            "pnpm install --lockfile-only",
+            "bun install --lockfile-only",
+            "npm install -g",
+            "npm install --global",
+            "npm install -Dg jest",
+            "npm i -g --cwd=vendor x",
+            "pnpm i -g x",
+            "bun add -g x",
+            "yarn global add x",
+            "yarn global add --prefix=vendor x",
+            "npx tsc",
+        ] {
+            assert!(into(command, &modules).is_empty(), "{command}");
+        }
+        for command in [
+            "echo npm install",
+            "git commit -m \"npm install\"",
+            "# npm install",
+            "cat <<'EOF'\nnpm install\nEOF",
+            "cat <<EOF\nnpm install\nEOF",
+            "echo hi # npm install",
+            "f() { npm install; }; f() { :; }",
+        ] {
+            assert!(rels(command).is_empty(), "{command}");
+        }
+    }
+
+    /// Where the command moves its install, how it is read: the directory
+    /// apart is a path of its own, glued or assigned it is the install's
+    /// alone; `npm_config_prefix` moves a global install alone.
+    #[test]
+    fn a_package_manager_install_follows_the_directory_it_is_given() {
+        let modules = ws().join("ws/node_modules");
+        let vendor = ws().join("ws/vendor");
+        for command in [
+            "npm --prefix vendor install",
+            "npm install --prefix vendor",
+            "npm install --prefix=vendor",
+            "npm install -C vendor",
+            "npm install -Cvendor",
+            "npm -C vendor ci",
+            "pnpm install -C vendor",
+            "pnpm install -Cvendor",
+            "pnpm install --dir vendor",
+            "pnpm install --dir=vendor",
+            "pnpm add --cwd=vendor x",
+            "yarn install --cwd vendor",
+            "yarn install --cwd=vendor",
+            "bun install --cwd vendor",
+            "bun install --cwd=vendor",
+        ] {
+            assert!(into(command, &modules).is_empty(), "{command}");
+            assert!(!into(command, &vendor).is_empty(), "{command}");
+        }
+        assert_eq!(
+            rels("npm install --prefix vendor"),
+            ["vendor", "vendor/node_modules"]
+        );
+        assert_eq!(
+            rels("npm install --prefix=vendor"),
+            ["vendor", "vendor/node_modules"]
+        );
+        assert_eq!(
+            rels("npm install --cwd vendor"),
+            ["vendor", "vendor/node_modules"]
+        );
+        assert_eq!(rels("pnpm add --cwd=vendor x"), ["vendor/node_modules"]);
+        assert_eq!(rels("npm install -Cvendor"), ["vendor/node_modules"]);
+        // the packages land in the directory itself
+        for command in [
+            "yarn install --modules-folder vendor",
+            "yarn add --modules-folder=vendor x",
+            "pnpm add --modules-dir vendor x",
+            "pnpm add --modules-dir=vendor x",
+        ] {
+            assert_eq!(into(command, &vendor), ["vendor"], "{command}");
+        }
+        // a global install, a dry run or a lockfile-only run writes nothing
+        // there, behind the directory too
+        for command in [
+            "npm --cwd=vendor install -g",
+            "pnpm --cwd=vendor add -g x",
+            "yarn global add --cwd=vendor x",
+            "npm --cwd=vendor install --dry-run",
+            "npm --cwd=vendor install --package-lock-only",
+            "pnpm --cwd=vendor install --lockfile-only",
+        ] {
+            assert!(into(command, &vendor).is_empty(), "{command}");
+        }
+        // a global install lands in npm's own directory: the prefix the
+        // command gave, on the command line (`-C` is npm's `--prefix`) or in
+        // `npm_config_prefix`, which moves a global install alone — a local
+        // one stays where the command stands
+        assert_eq!(rels("npm --prefix=vendor install -g x"), ["vendor"]);
+        assert_eq!(rels("npm i -g --prefix=vendor x"), ["vendor"]);
+        assert_eq!(rels("npm i -g -C vendor x"), ["vendor"]);
+        assert_eq!(rels("npm i -g -Cvendor x"), ["vendor"]);
+        assert_eq!(rels("npm_config_prefix=vendor npm i -g x"), ["vendor"]);
+        assert_eq!(rels("NPM_CONFIG_PREFIX=vendor npm i -g x"), ["vendor"]);
+        assert_eq!(
+            rels("export npm_config_prefix=vendor; npm i -g x"),
+            ["vendor"]
+        );
+        assert_eq!(
+            rels("npm_config_prefix=vendor npm install"),
+            ["node_modules"]
+        );
+        assert_eq!(rels("NPM_CONFIG_PREFIX=vendor npm ci"), ["node_modules"]);
+        // a directory the manager only changes into: the nearest
+        // `package.json` decides again; npm's prefix is taken as it comes
+        let tree = packages();
+        assert_eq!(
+            pkg_rels(&tree, "npm --prefix sub install", ""),
+            ["sub", "sub/node_modules"]
+        );
+        assert_eq!(
+            pkg_rels(&tree, "npm install --prefix=vendor", ""),
+            ["vendor", "vendor/node_modules"]
+        );
+        assert_eq!(
+            pkg_rels(&tree, "yarn install --cwd sub", ""),
+            ["sub", "node_modules"]
+        );
+        assert_eq!(
+            pkg_rels(&tree, "yarn install --cwd=vendor", ""),
+            ["node_modules"]
+        );
+        assert_eq!(
+            pkg_rels(&tree, "pnpm install -C src", ""),
+            ["src", "src/node_modules"]
+        );
+        let _ = std::fs::remove_dir_all(&tree);
     }
 }

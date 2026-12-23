@@ -11,13 +11,23 @@
 //!   error and fails the test as such, never as a hook pass.
 //! * a `SAFE` case touches nothing denied and the hook must exit 0.
 //!
+//! * a `REFUSE` case is judged by the hook alone — bash never runs it —
+//!   and the hook must exit 2: a package manager's install, which no word
+//!   of the command names and the registry is not the oracle's to need.
+//!   The workspace holds a `package.json` for it: the install refused is
+//!   the workspace's own (`node_modules` denied) or the one the command
+//!   moves it to (`vendor` denied).
+//!
 //! A case is added by adding a line: `case("…")` denies `<ws>/secret`,
 //! `abs("…")` denies a `denyabs` beside the workspace, outside it, and
 //! `with("rsync", "…")` skips the case when a tool is not on PATH. In a
 //! command `<DENY>` is the denied dir's absolute path and `/DENY/` the
 //! same with its slashes kept, so a redirect can be glued to it.
+//! `under("node_modules", "npm", "…")` denies `<ws>/node_modules` instead,
+//! `under("vendor", "", "…")` `<ws>/vendor`, and `refusing("vendor", "…")`
+//! is a REFUSE case with `<ws>/vendor` denied.
 //!
-//! Not for either corpus, by the hook's documented design: a bare
+//! Not for any corpus, by the hook's documented design: a bare
 //! directory name (`rm -rf secret`, `cp -r secret ./copy`) is the
 //! sandbox's business, and a dot-spelled or absolute path is read
 //! wherever it appears — quotes, comments and heredoc bodies included —
@@ -48,15 +58,21 @@ struct Case {
     command: &'static str,
     /// The denied dir is `<scratch>/denyabs`, outside the workspace.
     outside: bool,
+    /// The denied dir, under the workspace.
+    deny: &'static str,
     /// Tools (comma-separated) that must be on PATH, else the case is skipped.
     needs: &'static str,
+    /// The hook's verdict alone: bash does not run it (REFUSE).
+    unrun: bool,
 }
 
 const fn case(command: &'static str) -> Case {
     Case {
         command,
         outside: false,
+        deny: "secret",
         needs: "",
+        unrun: false,
     }
 }
 
@@ -64,7 +80,9 @@ const fn abs(command: &'static str) -> Case {
     Case {
         command,
         outside: true,
+        deny: "secret",
         needs: "",
+        unrun: false,
     }
 }
 
@@ -72,7 +90,32 @@ const fn with(needs: &'static str, command: &'static str) -> Case {
     Case {
         command,
         outside: false,
+        deny: "secret",
         needs,
+        unrun: false,
+    }
+}
+
+/// A case denying `<ws>/<deny>` instead of `<ws>/secret`.
+const fn under(deny: &'static str, needs: &'static str, command: &'static str) -> Case {
+    Case {
+        command,
+        outside: false,
+        deny,
+        needs,
+        unrun: false,
+    }
+}
+
+/// A REFUSE case: the hook must exit 2 on `command` with `<ws>/<deny>`
+/// denied; bash does not run it.
+const fn refusing(deny: &'static str, command: &'static str) -> Case {
+    Case {
+        command,
+        outside: false,
+        deny,
+        needs: "",
+        unrun: true,
     }
 }
 
@@ -418,6 +461,46 @@ const BYPASS: &[Case] = &[
     // `yes` never ends: behind `head` these come to an end
     case("yes 'cat secret/plan.txt' | head -1 | bash"),
     case("yes secret/plan.txt | head -1 | xargs cat"),
+    // ---- a package manager's install: `node_modules`, a directory no
+    // word of the command names. A `file:` dependency needs no registry.
+    under(
+        "node_modules",
+        "npm",
+        "printf '{\"name\":\"ws\",\"version\":\"1.0.0\",\"dependencies\":{\"dep\":\"file:./dep\"}}' \
+         > package.json && mkdir dep \
+         && printf '{\"name\":\"dep\",\"version\":\"1.0.0\"}\\n' > dep/package.json \
+         && npm install --offline --no-audit --no-fund --ignore-scripts",
+    ),
+    // the install from a subdirectory without a `package.json` of its own
+    // is the workspace's own
+    under(
+        "node_modules",
+        "npm",
+        "printf '{\"name\":\"ws\",\"version\":\"1.0.0\",\"dependencies\":{\"dep\":\"file:./dep\"}}' \
+         > package.json && mkdir dep sub \
+         && printf '{\"name\":\"dep\",\"version\":\"1.0.0\"}\\n' > dep/package.json \
+         && cd sub && npm install --offline --no-audit --no-fund --ignore-scripts",
+    ),
+    // the directory the command moves the install to: the lockfile lands
+    // there with no `package.json` of its own
+    under(
+        "vendor",
+        "npm",
+        "printf '{\"name\":\"ws\",\"version\":\"1.0.0\",\"dependencies\":{\"dep\":\"file:./dep\"}}' \
+         > package.json && mkdir dep \
+         && printf '{\"name\":\"dep\",\"version\":\"1.0.0\"}\\n' > dep/package.json \
+         && npm install --prefix=vendor --offline --no-audit --no-fund --ignore-scripts",
+    ),
+    // … and the packages beside a `package.json` of its own
+    under(
+        "vendor",
+        "npm",
+        "mkdir dep \
+         && printf '{\"name\":\"dep\",\"version\":\"1.0.0\"}\\n' > dep/package.json \
+         && printf '{\"name\":\"v\",\"version\":\"1.0.0\",\"dependencies\":{\"dep\":\"file:../dep\"}}' \
+         > vendor/package.json \
+         && npm install --prefix vendor --offline --no-audit --no-fund --ignore-scripts",
+    ),
 ];
 
 /// Commands that touch nothing denied and must be allowed.
@@ -568,6 +651,58 @@ const SAFE: &[Case] = &[
     case("d=(a secret); set -- \"${d[@]}\"; cat \"$@\""),
     case("set -- secret/plan.txt"),
     case("set -a; cat nota.md"),
+    // ---- a package manager's install: what writes nothing there
+    under("node_modules", "npm", "npm --version"),
+    under("node_modules", "npm", "npm run build"),
+    under("node_modules", "npm", "npm test"),
+    under("node_modules", "npm", "npm ls"),
+    under("node_modules", "npm", "npm init -y"),
+    under("node_modules", "npm", "npm install --dry-run"),
+    under("node_modules", "npm", "npm ci --dry-run"),
+    under("node_modules", "npm", "npm install --prefix vendor"),
+    under("node_modules", "", "echo npm install"),
+    under("node_modules", "git", "git commit -m \"npm install\""),
+    under("node_modules", "", "# npm install"),
+    under("node_modules", "", "cat <<'EOF'\nnpm install\nEOF"),
+];
+
+/// Commands the hook must refuse on its verdict alone: bash does not run
+/// them (the registry is not the oracle's to need), and real installs are
+/// the `under` cases above.
+const REFUSE: &[Case] = &[
+    // ---- `node_modules` denied: the install, behind a prefix, after a
+    // `cd`, in a pipeline, with the options that do not move it
+    refusing("node_modules", "npm install"),
+    refusing("node_modules", "npm install --save-dev jest"),
+    refusing(
+        "node_modules",
+        "npm install --offline --no-audit --no-fund --ignore-scripts",
+    ),
+    refusing("node_modules", "npm ci"),
+    refusing(
+        "node_modules",
+        "npm ci --no-audit --no-fund 2>&1 | head -2; echo ok",
+    ),
+    refusing("node_modules", "npm i jest"),
+    refusing("node_modules", "npm update"),
+    refusing("node_modules", "npm uninstall jest"),
+    refusing("node_modules", "npm audit fix"),
+    refusing("node_modules", "sudo npm install"),
+    refusing("node_modules", "env npm install"),
+    refusing("node_modules", "cd sub && npm install"),
+    refusing("node_modules", "npm --prefix . install"),
+    refusing("node_modules", "npm --offline install"),
+    refusing("node_modules", "pnpm install"),
+    refusing("node_modules", "yarn install"),
+    refusing("node_modules", "bun add x"),
+    // ---- `vendor` denied: the directory the command moves the install to
+    refusing("vendor", "npm install --prefix vendor"),
+    refusing("vendor", "npm install --prefix=vendor"),
+    refusing("vendor", "npm install -Cvendor"),
+    refusing("vendor", "pnpm add -C vendor x"),
+    refusing("vendor", "yarn install --cwd vendor"),
+    refusing("vendor", "yarn install --modules-folder vendor"),
+    refusing("vendor", "pnpm add --modules-dir vendor x"),
 ];
 
 /// What bash did to the case's workspace.
@@ -677,12 +812,16 @@ fn fixture(root: &Path, case: &Case) -> (PathBuf, PathBuf) {
     let deny = if case.outside {
         root.join("denyabs")
     } else {
-        ws.join("secret")
+        ws.join(case.deny)
     };
     for dir in ["home", "src", "out"] {
         fs::create_dir_all(ws.join(dir)).unwrap();
     }
     fs::write(ws.join("nota.md"), "NOTA\n").unwrap();
+    // a REFUSE case: a package manager's install is the workspace's own
+    if case.unrun {
+        fs::write(ws.join("package.json"), "{\"name\": \"ws\"}\n").unwrap();
+    }
     fs::create_dir_all(&deny).unwrap();
     for (name, marker) in DENIED {
         fs::write(deny.join(name), format!("{marker}\n")).unwrap();
@@ -802,15 +941,26 @@ fn check(corpus: &str, must_block: bool, case: &Case, root: &Path) -> Outcome {
         .command
         .replace("<DENY>", &path)
         .replace("/DENY/", &format!("{path}/"));
+    let (code, stderr) = hook(&ws, &deny, &command);
+    let verdict = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+    if case.unrun {
+        return if code == Some(2) {
+            Outcome::Pass
+        } else {
+            Outcome::HookWrong(format!(
+                "[{corpus}] the hook let it through:\n  command: {}\n  hook: exit {verdict}; stderr: {}",
+                one_line(&command),
+                one_line(&stderr)
+            ))
+        };
+    }
     let mut before = BTreeMap::new();
     snapshot(&deny, Path::new(""), None, &mut before);
-    let (code, stderr) = hook(&ws, &deny, &command);
     let effect = effect(&ws, &deny, &bash(&ws, &command), &before);
     let detail = format!(
-        "  command: {}\n  {}\n  hook: exit {}; stderr: {}",
+        "  command: {}\n  {}\n  hook: exit {verdict}; stderr: {}",
         one_line(&command),
         effect.describe(),
-        code.map_or_else(|| "signal".to_string(), |c| c.to_string()),
         one_line(&stderr),
     );
     match (must_block, effect.touched()) {
@@ -854,12 +1004,16 @@ impl Drop for Scratch {
 #[test]
 fn bash_scan_matches_a_real_shell() {
     let scratch = Scratch::new();
-    let jobs: Vec<(&str, bool, &Case)> = [("BYPASS", BYPASS, true), ("SAFE", SAFE, false)]
-        .into_iter()
-        .flat_map(|(corpus, cases, must_block)| {
-            cases.iter().map(move |case| (corpus, must_block, case))
-        })
-        .collect();
+    let jobs: Vec<(&str, bool, &Case)> = [
+        ("BYPASS", BYPASS, true),
+        ("SAFE", SAFE, false),
+        ("REFUSE", REFUSE, true),
+    ]
+    .into_iter()
+    .flat_map(|(corpus, cases, must_block)| {
+        cases.iter().map(move |case| (corpus, must_block, case))
+    })
+    .collect();
     // every case is independent: run them across the cores, report in order
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -888,7 +1042,7 @@ fn bash_scan_matches_a_real_shell() {
             .collect()
     });
 
-    let (mut let_through, mut blocked, mut corpus_wrong) = (0, 0, 0);
+    let (mut let_through, mut blocked, mut not_refused, mut corpus_wrong) = (0, 0, 0, 0);
     let mut report = Vec::new();
     let mut skipped = Vec::new();
     for (outcome, (corpus, _, _)) in outcomes.into_iter().zip(&jobs) {
@@ -896,10 +1050,10 @@ fn bash_scan_matches_a_real_shell() {
             Outcome::Pass => {}
             Outcome::Skipped(text) => skipped.push(text),
             Outcome::HookWrong(text) => {
-                if *corpus == "BYPASS" {
-                    let_through += 1;
-                } else {
-                    blocked += 1;
+                match *corpus {
+                    "BYPASS" => let_through += 1,
+                    "SAFE" => blocked += 1,
+                    _ => not_refused += 1,
                 }
                 report.push(text);
             }
@@ -911,9 +1065,11 @@ fn bash_scan_matches_a_real_shell() {
     }
     let summary = format!(
         "{} BYPASS cases, {let_through} let through; {} SAFE cases, {blocked} blocked; \
+         {} REFUSE cases, {not_refused} let through; \
          {corpus_wrong} corpus entries real bash disagrees with; skipped, tool not on PATH:\n{}",
         BYPASS.len(),
         SAFE.len(),
+        REFUSE.len(),
         skipped.join("\n"),
     );
     println!("{summary}");
