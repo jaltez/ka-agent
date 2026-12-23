@@ -301,7 +301,10 @@ async fn help_and_suggestions_show_a_role_only_its_own_commands() {
     // the first chunk already names admin-only commands).
     stack.server.push_text_message(5, 900, 42, "/help");
     let full = await_text(&stack, 900, "/help [command]").await;
-    assert!(full.contains("/update") && full.contains("/cleanup"), "{full}");
+    assert!(
+        full.contains("/update") && full.contains("/cleanup"),
+        "{full}"
+    );
     stop(&mut stack).await;
 }
 
