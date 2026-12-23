@@ -97,10 +97,10 @@ pub async fn run_daemon(
     // registered before any channel started.
     let mut shutdown_rx = host.shutdown_rx();
     let mut fatal_rx = host.fatal_rx();
-    // `Some(reason)` when a channel stopped for good; the daemon then
-    // exits non-zero, and says why once.
-    let fatal = tokio::select! {
-        _ = ctrl_c => None,
+    // `wait_for`, not `changed()`: a channel can refuse the token before
+    // this receiver exists, and the reason is already there to read.
+    let refused = tokio::select! {
+        _ = ctrl_c => false,
         _ = async {
             #[cfg(unix)]
             {
@@ -111,10 +111,15 @@ pub async fn run_daemon(
             }
             // Windows: no SIGTERM; Ctrl-C and the admin pipe cover it.
             std::future::pending::<()>().await
-        } => None,
-        _ = shutdown_rx.changed() => None,
-        _ = fatal_rx.changed() => fatal_rx.borrow_and_update().clone(),
+        } => false,
+        _ = shutdown_rx.changed() => false,
+        _ = fatal_rx.wait_for(|reason| reason.is_some()) => true,
     };
+    // `Some(reason)` when a channel stopped for good: the daemon then
+    // exits non-zero, and says why once.
+    let fatal = refused
+        .then(|| fatal_rx.borrow_and_update().clone())
+        .flatten();
     let code = fatal.as_ref().map_or(std::process::ExitCode::SUCCESS, |_| {
         std::process::ExitCode::from(EXIT_CONFIG)
     });
