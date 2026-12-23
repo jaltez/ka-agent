@@ -23,6 +23,16 @@ fn runtime_with(
     store: Arc<Store>,
     cfg: ka_agent_core::DaemonConfig,
 ) -> Runtime {
+    runtime_on(root, store, cfg, Arc::new(SilentSurface))
+}
+
+/// [`runtime_with`] over a surface of the test's choosing.
+fn runtime_on(
+    root: &std::path::Path,
+    store: Arc<Store>,
+    cfg: ka_agent_core::DaemonConfig,
+    surface: Arc<dyn ka_agent_runtime::surface::Surface>,
+) -> Runtime {
     let mut port = ka_agent_port::WorkerPort::with_current_exe();
     // No turn is submitted in these tests; point the binary nowhere so a
     // stray submit can never spawn a real worker.
@@ -32,9 +42,19 @@ fn runtime_with(
         ka_agent_runtime::Paths::new(root.to_path_buf()),
         store,
         port,
-        Arc::new(SilentSurface),
+        surface,
     )
     .unwrap()
+}
+
+/// Everything the runtime told the surface.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<ka_agent_runtime::AgentEvent>>);
+
+impl ka_agent_runtime::surface::Surface for Recorder {
+    fn emit(&self, env: &ka_agent_runtime::Envelope) {
+        self.0.lock().unwrap().push(env.ev.clone());
+    }
 }
 
 struct SilentSurface;
@@ -132,6 +152,67 @@ async fn expired_ask_is_dropped_from_the_pending_map() {
         status,
         ka_agent_core::SessionStatus::AwaitingApproval,
         "an expired ask must not keep the session waiting"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An approval whose TTL lapses with no live ask to decline — its worker
+/// died with a previous process, as after a crash — still settles: the
+/// lapse is recorded as the runtime's doing, never a person's, and the
+/// card hears `Expired`.
+#[tokio::test]
+async fn lapsed_approval_without_a_live_ask_is_recorded_and_settled() {
+    let root = std::env::temp_dir().join(format!("ka-lapsed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = store_at(&root.join("data"));
+    let rec = Arc::new(Recorder::default());
+    let rt = runtime_on(
+        &root,
+        Arc::clone(&store),
+        config(&root),
+        Arc::clone(&rec) as Arc<dyn ka_agent_runtime::surface::Surface>,
+    );
+    let mut session = Session::new(root.join("ws"));
+    session.id = rt.session_id_for(&op()).unwrap();
+    if store.get_session(&session.id).is_err() {
+        store.insert_session(&session).unwrap();
+    }
+    let mut approval = Approval::new(
+        session.id.clone(),
+        TurnId::generate(),
+        ApprovalKind::KaAsk {
+            ask_id: "ask-gone".into(),
+            question: "run it?".into(),
+            detail: None,
+            options: vec!["allow".into(), "deny".into()],
+        },
+        -10,
+    );
+    approval.status = ApprovalStatus::Pending;
+    store.insert_approval(&approval).unwrap();
+
+    let expired = rt.expire_approvals().await.unwrap();
+    assert_eq!(expired, vec![ApprovalId(approval.id.0.clone())]);
+    let lapse = store
+        .recent_audit(20)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.action == ka_agent_core::audit::actions::APPROVAL_EXPIRE
+                && row.subject == approval.id.as_str()
+        })
+        .expect("the lapse is recorded");
+    assert_eq!(lapse.actor, "runtime", "the TTL decided, not a person");
+    let events = rec.0.lock().unwrap().clone();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [ka_agent_runtime::AgentEvent::ApprovalSettled { id, status }]
+                if id == approval.id.as_str() && status == "Expired"
+        ),
+        "the card did not hear its expiry: {events:?}"
     );
 
     let _ = std::fs::remove_dir_all(&root);

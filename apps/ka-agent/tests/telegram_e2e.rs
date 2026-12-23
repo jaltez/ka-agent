@@ -272,6 +272,61 @@ async fn ask_mode_approval_over_inline_keyboard() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A refused bot token ends the daemon: one clear journal line and a
+/// non-zero exit — sysexits `EX_CONFIG`, the code the installed service is
+/// told not to restart on — instead of leaving it up without its channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_token_ends_the_daemon() {
+    let root = temp_root("badtoken");
+    let (fake, base) = FakeBotServer::spawn();
+    let cfg = write_config(&root, &base);
+    fake.fail_method("getMe", 401, None, 1);
+    let journal = root.join("daemon.stderr.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ka-agent"))
+        .arg("run")
+        .arg("--config")
+        .arg(&cfg)
+        .env("KA_AGENT_DATA_DIR", root.join("data"))
+        .env("KA_AGENT_SECRET_TELEGRAM_BOT_TOKEN", "tok-badtoken")
+        .env_remove("KA_MODEL")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&journal).unwrap()))
+        .spawn()
+        .unwrap();
+    // The daemon exits by itself (after its usual drain).
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let code = loop {
+        if let Some(code) = child.try_wait().unwrap() {
+            break code;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon kept running with a refused token"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(code.code(), Some(78), "exit code: {code:?}");
+    let stderr = std::fs::read_to_string(&journal).unwrap();
+    assert!(stderr.contains("telegram: auth failure"), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| l.contains("the Bot API refused the telegram token"))
+            .count(),
+        1,
+        "one line says why the daemon exits: {stderr}"
+    );
+    assert_eq!(
+        fake.captured()
+            .iter()
+            .filter(|c| c.method == "getMe")
+            .count(),
+        1,
+        "no restart loop"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// F4 (review): a `/command` from Telegram must be answered by the router and
 /// must NOT be submitted to the engine. The old code did both: `/status`
 /// answered and then burned a real turn (cost, strand, a duplicate

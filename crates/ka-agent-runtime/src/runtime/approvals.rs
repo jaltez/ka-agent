@@ -573,12 +573,14 @@ impl Runtime {
 
     /// Expiry sweep (timer-driven): pending approvals past their TTL are
     /// declined — the ask's own decline option — answered to the engine,
-    /// and audited (fail closed).
+    /// and audited (fail closed). Every lapsed approval settles, with a
+    /// live ask or without one: a card left pending by a crash expires
+    /// like any other.
     pub async fn expire_approvals(&self) -> Result<Vec<ApprovalId>, Error> {
         let expired = self.sh.store.expire_pending(ka_agent_core::now_ms())?;
         // A delegate child's asks wait outside the `users` map, on the
         // child's own port (`runtime/delegate.rs`).
-        self.expire_delegate_asks(&expired).await?;
+        let mut declined = self.expire_delegate_asks(&expired).await?;
         if expired.is_empty() {
             return Ok(expired);
         }
@@ -612,7 +614,7 @@ impl Runtime {
                 Principal::new(g.session.username.as_str(), g.role.as_str())
             };
             for (id, port, ask_id) in answers {
-                self.audit_for(&actor, audit_actions::APPROVAL_EXPIRE, &id, None)?;
+                self.audit_as("runtime", &actor, audit_actions::APPROVAL_EXPIRE, &id, None)?;
                 // Fail closed by shape: the decline is the ask's own last
                 // option — index 2 only for the permission triple.
                 let options = self.approval_options(&id);
@@ -623,17 +625,65 @@ impl Runtime {
                     id: id.clone(),
                     status: format!("{:?}", ApprovalStatus::Expired),
                 });
+                let id = ApprovalId(id);
                 let mut g = st.lock();
                 if let Some(live) = g.live.as_mut() {
-                    live.pending_asks.remove(&ApprovalId(id));
+                    live.pending_asks.remove(&id);
                 }
+                declined.push(id);
             }
             // An expired ask while the session sat in `awaiting_approval` is
             // the end of that wait: with nothing else pending the turn must
             // settle.
             rt_maybe_idle(&self.sh, &st);
         }
+        // Every other lapsed approval has no live ask to decline — its
+        // worker died with a previous process, as after a crash or a
+        // restart — so nothing is answered; the lapse is recorded and the
+        // card settles all the same.
+        for id in expired.iter().filter(|id| !declined.contains(id)) {
+            self.record_lapsed(id);
+        }
         Ok(expired)
+    }
+
+    /// Who a lapsed approval belonged to, for its audit row: the asking
+    /// user as this process knows them, else the operator (a row from
+    /// before users, or a user not seen yet by this process).
+    pub(super) fn lapsed_owner(&self, row: &Approval) -> Principal {
+        row.username
+            .as_deref()
+            .and_then(|username| self.user_handle(username))
+            .map(|st| {
+                let g = st.lock();
+                Principal::new(g.session.username.as_str(), g.role.as_str())
+            })
+            .unwrap_or_else(Principal::operator)
+    }
+
+    /// The TTL settled `id` with no live ask to decline. Nothing is
+    /// answered (the worker that posed the ask is gone), the lapse is the
+    /// runtime's doing in the audit log, and the card settles like any
+    /// other: the row is already terminal, so a failed audit row does not
+    /// withhold the settle.
+    fn record_lapsed(&self, id: &ApprovalId) {
+        let owner = self
+            .sh
+            .store
+            .get_approval(id)
+            .map(|row| self.lapsed_owner(&row))
+            .unwrap_or_else(|_| Principal::operator());
+        let _ = self.audit_as(
+            "runtime",
+            &owner,
+            audit_actions::APPROVAL_EXPIRE,
+            id.as_str(),
+            Some("no live ask to decline".into()),
+        );
+        self.sh.emit(AgentEvent::ApprovalSettled {
+            id: id.as_str().to_string(),
+            status: format!("{:?}", ApprovalStatus::Expired),
+        });
     }
 
     /// Pending approval cards the caller can act on: their own session's

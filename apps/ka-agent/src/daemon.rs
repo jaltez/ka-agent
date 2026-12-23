@@ -45,6 +45,12 @@ impl Surface for LogSurface {
     }
 }
 
+/// The exit code of a configuration the daemon cannot run with (sysexits
+/// `EX_CONFIG`): a channel stopped for good, the Bot API having refused
+/// the bot token. The installed service does not restart on it — the
+/// token has to be fixed first.
+pub const EXIT_CONFIG: u8 = 78;
+
 /// The exact refusal when another runtime holds the data root.
 pub fn lock_held_text(root: &Path) -> String {
     format!(
@@ -90,8 +96,11 @@ pub async fn run_daemon(
     // op (which is what `ka-agent restart` drives). The streams were
     // registered before any channel started.
     let mut shutdown_rx = host.shutdown_rx();
-    tokio::select! {
-        _ = ctrl_c => {}
+    let mut fatal_rx = host.fatal_rx();
+    // `Some(reason)` when a channel stopped for good; the daemon then
+    // exits non-zero, and says why once.
+    let fatal = tokio::select! {
+        _ = ctrl_c => None,
         _ = async {
             #[cfg(unix)]
             {
@@ -102,14 +111,24 @@ pub async fn run_daemon(
             }
             // Windows: no SIGTERM; Ctrl-C and the admin pipe cover it.
             std::future::pending::<()>().await
-        } => {}
-        _ = shutdown_rx.changed() => {}
+        } => None,
+        _ = shutdown_rx.changed() => None,
+        _ = fatal_rx.changed() => fatal_rx.borrow_and_update().clone(),
+    };
+    let code = fatal.as_ref().map_or(std::process::ExitCode::SUCCESS, |_| {
+        std::process::ExitCode::from(EXIT_CONFIG)
+    });
+    match fatal {
+        None => eprintln!("ka-agent: shutting down"),
+        Some(reason) => eprintln!(
+            "ka-agent: {reason} — exiting with code {EXIT_CONFIG}; the service is not restarted: \
+             fix the cause, then start it again"
+        ),
     }
-    eprintln!("ka-agent: shutting down");
     host.shutdown();
     // Give the Telegram channel a moment to finish its in-flight poll.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    std::process::ExitCode::SUCCESS
+    code
 }
 
 /// `ka-agent restart`: graceful stop over the admin socket. Under the

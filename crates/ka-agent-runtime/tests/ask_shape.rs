@@ -285,6 +285,16 @@ async fn an_ask_with_its_own_options_is_answered_by_them() {
         "only the ask with its own options was pending"
     );
     assert_eq!(expired[0].as_str(), second, "the wrong approval expired");
+    let lapse = s
+        .store
+        .recent_audit(20)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.action == ka_agent_core::audit::actions::APPROVAL_EXPIRE && row.subject == second
+        })
+        .expect("the lapse is audited");
+    assert_eq!(lapse.actor, "runtime", "the TTL decided, not a person");
     let line = wait_for("the expiry answer to reach the worker", || {
         s.answer_for("ask_2")
     })
