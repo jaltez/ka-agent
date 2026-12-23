@@ -160,19 +160,20 @@ impl Runtime {
             {
                 // The ask leaves the pending set before the engine learns
                 // of the deny (see the Deny arm of `decide` below).
-                let mut g = st.lock();
-                if let Some(live) = g.live.as_mut() {
-                    live.pending_asks.remove(&id);
+                {
+                    let mut g = st.lock();
+                    if let Some(live) = g.live.as_mut() {
+                        live.pending_asks.remove(&id);
+                    }
+                    if g.session.status == SessionStatus::AwaitingApproval {
+                        let from = g.session.status;
+                        g.session
+                            .transition(SessionStatus::Running)
+                            .map_err(|t| illegal_session(from, t))
+                            .ok();
+                    }
+                    delegate::forget_ask(&self.sh, &id, true);
                 }
-                if g.session.status == SessionStatus::AwaitingApproval {
-                    let from = g.session.status;
-                    g.session
-                        .transition(SessionStatus::Running)
-                        .map_err(|t| illegal_session(from, t))
-                        .ok();
-                }
-                delegate::forget_ask(&self.sh, &id, true);
-                drop(g);
                 answer_ask(&port, ask_id, ApprovalDecision::Deny, ask_options(&row))
                     .await
                     .ok();
@@ -243,17 +244,18 @@ impl Runtime {
                 id: approval_id.to_string(),
                 status: format!("{status:?}"),
             });
-            let mut g = st.lock();
-            if let Some(live) = g.live.as_mut() {
-                live.pending_asks.remove(&id);
+            {
+                let mut g = st.lock();
+                if let Some(live) = g.live.as_mut() {
+                    live.pending_asks.remove(&id);
+                }
+                if g.session.status == SessionStatus::AwaitingApproval {
+                    let from = g.session.status;
+                    g.session
+                        .transition(SessionStatus::Running)
+                        .map_err(|t| illegal_session(from, t))?;
+                }
             }
-            if g.session.status == SessionStatus::AwaitingApproval {
-                let from = g.session.status;
-                g.session
-                    .transition(SessionStatus::Running)
-                    .map_err(|t| illegal_session(from, t))?;
-            }
-            drop(g);
             delegate::forget_ask(&self.sh, &id, true);
             // On an answer error the deny is recorded and the engine's own
             // ask expiry declines it: fail closed, as for Allow.
