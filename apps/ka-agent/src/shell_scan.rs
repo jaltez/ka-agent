@@ -1204,6 +1204,114 @@ const PKG_WRITES: [&str; 46] = [
     "a",
 ];
 
+/// The subcommands of theirs that write nothing there, aliases included:
+/// what follows one is its own (`npm cache add x`, `npm run install`), never
+/// a subcommand again.
+const PKG_READONLY: [&str; 102] = [
+    "access",
+    "adduser",
+    "approve-builds",
+    "approve-scripts",
+    "audit",
+    "bin",
+    "bugs",
+    "build",
+    "c",
+    "cache",
+    "cat-file",
+    "cat-index",
+    "check",
+    "completion",
+    "config",
+    "create",
+    "deny-scripts",
+    "deploy",
+    "diff",
+    "dist-tag",
+    "docs",
+    "doctor",
+    "dlx",
+    "edit",
+    "env",
+    "exec",
+    "explain",
+    "explore",
+    "feedback",
+    "find",
+    "find-dupes",
+    "find-hash",
+    "fund",
+    "generate-lock-entry",
+    "get",
+    "help",
+    "help-search",
+    "ignored-builds",
+    "import",
+    "info",
+    "init",
+    "innit",
+    "licenses",
+    "list",
+    "ll",
+    "login",
+    "logout",
+    "ls",
+    "node",
+    "org",
+    "outdated",
+    "owner",
+    "pack",
+    "patch",
+    "patch-commit",
+    "patch-remove",
+    "ping",
+    "pkg",
+    "policies",
+    "prefix",
+    "profile",
+    "publish",
+    "query",
+    "repl",
+    "repo",
+    "restart",
+    "root",
+    "rt",
+    "run",
+    "run-script",
+    "rum",
+    "s",
+    "sbom",
+    "search",
+    "se",
+    "self-update",
+    "set",
+    "show",
+    "shrinkwrap",
+    "stage",
+    "star",
+    "stars",
+    "start",
+    "stop",
+    "store",
+    "t",
+    "tag",
+    "team",
+    "test",
+    "token",
+    "trust",
+    "undeprecate",
+    "unpublish",
+    "unstar",
+    "urn",
+    "v",
+    "version",
+    "versions",
+    "view",
+    "why",
+    "workspaces",
+    "x",
+];
+
 /// The letter a short-option cluster ends in when its value, glued or
 /// apart, is a directory: `cp -rt dir`, `cmake -Bsecret`.
 /// A directory option (`-C`, `--target-directory`), unabbreviated or as
@@ -1438,7 +1546,8 @@ struct Pkg {
     dry_run: bool,
     /// `--package-lock-only`, `--lockfile-only`.
     lock_only: bool,
-    /// `--` was read: what follows is the subcommand's own.
+    /// `--` was read, or a subcommand that writes nothing there: what
+    /// follows is its own, an option included.
     operands: bool,
 }
 
@@ -1474,7 +1583,7 @@ impl Pkg {
     /// What an option of the manager names: the directory it runs in, or
     /// the one the packages land in. npm's `-C` is its `--prefix`; for the
     /// others it changes the directory.
-    fn value(flag: &str, npm: bool) -> Option<PkgValue> {
+    fn kind(flag: &str, npm: bool) -> Option<PkgValue> {
         match flag {
             "--prefix" => Some(PkgValue::Base { exact: true }),
             "-C" => Some(PkgValue::Base { exact: npm }),
@@ -1495,10 +1604,11 @@ impl Pkg {
 
     /// An argument of the manager's: true when the word is read here and
     /// nowhere else. The manager's options are read wherever they stand,
-    /// before or after the subcommand; a subcommand that writes there ends
-    /// the words read as subcommands — any other word before it is an
-    /// option's value, read no further here. Everything else falls through
-    /// to the reading of any word.
+    /// before or after the subcommand. Before the subcommand, a word that
+    /// writes there is the subcommand; one that writes nothing ends the
+    /// options too, what follows being its own; any other is an option's
+    /// value, read no further here. Everything else falls through to the
+    /// reading of any word.
     fn word(&mut self, s: &mut Stream, text: &str, next: usize) -> bool {
         if let Some(value) = self
             .value
@@ -1522,7 +1632,7 @@ impl Pkg {
             // `--prefix=DIR`: the value names a path as any `--flag=value`
             // does, and the install lands under it
             if let Some((flag, value, _)) = assignment(text)
-                && let Some(kind) = Self::value(flag, self.npm)
+                && let Some(kind) = Self::kind(flag, self.npm)
             {
                 self.set(value, kind);
                 return false;
@@ -1544,7 +1654,7 @@ impl Pkg {
                     self.global = true
                 }
                 _ => {
-                    return match Self::value(text, self.npm) {
+                    return match Self::kind(text, self.npm) {
                         Some(value) => {
                             self.value = Some(value);
                             true
@@ -1570,6 +1680,8 @@ impl Pkg {
                 && matches!(s.toks.get(next), Some(Tok::Word(word)) if matches!(word.text().as_str(), "fix" | "--fix"))
             {
                 self.writes = true;
+            } else if PKG_READONLY.contains(&text) {
+                self.operands = true;
             }
         }
         false
@@ -7492,6 +7604,9 @@ mod tests {
             "time npm install",
             "npm --loglevel verbose install",
             "npm --offline install",
+            "npm --registry https://registry.npmjs.org install",
+            "npm -w app install",
+            "npm --cache secret install",
             "npm install --ignore-scripts",
             // the options end at `--`, not the install
             "npm install --",
@@ -7575,6 +7690,15 @@ mod tests {
             "npm audit",
             "npm audit signatures",
             "npm exec -- tsc",
+            // what follows a subcommand that writes nothing is its own
+            "npm cache clean --force",
+            "npm cache add x",
+            "npm cache clean --prefix vendor",
+            "npm run install",
+            "npm run i",
+            "npm exec --offline -- jest",
+            "npm test install",
+            "npm config set cache secret --global",
             "npm install --dry-run",
             "npm ci --dry-run",
             "npm install --package-lock-only",
