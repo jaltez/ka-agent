@@ -262,6 +262,32 @@ fn drive_instance(root: &Path, marker: &str) {
     let _ = child.wait();
 }
 
+/// A session's strand file lands with its first turn: the session row
+/// learns its path then, so `ka-agent transcript` renders it — not the
+/// refusal "no strand file yet".
+#[test]
+fn transcript_renders_after_the_first_turn() {
+    let root = temp_root("transcript");
+    drive_instance(&root, "transcript marker alpha");
+    let out_path = root.join("transcript.html");
+    let out = ka(&root.join("data"))
+        .args(["transcript", "-o", out_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "transcript: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let html = std::fs::read_to_string(&out_path).unwrap();
+    assert!(
+        html.contains("forty-two"),
+        "the answer is in the page: {html}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn backup_then_restore_drill() {
     let a = temp_root("drill-a");

@@ -217,7 +217,24 @@ async fn fresh_session_full_turn_lifecycle() {
     // scenario model priced at $1/Mtok input: 42 input tokens = 42e-6 USD
     assert!((cost_usd - 42.0 / 1_000_000.0).abs() < 1e-12, "{cost_usd}");
 
+    // The file landed with the turn: announced right after the idle, and
+    // the session knows where it is.
+    let file = find_strand_file(&env.root.join("ka")).expect("strand file after a turn");
+    let mut announced = collect_until(&mut rx, |e| matches!(e, PortEvent::Strand { .. })).await;
+    assert_eq!(
+        announced.pop(),
+        Some(PortEvent::Strand {
+            strand_id: strand_id.clone(),
+            strand_path: file.to_string_lossy().into_owned(),
+        }),
+        "the strand's file is announced once it exists: {announced:?}"
+    );
     assert_eq!(session.strand_id().as_deref(), Some(strand_id.as_str()));
+    assert_eq!(
+        session.strand_path().as_deref(),
+        Some(file.to_string_lossy().into_owned().as_str()),
+        "the session knows its strand file"
+    );
     session.close().await.expect("close");
     assert!(session.is_closed());
 }

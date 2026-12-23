@@ -849,26 +849,7 @@ pub(super) async fn drive(
                 strand_path,
                 replay_messages,
             } => {
-                let mut g = st.lock();
-                if let Some(id) = strand_id {
-                    g.session.strand_id = Some(id);
-                }
-                if let Some(p) = strand_path {
-                    g.session.strand_path = Some(std::path::PathBuf::from(p));
-                }
-                g.session.updated_ms = ka_agent_core::now_ms();
-                let snapshot = g.session.clone();
-                drop(g);
-                if let (Some(sid_ref), Some(path_ref)) =
-                    (&snapshot.strand_id, &snapshot.strand_path)
-                    && let Err(e) = sh.store.set_strand(&snapshot.id, sid_ref, path_ref)
-                {
-                    emit(AgentEvent::Error {
-                        class: "internal".into(),
-                        retryable: retryable_class("internal"),
-                        message: format!("strand persist: {e}"),
-                    });
-                }
+                bind_strand(&sh, &st, &emit, strand_id, strand_path);
                 if replay_messages > 0 {
                     emit(AgentEvent::Note {
                         text: format!(
@@ -876,6 +857,16 @@ pub(super) async fn drive(
                         ),
                     });
                 }
+            }
+            PortEvent::Strand {
+                strand_id,
+                strand_path,
+            } => {
+                // The strand's file landed with the turn just delivered
+                // (a fresh strand is written on its first append): bind it
+                // now, so the next open resumes by path and `ka-agent
+                // transcript` finds the file.
+                bind_strand(&sh, &st, &emit, Some(strand_id), Some(strand_path));
             }
             PortEvent::TurnStarted => {
                 // A new cycle cannot answer a session command sent before it.
@@ -1735,6 +1726,37 @@ pub(super) async fn drive(
                 invariants::check_and_report(&sh, &st);
             }
         }
+    }
+}
+
+/// Bind the live session to its strand (what is known of it) and persist
+/// the binding: the id and, once the file is on disk, its path — the next
+/// open resumes by it and `ka-agent transcript` exports it.
+fn bind_strand(
+    sh: &Arc<Shared>,
+    st: &UserHandle,
+    emit: &impl Fn(AgentEvent),
+    strand_id: Option<String>,
+    strand_path: Option<String>,
+) {
+    let mut g = st.lock();
+    if let Some(id) = strand_id {
+        g.session.strand_id = Some(id);
+    }
+    if let Some(p) = strand_path {
+        g.session.strand_path = Some(std::path::PathBuf::from(p));
+    }
+    g.session.updated_ms = ka_agent_core::now_ms();
+    let snapshot = g.session.clone();
+    drop(g);
+    if let (Some(sid_ref), Some(path_ref)) = (&snapshot.strand_id, &snapshot.strand_path)
+        && let Err(e) = sh.store.set_strand(&snapshot.id, sid_ref, path_ref)
+    {
+        emit(AgentEvent::Error {
+            class: "internal".into(),
+            retryable: retryable_class("internal"),
+            message: format!("strand persist: {e}"),
+        });
     }
 }
 
