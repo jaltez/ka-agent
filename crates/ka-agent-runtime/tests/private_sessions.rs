@@ -160,6 +160,12 @@ async fn private_turn_records_usage_without_text_or_episodes() {
         store.chunks_for_turn(&turns[0].id).unwrap().is_empty(),
         "no outbox chunk carries the private answer"
     );
+    // Nor does `/history` list the turn: its row has no text, and an
+    // entry for it used to read `you:  → `.
+    assert!(
+        rt.recent_turns(5, 0, &op()).unwrap().is_empty(),
+        "the history listing must skip a private conversation's turns"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -182,6 +188,11 @@ async fn normal_turn_still_records_text_and_episodes() {
         .unwrap();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].inbound_text, "ordinary question");
+    // `/history` lists it with its answer.
+    let listed = rt.recent_turns(5, 0, &op()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.inbound_text, "ordinary question");
+    assert_eq!(listed[0].1, "public answer");
     // Episodes are indexed at the engine's idle delivery boundary, after
     // the TurnFinished event — poll the store until they land.
     let deadline = Instant::now() + Duration::from_secs(10);

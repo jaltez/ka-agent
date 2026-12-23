@@ -1114,12 +1114,17 @@ impl Runtime {
 
     /// The `id8` history line listing: the session's last `limit` prompt
     /// cycles with their answers, skipping the `offset` newest first.
+    /// A private conversation has none to list: its rows keep usage and
+    /// no text, so an entry for them would read `you:  → `.
     pub fn recent_turns(
         &self,
         limit: usize,
         offset: usize,
         who: &Principal,
     ) -> Result<Vec<(ka_agent_core::Turn, String)>, Error> {
+        if self.session_private_for(who) {
+            return Ok(Vec::new());
+        }
         let Some(sid) = self.session_id_for(who) else {
             return Ok(Vec::new());
         };
