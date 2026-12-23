@@ -1,7 +1,10 @@
 //! `ka-agent pair <telegram|matrix|whatsapp>`: issue a one-time pairing
-//! code and wait for the operator's message from their phone; WhatsApp
-//! links the device through wacli's own QR instead (no code, one
-//! identity: the operator's self-chat).
+//! code for the operator to send from their phone. Without a daemon the
+//! CLI redeems the code itself (it polls the bot) and reports the phone
+//! that paired; with the daemon running the daemon redeems it, so the
+//! CLI prints the code and returns — success is the bot's greeting, never
+//! a line here. WhatsApp links the device through wacli's own QR instead
+//! (no code, one identity: the operator's self-chat).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -216,24 +219,15 @@ fn run(
         return Err(PairError::NoDaemon);
     }
     print_pair_instructions(&code, telegram_link.as_deref());
-    // The running daemon redeems the code; watch for the new identity row.
-    let deadline = std::time::Instant::now() + Duration::from_secs(600);
-    while std::time::Instant::now() < deadline {
-        if let Ok(rows) = store.list_identities()
-            && rows.iter().any(|r| r.channel == channel)
-        {
-            let address = rows
-                .iter()
-                .find(|r| r.channel == channel)
-                .map(|r| r.address.clone())
-                .unwrap_or_default();
-            println!("✓ paired {channel}:{address}");
-            return Ok(std::process::ExitCode::SUCCESS);
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    println!("code expired — run `ka-agent pair {channel}` again");
-    Ok(std::process::ExitCode::FAILURE)
+    // The running daemon redeems the code and greets the phone from the
+    // bot; this CLI only issued it. Which phone, if any, redeemed it is
+    // the daemon's to tell — an identity row that predates the code says
+    // nothing about it — so no success is printed here.
+    println!(
+        "the running daemon redeems it and the bot greets you — \
+         `ka-agent identity` lists the linked account"
+    );
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 /// The `t.me/<bot>?start=<code>` deep link, when the bot's username can
