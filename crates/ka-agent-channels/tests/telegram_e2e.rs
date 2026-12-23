@@ -2682,6 +2682,16 @@ async fn forget_picker_forgets_one_memory() {
         .runtime
         .remember("allergic to shellfish", "telegram:42", &op())
         .unwrap();
+    // A `/memory` report compiles the fact into the data-dir mirror too.
+    stack.runtime.memory_report_for(&op()).unwrap();
+    let mirror = ka_agent_runtime::Paths::new(stack.db_path.parent().unwrap().to_path_buf())
+        .user_memory(ka_agent_core::OPERATOR_USER)
+        .join("MEMORY.md");
+    assert!(
+        std::fs::read_to_string(&mirror)
+            .unwrap()
+            .contains("allergic to shellfish")
+    );
     stack.server.push_text_message(1, 7, 42, "/forget");
     let card = stack
         .server
@@ -2716,6 +2726,12 @@ async fn forget_picker_forgets_one_memory() {
     assert!(
         stack.runtime.memory_entries(&op()).unwrap().is_empty(),
         "the memory is gone"
+    );
+    // Both copies of the compiled memory are over it.
+    let mirrored = std::fs::read_to_string(&mirror).unwrap();
+    assert!(
+        !mirrored.contains("allergic to shellfish"),
+        "the mirrored compile still has it:\n{mirrored}"
     );
     stop(&mut stack).await;
 }
