@@ -1260,19 +1260,26 @@ impl Surface for TelegramSurface {
                     );
                 let inner = Arc::clone(inner);
                 tokio::spawn(async move {
-                    let message_id =
-                        match inner.client.send_message(chat, &text, Some(markup)).await {
-                            Ok(message_id) => message_id,
-                            Err(e) => {
-                                eprintln!("telegram: approval card: {e}");
-                                inner
-                                    .cards
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&short);
-                                return;
-                            }
-                        };
+                    // On a connection of its own: the answer carries the card's
+                    // message id, and the record below is only as durable
+                    // as that answer is prompt.
+                    let message_id = match inner
+                        .client
+                        .solo()
+                        .send_message(chat, &text, Some(markup))
+                        .await
+                    {
+                        Ok(message_id) => message_id,
+                        Err(e) => {
+                            eprintln!("telegram: approval card: {e}");
+                            inner
+                                .cards
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&short);
+                            return;
+                        }
+                    };
                     let settled = inner.post_answered(
                         &mut inner.cards.lock().unwrap_or_else(|e| e.into_inner()),
                         &short,

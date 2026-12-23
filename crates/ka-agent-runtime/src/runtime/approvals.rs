@@ -158,21 +158,10 @@ impl Runtime {
             if let Some(st) = self.user_handle(&asking)
                 && let Some((ask_id, port)) = ask_target(&self.sh, &st, &id)
             {
+                self.disarm_ask(&st, &id);
                 answer_ask(&port, ask_id, ApprovalDecision::Deny, ask_options(&row))
                     .await
                     .ok();
-                let mut g = st.lock();
-                if let Some(live) = g.live.as_mut() {
-                    live.pending_asks.remove(&id);
-                }
-                if g.session.status == SessionStatus::AwaitingApproval {
-                    let from = g.session.status;
-                    g.session
-                        .transition(SessionStatus::Running)
-                        .map_err(|t| illegal_session(from, t))
-                        .ok();
-                }
-                delegate::forget_ask(&self.sh, &id, true);
             }
             self.sh
                 .store
@@ -222,7 +211,11 @@ impl Runtime {
             ApprovalDecision::Deny => ApprovalStatus::Denied,
         };
         if status == ApprovalStatus::Denied {
-            answer_ask(&port, ask_id, decision, ask_options(&row)).await?;
+            // Settled before the engine is released, exactly like an allow
+            // ([`Self::answer_allow`]): a worker that has its deny can
+            // finish its turn at once, and the turn's finish must not find
+            // the ask still pending — the orphan-ask deny would answer it a
+            // second time.
             self.sh
                 .store
                 .decide_approval(&id, status, ka_agent_core::now_ms())?;
@@ -236,18 +229,8 @@ impl Runtime {
                 id: approval_id.to_string(),
                 status: format!("{status:?}"),
             });
-            let mut g = st.lock();
-            if let Some(live) = g.live.as_mut() {
-                live.pending_asks.remove(&id);
-            }
-            if g.session.status == SessionStatus::AwaitingApproval {
-                let from = g.session.status;
-                g.session
-                    .transition(SessionStatus::Running)
-                    .map_err(|t| illegal_session(from, t))?;
-            }
-            drop(g);
-            delegate::forget_ask(&self.sh, &id, true);
+            self.disarm_ask(&st, &id);
+            answer_ask(&port, ask_id, decision, ask_options(&row)).await?;
             return Ok(());
         }
         // The one Allow settle site: every allow-class path — an operator
@@ -276,6 +259,26 @@ impl Runtime {
             source,
         )
         .await
+    }
+
+    /// Take `id` down from where a settle site looks for it: no longer a
+    /// pending ask of `st`'s live worker, no longer a delegate's, and the
+    /// session back from waiting for it.
+    fn disarm_ask(&self, st: &UserHandle, id: &ApprovalId) {
+        {
+            let mut g = st.lock();
+            if let Some(live) = g.live.as_mut() {
+                live.pending_asks.remove(id);
+            }
+            if g.session.status == SessionStatus::AwaitingApproval {
+                let from = g.session.status;
+                g.session
+                    .transition(SessionStatus::Running)
+                    .map_err(|t| illegal_session(from, t))
+                    .ok();
+            }
+        }
+        delegate::forget_ask(&self.sh, id, true);
     }
 
     /// The single Allow settle site (v4 B7): answer the ask Allow, settle
