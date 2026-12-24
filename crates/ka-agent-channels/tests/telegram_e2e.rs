@@ -3313,6 +3313,63 @@ async fn failed_chunks_redeliver_on_the_poll_loop() {
     stop(&mut stack).await;
 }
 
+/// A member's answer left in flight at a crash is drained to the member's
+/// own chat at the next start: the startup drain reads every session of
+/// the channel's turns, not only the operator's latest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_members_queued_chunk_is_drained_to_the_members_chat() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    let db_path = dir.join("state.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.link_identity("telegram", "42", "test").unwrap();
+    store.link_identity("telegram", "55", "member").unwrap();
+    let session = ka_agent_core::Session::new_for_user(dir.clone(), "member", "member");
+    store.insert_session(&session).unwrap();
+    let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+    store.insert_turn(&turn).unwrap();
+    store.set_turn_origin(&turn.id, "telegram:55").unwrap();
+    store
+        .push_chunk(&ka_agent_core::OutboxChunk::new(
+            turn.id.clone(),
+            0,
+            "the member's answer".into(),
+        ))
+        .unwrap();
+    let mut stack = spawn_on(
+        server,
+        base,
+        db_path,
+        store,
+        vec![42],
+        "tok-member-drain",
+        None,
+    );
+    let sent = stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("the member's answer"))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the member's chunk is drained");
+    assert_eq!(
+        sent.body["chat_id"].as_i64(),
+        Some(55),
+        "to the member's own chat"
+    );
+    assert_eq!(
+        stack.store.chunks_for_turn(&turn.id).unwrap()[0].status,
+        ka_agent_core::OutboxStatus::Sent
+    );
+    stop(&mut stack).await;
+}
+
 /// `/history` renders the recent turns; ▸ opens one turn's detail.
 #[tokio::test(flavor = "multi_thread")]
 async fn history_picker_shows_turn_detail() {

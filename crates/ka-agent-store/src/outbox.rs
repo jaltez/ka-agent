@@ -59,6 +59,94 @@ impl Store {
         Ok(out)
     }
 
+    /// Undelivered chunks of the turns a channel started: `channel` is a
+    /// turn origin's prefix (`telegram`, `whatsapp`), the turns'
+    /// `source` is `telegram:<chat>`. Every session of theirs — a
+    /// member's answer, an older session's — with the source that tells
+    /// `deliver` its chat. `with_queued` adds the rows a send left in
+    /// flight, for a startup drain; a pass that runs while turns are live
+    /// reads the refused rows alone.
+    pub fn undelivered_chunks_for_channel(
+        &self,
+        channel: &str,
+        with_queued: bool,
+    ) -> Result<Vec<(OutboxChunk, String)>, StoreError> {
+        let conn = self.lock();
+        let statuses = if with_queued {
+            "o.status IN ('queued', 'failed')"
+        } else {
+            "o.status = 'failed'"
+        };
+        let sql = format!(
+            "SELECT o.turn, o.chunk_index, o.text, o.status, o.channel_message_id, o.created_ms, g.source
+             FROM outbox o JOIN turn_origins g ON g.turn_id = o.turn
+             WHERE {statuses} AND g.source LIKE ?1 || ':%'
+             ORDER BY o.created_ms, o.turn, o.chunk_index"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![channel], |r| {
+            Ok((
+                OutboxChunk {
+                    turn: TurnId(r.get::<_, String>(0)?),
+                    chunk_index: r.get::<_, i64>(1)? as u32,
+                    text: r.get(2)?,
+                    status: parse_outbox_status(&r.get::<_, String>(3)?)
+                        .unwrap_or(OutboxStatus::Failed),
+                    channel_message_id: r.get(4)?,
+                    created_ms: r.get(5)?,
+                },
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Undelivered chunks of a session whose turn no channel that settles
+    /// its own rows started: what a channel that hands its rows off as
+    /// sent may drain. A Telegram row in flight at a crash is Telegram's
+    /// to deliver, not another channel's to call sent.
+    pub fn unowned_chunks_for_session(
+        &self,
+        session: &SessionId,
+        with_queued: bool,
+    ) -> Result<Vec<OutboxChunk>, StoreError> {
+        let conn = self.lock();
+        let statuses = if with_queued {
+            "o.status IN ('queued', 'failed')"
+        } else {
+            "o.status = 'failed'"
+        };
+        let sql = format!(
+            "SELECT o.turn, o.chunk_index, o.text, o.status, o.channel_message_id, o.created_ms
+             FROM outbox o JOIN turns t ON t.id = o.turn
+             LEFT JOIN turn_origins g ON g.turn_id = o.turn
+             WHERE t.session = ?1 AND {statuses}
+               AND (g.source IS NULL OR (g.source NOT LIKE 'telegram:%' AND g.source NOT LIKE 'whatsapp:%'))
+             ORDER BY o.created_ms, o.turn, o.chunk_index"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![session.as_str()], |r| {
+            Ok(OutboxChunk {
+                turn: TurnId(r.get::<_, String>(0)?),
+                chunk_index: r.get::<_, i64>(1)? as u32,
+                text: r.get(2)?,
+                status: parse_outbox_status(&r.get::<_, String>(3)?)
+                    .unwrap_or(OutboxStatus::Failed),
+                channel_message_id: r.get(4)?,
+                created_ms: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Undelivered chunks for one turn (store tests).
     pub fn pending_chunks(&self, turn: &TurnId) -> Result<Vec<OutboxChunk>> {
         let conn = self.lock();
@@ -220,6 +308,113 @@ mod tests {
         store.mark_sent(&turn, 9, 1).unwrap();
         store.requeue_chunk(&turn, 9).unwrap();
         assert_eq!(store.chunks_for_turn(&turn).unwrap().len(), 2);
+    }
+
+    fn row(
+        store: &Store,
+        session: &ka_agent_core::Session,
+        source: Option<&str>,
+        text: &str,
+        failed: bool,
+    ) -> OutboxChunk {
+        let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+        store.insert_turn(&turn).unwrap();
+        if let Some(s) = source {
+            store.set_turn_origin(&turn.id, s).unwrap();
+        }
+        let chunk = OutboxChunk::new(turn.id.clone(), 0, text.into());
+        store.push_chunk(&chunk).unwrap();
+        if failed {
+            store.mark_chunk_failed(&turn.id, 0).unwrap();
+        }
+        chunk
+    }
+
+    #[test]
+    fn undelivered_chunks_are_scoped_to_their_channel_and_their_chat() {
+        let store = Store::open_in_memory().unwrap();
+        let dir = std::path::PathBuf::from("/tmp/x");
+        let mut session = || {
+            let s = ka_agent_core::Session::new(dir.clone());
+            store.insert_session(&s).unwrap();
+            s
+        };
+        let member = session();
+        row(&store, &member, Some("telegram:55"), "member", false);
+        let operator = session();
+        row(&store, &operator, Some("telegram:42"), "older", true);
+        let matrix = session();
+        row(
+            &store,
+            &matrix,
+            Some("matrix:@u:example.org"),
+            "matrix",
+            false,
+        );
+        let console = session();
+        row(&store, &console, Some("console"), "console", false);
+        let none = session();
+        row(&store, &none, None, "none", false);
+
+        // Every telegram turn's rows, whichever session, with their source.
+        let all = store
+            .undelivered_chunks_for_channel("telegram", true)
+            .unwrap();
+        let mut named: Vec<(String, String)> = all
+            .iter()
+            .map(|(c, s)| (c.text.clone(), s.clone()))
+            .collect();
+        named.sort();
+        assert_eq!(
+            named,
+            vec![
+                ("member".to_string(), "telegram:55".to_string()),
+                ("older".to_string(), "telegram:42".to_string()),
+            ]
+        );
+        // a pass while turns are live reads the refused rows alone
+        let failed = store
+            .undelivered_chunks_for_channel("telegram", false)
+            .unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.text, "older");
+        let _ = (console, none, matrix, operator, member);
+    }
+
+    #[test]
+    fn a_settling_channels_rows_are_not_another_channels_to_drain() {
+        let store = Store::open_in_memory().unwrap();
+        let session = ka_agent_core::Session::new(std::path::PathBuf::from("/tmp/x"));
+        store.insert_session(&session).unwrap();
+        row(&store, &session, Some("telegram:42"), "telegram", false);
+        row(&store, &session, Some("whatsapp:55"), "whatsapp", false);
+        row(
+            &store,
+            &session,
+            Some("matrix:@u:example.org"),
+            "matrix",
+            false,
+        );
+        row(&store, &session, Some("console"), "console", false);
+        row(&store, &session, None, "none", false);
+        // What a channel that hands its rows off as sent may take: its
+        // own and sourceless turns, never one of a channel that settles
+        // its rows itself (its in-flight row is not lost to another).
+        let mut unowned: Vec<String> = store
+            .unowned_chunks_for_session(&session.id, true)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        unowned.sort();
+        assert_eq!(
+            unowned,
+            vec![
+                "console".to_string(),
+                "matrix".to_string(),
+                "none".to_string()
+            ]
+        );
     }
 
     /// A chunk in flight goes back to `queued` — what the startup drain

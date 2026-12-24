@@ -141,7 +141,8 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   under a model whose catalog row takes images it rides along as an
   image input, under any other model the turn's text names it as saved
   and not attached (the stored turn keeps the bare reference in both
-  cases). A failed download is a visible
+  cases). One message attaches at most eight images, 32 MB in all; one
+  beyond that is named as saved and not attached. A failed download is a visible
   `! [attachment] …` reply, never a silent drop.
 - Albums (media groups): messages sharing a `media_group_id` are each
   saved at once, then answered **once** after a 750 ms debounce (the
@@ -150,12 +151,15 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   ack naming every ref; an album with a caption on any member becomes
   one caption turn carrying all the refs.
 - Every message that carries no text and nothing the channel handles
-  gets an explicit `! [media] <kind> isn't supported yet` reply — a
+  gets an explicit   `! [media] <kind> isn't supported yet` reply — a
   known kind by its human name (`video note`, `sticker`, `dice`, `poll`),
   a kind this build never heard of by its Bot API field, so a new one is
   never dropped in silence — no turn, no 👀. A message that tells about
   the chat (something pinned, someone joined, the title changed) is not
-  content and gets no reply.
+  content and gets no reply. The reply is one per message, sent on the
+  poller's own path: a burst of them waits on Telegram's flood control
+  like any send, so a chat that floods the bot with stickers delays the
+  poller's other replies for as long as the 429s last.
 - Accepted free text gets a `👀` reaction (`setMessageReaction`) at once —
   a receipt, kept after the answer (clearing costs a call per message).
 - Engine errors render as structured cards, not raw dumps: bold
@@ -314,6 +318,11 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   the plain text — so does any other refusal (a 5xx, a second 429), and
   the journal names the Bot API code: only `can't parse entities` is
   logged as the markup's refusal.
+- Every inline button is checked against its command's rule for the
+  role that pressed it, the way the command itself is: a role may press
+  only the cards of the commands it may run, and a role the config no
+  longer defines has `help` and `status` alone. The data of a callback is
+  forgeable, so the check is the command list's, not the card's.
 - Memory proposal cards: each new `memory_propose` candidate (found by the
   runtime's maintenance tick, at most 3 per tick plus a "N more" notice) is
   posted with `✅ Remember` / `✖ Discard` (`callback_data =

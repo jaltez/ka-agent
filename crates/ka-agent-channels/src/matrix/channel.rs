@@ -399,8 +399,11 @@ impl Channel for MatrixChannel {
                 .ok()
                 .flatten()
                 .map(|s| {
+                    // Only rows no channel that settles its own sends
+                    // started: a Telegram chunk in flight at a crash is
+                    // Telegram's to deliver, not this drain's to call sent.
                     self.store
-                        .pending_chunks_for_session(&s.id)
+                        .unowned_chunks_for_session(&s.id, true)
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();

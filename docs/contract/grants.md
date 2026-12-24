@@ -95,7 +95,14 @@ access = "allow"    # allow | ask | deny ("always" still reads as allow)
   pattern-valued option (`ls -I`, `diff -x`, `--exclude`) and a quoted
   glob are the program's pattern, not a file. The error
   names the entry: `denied by grant for <dir> — remove or change the
-  `[[grants.path]] entry to allow it`. The scan is lexical — save a
+  `[[grants.path]] entry to allow it`. A `~name/…` spelling (not `~/`)
+  is refused: bash expands it through the passwd database and the scan
+  cannot know whose home it names, so the command is answered `a ~user
+  path cannot be checked — write the full path`. A `cwd` argument of the
+  hand is read as a `cd` ahead of the command. What the scan reads where
+  a reference is a slice whose bounds are not literals is the whole
+  value; a command substitution inside a `${…}` is not modelled. The
+  scan is lexical — save a
   package manager's install, read by convention below: a path a
   program derives without naming it (`cd $X` from a command's output,
   `python3 -c "open(…)"`, a file's content, text a program decodes before

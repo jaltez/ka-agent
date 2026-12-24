@@ -18,8 +18,15 @@ fn lock_name(kind: &str, secret: &str) -> String {
     format!("{kind}-{hex}")
 }
 
-/// The refusal naming the holder (or `-` when it did not answer).
+/// The refusal naming the holder (or `-` when it did not answer). The name
+/// is the holder's own word over a socket or from a file: kept to one short
+/// line of plain characters, so it cannot forge a journal line.
 fn held_text(kind: &str, holder: &str, io: &str) -> String {
+    let holder: String = holder
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
     format!(
         "the {kind} credential is already used by profile {holder} — one token can only be polled by one daemon (they would steal each other's updates): {io}"
     )
@@ -192,7 +199,10 @@ mod held {
     impl Drop for Held {
         fn drop(&mut self) {
             let _ = self.file.unlock();
-            let _ = std::fs::remove_file(&self.path);
+            // No unlink: a taker that won the lock between the unlock and
+            // the unlink would have its file removed under it, and a third
+            // opener would lock a fresh inode — two holders. The file is
+            // harmless: the next flock takes it and rewrites the owner.
         }
     }
 }
@@ -233,13 +243,28 @@ mod tests {
     /// the credential at once.
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn a_dropped_lock_takes_its_file_with_it() {
+    fn a_dropped_lock_frees_the_credential_for_the_next_holder() {
         let base = base("drop");
         let locks = base.join("locks");
         let held = acquire("telegram", "123:abc", "work", &base).unwrap();
         assert_eq!(std::fs::read_dir(&locks).unwrap().count(), 1);
         drop(held);
-        assert_eq!(std::fs::read_dir(&locks).unwrap().count(), 0);
+        // the file stays (unlinking it races the next holder); the next
+        // taker has the credential at once and the owner is rewritten
+        let next = acquire("telegram", "123:abc", "next", &base).unwrap();
+        let owner = std::fs::read_to_string(
+            locks.join(
+                std::fs::read_dir(&locks)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(owner.trim(), "next");
+        drop(next);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

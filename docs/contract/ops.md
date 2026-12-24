@@ -29,7 +29,10 @@ root.
   never blocks a restart; elsewhere `~/.ka-agent/locks/<kind>-<hash>`,
   removed on a clean shutdown, and a stale file after a crash is free. A
   second daemon on the same credential refuses the channel and names the
-  holder.
+  holder (as one line of plain characters: the name is the holder's word
+  over a socket). The name is the network namespace's: a daemon in a
+  container or a private network does not see the host's lock, and two
+  pollers of one token there fight on the Bot API's 409 instead.
 
 ## Transcript export and strand retention
 
@@ -100,7 +103,11 @@ does not. `/status` carries the chain's state (`audit_chain`) and shows a
 line when it is broken. The runtime verifies the chain the first time
 `/status` or `doctor` asks and checks each record it appends against the
 verified head; a row rewritten behind a running daemon is seen by the
-next explicit verify or restart, not by the cached state.
+next explicit verify or restart, not by the cached state. The chain is
+unkeyed: it catches an edit, an insertion or a reordering of the log's
+rows, not an editor with write access to `state.db` who recomputes the
+tail, nor a tail removed after its last verified head — the chain only
+links what is there. An empty log reads as intact.
 
 ## First-run setup
 
