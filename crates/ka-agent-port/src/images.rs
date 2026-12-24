@@ -18,6 +18,12 @@ use crate::proto::ImagePayload;
 /// than the cap.
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
 
+/// The most images one turn attaches, and the most bytes they may add up
+/// to: one message names as many references as its characters allow, and
+/// each is read and base64-encoded on the daemon's submit path.
+pub const MAX_IMAGES: usize = 8;
+pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
 /// The image a file's name promises, among the formats every provider
 /// takes. Any other file is not an image input, whatever its bytes.
 pub fn media_type(path: &Path) -> Option<&'static str> {
@@ -53,7 +59,10 @@ pub struct ImageInputs {
 /// already rendered its marker.
 pub fn inputs(scope: &FileScope, text: &str, takes_images: bool) -> ImageInputs {
     let mut out = ImageInputs::default();
-    let mut seen: Vec<&str> = Vec::new();
+    // One file once, however many spellings name it (`./a.jpg`, `a.jpg`,
+    // a link to it): the opened file's own path.
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    let mut attached = 0usize;
     for word in text.split_whitespace() {
         let Some(path) = reference_path(word) else {
             continue;
@@ -64,10 +73,10 @@ pub fn inputs(scope: &FileScope, text: &str, takes_images: bool) -> ImageInputs 
         let Some(kind) = media_type(&real) else {
             continue;
         };
-        if seen.contains(&word) {
+        if seen.contains(&real) {
             continue;
         }
-        seen.push(word);
+        seen.push(real.clone());
         if !takes_images {
             out.notes.push_str(&format!(
                 "\n[ref {word}: image file, saved — not attached: this model takes no images]"
@@ -86,7 +95,17 @@ pub fn inputs(scope: &FileScope, text: &str, takes_images: bool) -> ImageInputs 
                 "\n[ref {word}: image file, saved — not attached: over the {} MB an image may have]",
                 MAX_BYTES / (1024 * 1024)
             ));
+        } else if out.payloads.len() >= MAX_IMAGES {
+            out.notes.push_str(&format!(
+                "\n[ref {word}: image file, saved — not attached: over the {MAX_IMAGES} images a message may attach]"
+            ));
+        } else if attached + bytes.len() > MAX_TOTAL_BYTES {
+            out.notes.push_str(&format!(
+                "\n[ref {word}: image file, saved — not attached: over the {} MB of images a message may attach]",
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            ));
         } else {
+            attached += bytes.len();
             out.payloads.push(ImagePayload::new(kind, &bytes));
         }
     }
@@ -177,6 +196,33 @@ mod tests {
         );
         assert_eq!(out.notes, "");
         assert_eq!(out.payloads, vec![jpeg("Zm9vYmFy")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_file_is_attached_once_and_a_message_attaches_at_most_so_many() {
+        let dir = scratch("caps");
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("attachments/p{i}.png")), b"png").unwrap();
+        }
+        let scope = FileScope::workspace_only(&dir);
+        // one file by twelve spellings: one payload
+        let spellings: Vec<String> = (0..12)
+            .map(|i| format!("@{}{}", ".".repeat(1 + i % 2), "/attachments/photo-1.jpg"))
+            .collect();
+        let out = inputs(&scope, &spellings.join(" "), true);
+        assert_eq!(out.payloads.len(), 1, "{:?}", out.notes);
+        assert!(out.notes.is_empty());
+        // twelve files: eight attached, four named as not attached
+        let many: Vec<String> = (0..12).map(|i| format!("@attachments/p{i}.png")).collect();
+        let out = inputs(&scope, &many.join(" "), true);
+        assert_eq!(out.payloads.len(), MAX_IMAGES);
+        assert_eq!(
+            out.notes.matches("not attached").count(),
+            4,
+            "{}",
+            out.notes
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
