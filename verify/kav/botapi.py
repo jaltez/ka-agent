@@ -311,6 +311,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self.stub._record(entry)
                 status, resp, conn_close = self.stub._call(method, merged, entry, self)
                 self._send(status, json.dumps(resp).encode(), "application/json", raw, entry, t0)
+                # An update is confirmed by the client that received it. A
+                # write to a daemon that died meanwhile does not fail (the
+                # first write only fills the kernel's buffer), so its side
+                # of the connection is asked: the updates go back to the
+                # queue, as the real API keeps them for the next poll at the
+                # same offset.
+                if method == "getUpdates" and isinstance(resp, dict) and resp.get("result") \
+                        and (entry.get("client_gone") or _peer_gone(self.connection)):
+                    for update in reversed(resp["result"]):
+                        self.stub.push_update(update, at_front=True)
+                    entry["requeued"] = len(resp["result"])
                 return
             else:
                 entry["method"] = "UNKNOWN_PATH"
@@ -586,8 +597,11 @@ class StubBotAPI:
         self.st.faults.append(Fault(method, "hold", times=times, secs=secs, match=match))
 
     def down(self, secs: float):
-        """Refuse every request for ``secs`` (connection reset)."""
-        self.st.down_until = max(self.st.down_until, time.time() + secs)
+        """Refuse every request for ``secs`` (connection reset), the long
+        poll in flight included."""
+        with self.st.cv:
+            self.st.down_until = max(self.st.down_until, time.time() + secs)
+            self.st.cv.notify_all()
 
     def hold_updates(self, on: bool = True):
         with self.st.cv:
@@ -736,7 +750,7 @@ class StubBotAPI:
             self._record_response(entry, fault.status, resp, fault)
             return fault.status, resp, False
         if method == "getUpdates":
-            return self._get_updates(body, entry)
+            return self._get_updates(body, entry, handler)
         status, resp = self._apply(method, body, entry)
         if not (isinstance(resp, dict) and "ok" in resp):
             resp = {"ok": True, "result": resp}
@@ -796,7 +810,7 @@ class StubBotAPI:
         self._record_response(entry, 404, {"error": "not found"}, None)
         return 404, b'{"ok":false}', False
 
-    def _get_updates(self, body: dict, entry: dict) -> tuple[int, Any, bool]:
+    def _get_updates(self, body: dict, entry: dict, handler) -> tuple[int, Any, bool]:
         st = self.st
         offset = _int(body.get("offset")) or 0
         timeout = min(_int(body.get("timeout")) or 0, 30)
@@ -811,8 +825,19 @@ class StubBotAPI:
                                              "dropped": before - len(st.updates)})
                 st.confirmed_offset = max(st.confirmed_offset, offset)
             entry["poll"] = {"offset": offset, "timeout": timeout}
+            cut = ""
             while True:
+                if time.time() < st.down_until:
+                    # A network cut reaches the poll in flight too, not only
+                    # the requests made after it began.
+                    ups, cut = [], "down"
+                    break
                 ups = sorted(st.updates, key=lambda u: _int(u.get("update_id")))[:limit]
+                # A daemon that stopped while its long poll waited here (a
+                # restart) has closed its side: nothing may be taken for it.
+                if ups and _peer_gone(handler.connection):
+                    ups, cut = [], "client_gone"
+                    break
                 if ups and not st.hold_updates:
                     st.updates = [u for u in st.updates if _int(u.get("update_id")) > _int(ups[-1]["update_id"])]
                     break
@@ -821,6 +846,10 @@ class StubBotAPI:
                     ups = []
                     break
                 st.cv.wait(min(remaining, 1.0))
+        if cut:
+            entry["fault"] = cut
+            _reset(handler.connection)
+            return 0, None, True
         entry["resp"] = {"status": 200, "result": [_int(u.get("update_id")) for u in ups]}
         return 200, {"ok": True, "result": ups}, False
 
@@ -1019,6 +1048,17 @@ def _tg_desc(f: Fault) -> str:
     return f"Internal Server Error: injected {f.status}"
 
 
+def _peer_gone(sock) -> bool:
+    """Whether the other end closed the connection (a daemon that exited)."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
 def _reset(sock):
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -1043,4 +1083,5 @@ def _slim(body: Any) -> Any:
     return body
 
 
+import select  # noqa: E402  (used by _peer_gone)
 import socket  # noqa: E402  (used by _reset)

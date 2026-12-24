@@ -54,7 +54,9 @@ def _(ctx):
     ok = "before" in text and "print(1)" in text and "<pre" in text \
         and text.index("before") < text.index("<pre") < text.index("print(1)")
     v.check(ok, "fence.code_inside_block", f"sent: {text!r}", tag="I8")
-    v.equal([m["plain"] for m in b.live()], ["before\n\n```python\nprint(1)\n"], "fence.no_stray_fence_line",
+    # nothing added to what the model wrote: the prose, then the code, and no
+    # fence line of the surface's own (the renderer's block replaces the marker)
+    v.equal([m["plain"] for m in b.live()], ["before\n\nprint(1)\n"], "fence.no_stray_fence_line",
             f"chat shows {b.chat_text()}", tag="I8")
     b.html_ok()
     return b.finish()

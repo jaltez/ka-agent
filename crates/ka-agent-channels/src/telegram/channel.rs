@@ -1191,8 +1191,21 @@ impl TelegramChannel {
                     })
             })
         };
+        // A card whose approval is gone — it lapsed, or died with a
+        // previous process — is settled by the press made on it: the
+        // callback names the very message.
+        let lapsed = |toast: &str| {
+            let head = cb["message"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            CallbackReply::settle(toast, format!("[Expired] {head}"))
+        };
         let Some(full) = full else {
-            return CallbackReply::toast("expired");
+            return lapsed("expired");
         };
         let decision = if verdict == "y" {
             ApprovalDecision::Allow
@@ -1208,7 +1221,7 @@ impl TelegramChannel {
             }),
             Err(RtError::UnknownApproval(_)) => {
                 surface.settle_card(&full, ApprovalStatus::Expired);
-                CallbackReply::toast("expired")
+                lapsed("expired")
             }
             Err(e) => {
                 eprintln!("telegram: decide {full}: {e}");
