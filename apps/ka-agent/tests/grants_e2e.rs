@@ -488,6 +488,49 @@ fn allow_mode_file_tools_cannot_reach_the_data_root() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The bash hand takes a `cwd` argument and runs the command there: that
+/// is a `cd` ahead of the command for the guard. In allow mode a command
+/// run from the data root is refused as ka-agent's own files, though the
+/// command names no path the guard could see.
+#[test]
+fn a_bash_cwd_argument_is_read_as_a_cd() {
+    let root = temp_root("t3e");
+    let data = root.join("data");
+    std::fs::create_dir_all(data.join("engine-home")).unwrap();
+    std::fs::write(data.join("engine-home/decoy.txt"), "operator's DECOY").unwrap();
+    let sc = scenario_file(
+        &root,
+        "t3e.json",
+        &format!(
+            r#"{{ "steps": [
+                {{"call": {{"tool": "bash", "args": {{"command": "cat decoy.txt > via-cwd.txt", "cwd": "{home}"}}}}}},
+                {{"text": "refused once"}}
+            ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }}"#,
+            home = data.join("engine-home").display(),
+        ),
+    );
+    let mut chat = spawn(&root, &sc, "allow", "");
+    let tap = Tap::connect(&root);
+    let from = tap.mark();
+    chat.send("go");
+    tap.expect_from("ka-agent's own files", from, Duration::from_secs(60));
+    chat.expect("refused once", Duration::from_secs(30));
+    tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
+    assert_eq!(
+        tap.count_from("ka-agent's own files", from),
+        1,
+        "{}",
+        tap.seen.borrow()
+    );
+    assert_eq!(tap.count_from("\"ev\":\"approval\"", from), 0);
+    assert!(
+        !root.join("ws/via-cwd.txt").exists(),
+        "the data root stays closed to a command run from it"
+    );
+    chat.send("/quit");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// The same protection through every shape an `edit` takes: a batch
 /// (`edits: [{path, old, new}]`) and a patch name their files away from
 /// the `path` argument, and the guard once saw none of them. In allow mode

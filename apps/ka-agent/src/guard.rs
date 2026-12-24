@@ -36,6 +36,11 @@ fn protected(var: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// `s` as one shell word: single-quoted, a quote inside spelled `'\''`.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// A path as the tool spelled it, made absolute: `~/` against the home
 /// directory, anything else against `cwd`.
 fn spelled(raw: &str, cwd: &Path) -> Option<PathBuf> {
@@ -394,7 +399,17 @@ pub fn run() -> std::process::ExitCode {
     let g = grants_env();
     if tool == "bash" {
         let command = args["command"].as_str().unwrap_or("");
-        return bash_guard(command, &cwd, &g);
+        // The hand runs the command in `args.cwd` when the call names one:
+        // that is a `cd` ahead of it, read like any other — followed for
+        // every relative path, and refused by itself when it goes where
+        // the grants refuse.
+        let command = match args["cwd"].as_str().map(str::trim) {
+            Some(dir) if !dir.is_empty() && dir != "." => {
+                format!("cd {} && {command}", shell_quote(dir))
+            }
+            _ => command.to_string(),
+        };
+        return bash_guard(&command, &cwd, &g);
     }
     let targets = targets(tool, &args, &cwd);
     if targets.is_empty() {
@@ -463,6 +478,12 @@ mod tests {
             .collect::<Vec<_>>();
         let _ = std::fs::remove_dir_all(&home);
         hits
+    }
+
+    #[test]
+    fn a_cwd_argument_is_quoted_as_the_word_it_is() {
+        assert_eq!(shell_quote("/ws/a b"), "'/ws/a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
     #[test]
