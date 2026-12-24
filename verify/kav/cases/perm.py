@@ -182,8 +182,12 @@ def _(ctx):
     b.quiet()
     before = (b.sandbox.ws / "ran.txt").stat().st_mtime_ns
     toast = b.press(card, "y", cq="cq-replay")
-    v.check(toast is not None and toast["body"].get("text") == "expired", "replay.toast_expired", f"{toast and toast['body']}", tag="I5")
+    # the card was approved: a second press says so and leaves the card as
+    # the decision settled it (never relabelled [Expired])
+    v.check(toast is not None and toast["body"].get("text") == "already approved", "replay.toast_already_approved", f"{toast and toast['body']}", tag="I5")
     b.quiet(1.0)
+    settled = next(m for m in b.stub.messages(ADMIN_UID) if m["message_id"] == card["resp"]["body"]["result"]["message_id"])
+    v.check(settled["plain"].startswith("[Approved]"), "replay.card_still_approved", settled["plain"][:60], tag="I5")
     v.equal((b.sandbox.ws / "ran.txt").stat().st_mtime_ns, before, "replay.no_second_execution", tag="I9")
     v.equal(len(b.db("SELECT 1 FROM audit WHERE action='approval.decide' AND detail='Allow'")), 1, "replay.one_allow_audit", tag="I5")
     return b.finish()
@@ -705,8 +709,10 @@ def _(ctx):
         b.press(card, "n")
         b.wait_final(contains="after the call")
         b.quiet(2.0)
-        sends = [(e["method"], (e["body"].get("text") or "")[:48]) for e in b.calls() if e["seq"] > card["seq"]
-                 and e["method"] in ("sendMessage", "editMessageText", "deleteMessage")]
+        # The deny's edit and the turn's own answer are sent from two tasks:
+        # their order is not fixed, the same pair every time is what is.
+        sends = sorted((e["method"], (e["body"].get("text") or "")[:48]) for e in b.calls() if e["seq"] > card["seq"]
+                       and e["method"] in ("sendMessage", "editMessageText", "deleteMessage"))
         m = next(m for m in b.stub.messages(ADMIN_UID) if m["message_id"] == mid)
         runs.append({"sends": sends, "settled": m["plain"].startswith("[Denied]"),
                      "keyboard": bool((m.get("reply_markup") or {}).get("inline_keyboard"))})
