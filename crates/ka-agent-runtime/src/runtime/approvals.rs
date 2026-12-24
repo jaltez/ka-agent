@@ -620,7 +620,8 @@ impl Runtime {
                                 self.sh
                                     .store
                                     .get_approval(id)
-                                    .map_or(false, |row| row.status != ApprovalStatus::Pending)
+                                    .ok()
+                                    .is_some_and(|row| row.status != ApprovalStatus::Pending)
                             })
                             .cloned()
                             .collect()

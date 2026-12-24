@@ -344,9 +344,6 @@ mod tests {
             balance_fences("use ``` to fence, then ``` again", false),
             ("use ``` to fence, then ``` again".into(), false)
         );
-        assert_eq!(
-            balance_fences("a `code` span\n```rust\nfn a(){}\n```", false).1,
-            false
-        );
+        assert!(!balance_fences("a `code` span\n```rust\nfn a(){}\n```", false).1);
     }
 }

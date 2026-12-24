@@ -334,7 +334,7 @@ mod tests {
     fn undelivered_chunks_are_scoped_to_their_channel_and_their_chat() {
         let store = Store::open_in_memory().unwrap();
         let dir = std::path::PathBuf::from("/tmp/x");
-        let mut session = || {
+        let session = || {
             let s = ka_agent_core::Session::new(dir.clone());
             store.insert_session(&s).unwrap();
             s
