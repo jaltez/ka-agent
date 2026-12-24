@@ -400,6 +400,12 @@ pub(crate) enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Verify the audit log's hash chain.
+    #[command(hide = true)]
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
     /// Export instance data to a directory.
     #[command(hide = true)]
     Export {
@@ -413,6 +419,13 @@ pub(crate) enum Command {
         #[arg(long)]
         confirm: bool,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum AuditAction {
+    /// Recompute the chain: exit 0 when every record links to the one
+    /// before it, exit 1 naming the first that does not.
+    Verify,
 }
 
 #[derive(clap::Subcommand)]
@@ -1094,5 +1107,5 @@ pub(crate) enum SkillsAction {
 const ADVANCED_HELP: &str = "\
 More commands: notify hooks persona usage memory watch mcp import logs briefing
                run restart pair models key secret identity grant plugin
-               skills backup restore transcript export purge completions desktop
+               skills backup restore transcript export purge audit completions desktop
                — `ka-agent <command> --help`";

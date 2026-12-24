@@ -427,6 +427,10 @@ async fn reader_task(
     mut ready: Option<oneshot::Sender<()>>,
 ) {
     let mut engine_closed_seen = false;
+    // The attach's Bootstrap went out already. A strand file announced
+    // after that materialized during the attach (its first append): the
+    // runtime binds it, so it is news.
+    let mut bootstrapped = false;
     while let Ok(Some(line)) = lines.next_line().await {
         // Lenient decode: unknown event types are skipped, never fatal
         // (ka gap G7 — closed enums, no version field).
@@ -440,19 +444,38 @@ async fn reader_task(
                 }
             }
             WorkerEvent::Strand { id, path } => {
-                if let (Ok(mut id_slot), Ok(mut path_slot)) =
-                    (state.strand_id.lock(), state.strand_path.lock())
+                let materialized = {
+                    let (Ok(mut id_slot), Ok(mut path_slot)) =
+                        (state.strand_id.lock(), state.strand_path.lock())
+                    else {
+                        continue;
+                    };
+                    *id_slot = Some(id.clone());
+                    let was_none = path_slot.is_none();
+                    *path_slot = path.clone();
+                    bootstrapped && was_none
+                };
+                if materialized
+                    && let Some(strand_path) = path
+                    && tx
+                        .send(PortEvent::Strand {
+                            strand_id: id,
+                            strand_path,
+                        })
+                        .await
+                        .is_err()
                 {
-                    *id_slot = Some(id);
-                    *path_slot = path;
+                    break; // consumer gone
                 }
             }
             WorkerEvent::Ka { event } => {
                 let (strand_id, strand_path) = state.snapshot_strand();
                 if let Some(pe) = map_ka_event(event, strand_id.as_deref(), strand_path.as_deref())
-                    && tx.send(pe).await.is_err()
                 {
-                    break; // consumer gone
+                    bootstrapped |= matches!(pe, PortEvent::Bootstrap { .. });
+                    if tx.send(pe).await.is_err() {
+                        break; // consumer gone
+                    }
                 }
             }
             WorkerEvent::EngineClosed { .. } => {

@@ -934,3 +934,79 @@ async fn update_command_busy_gate_and_error_surface() {
     daemon.sigterm_wait(Duration::from_secs(10));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `ka-agent pair telegram` with the daemon running: the CLI issues the
+/// code and returns — it never claims a pairing (the admin identity linked
+/// earlier says nothing about this code); the running daemon redeems the
+/// code when the phone sends it, and greets it from the bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_cli_issues_the_code_and_the_daemon_redeems_it() {
+    let root = temp_root("pair");
+    let (fake, base) = FakeBotServer::spawn();
+    let cfg = write_config(&root, &base);
+    let sc = scenario_file(
+        &root,
+        "pair.json",
+        r#"{ "steps": [ {"end_turn": "x"} ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }"#,
+    );
+    let data = root.join("data");
+    let ka = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ka-agent"));
+        cmd.args(args)
+            .env("KA_AGENT_DATA_DIR", &data)
+            .env("KA_AGENT_SECRET_TELEGRAM_BOT_TOKEN", "tok-pair-e2e")
+            .env_remove("KA_MODEL");
+        cmd
+    };
+    let link = ka(&["identity", "link", "telegram", "42"])
+        .output()
+        .unwrap();
+    assert!(link.status.success());
+
+    let daemon = spawn_daemon(&cfg, &data, Some(&sc));
+    wait_polling(&fake);
+    // The poller starts before the admin socket listens; `pair` asks the
+    // daemon over it, so wait for the socket (or it would pair alone).
+    let sock = data.join("admin.sock");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sock.exists(), "admin socket never appeared");
+    let out = ka(&["pair", "telegram", "--config", cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let said = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    let code = stdout
+        .split("/pair ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the CLI prints the code");
+    assert_eq!(code.len(), 9, "XXXX-XXXX: {said}");
+    assert!(!said.contains("✓ paired"), "{said}");
+    assert!(
+        said.contains("the running daemon redeems it"),
+        "the CLI says who redeems: {said}"
+    );
+    let listed = ka(&["identity", "list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(!listed.contains("telegram:43"), "{listed}");
+
+    fake.push_text_message(1, 43, 43, &format!("/pair {code}"));
+    let welcome = fake
+        .await_capture(
+            |c| c.method == "sendMessage" && c.body["chat_id"].as_i64() == Some(43),
+            Duration::from_secs(30),
+        )
+        .filter(|c| send_message_text(c).is_some_and(|t| t.contains("Paired")))
+        .expect("the daemon redeems the code and greets the phone");
+    assert_eq!(welcome.body["chat_id"].as_i64(), Some(43));
+    let listed = ka(&["identity", "list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.contains("telegram:43"), "{listed}");
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}

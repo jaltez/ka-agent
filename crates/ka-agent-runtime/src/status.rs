@@ -62,6 +62,11 @@ pub struct StatusReport {
     /// kept one; private conversations never do.
     #[serde(default)]
     pub last_recap: Option<LastRecap>,
+    /// The audit log's hash chain as the store last verified it (in full
+    /// when first asked, then record by record as they are appended).
+    /// `None` without a store; rendered only when broken.
+    #[serde(default)]
+    pub audit_chain: Option<ka_agent_core::audit::AuditChain>,
 }
 
 /// One channel's poll health (`status` renders failing channels).
@@ -286,6 +291,11 @@ impl StatusReport {
         if let Some(version) = &self.update_available {
             out.push_str(&format!("\nupdate available: {version} — /update"));
         }
+        if let Some(ka_agent_core::audit::AuditChain::Broken { seq, why }) = &self.audit_chain {
+            out.push_str(&format!(
+                "\n⚠ audit chain broken at record {seq}: {why} — run `ka-agent audit verify`"
+            ));
+        }
         if let Some(recap) = &self.last_recap {
             let at = jiff::Timestamp::from_millisecond(recap.at_ms)
                 .map(|t| t.to_zoned(now.time_zone().clone()))
@@ -360,7 +370,26 @@ mod tests {
             channels: Vec::new(),
             throttled_since_ms: None,
             last_recap: None,
+            audit_chain: None,
         }
+    }
+
+    #[test]
+    fn a_broken_audit_chain_shows_and_an_intact_one_stays_quiet() {
+        let mut r = report();
+        r.audit_chain = Some(ka_agent_core::audit::AuditChain::Intact { records: 7 });
+        assert_eq!(r.render(&now()).lines().count(), 5);
+        r.audit_chain = Some(ka_agent_core::audit::AuditChain::Broken {
+            seq: 4,
+            why: "hash mismatch".into(),
+        });
+        let text = r.render(&now());
+        assert!(
+            text.contains(
+                "⚠ audit chain broken at record 4: hash mismatch — run `ka-agent audit verify`"
+            ),
+            "{text}"
+        );
     }
 
     fn now() -> jiff::Zoned {

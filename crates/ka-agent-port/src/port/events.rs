@@ -18,6 +18,16 @@ pub enum PortEvent {
         /// Messages in the replay.
         replay_messages: usize,
     },
+    /// The strand's file landed on disk after the attach: a fresh strand
+    /// is written on its first append, so the `Bootstrap` knew its id
+    /// but not its file. The runtime binds the session to it (the next
+    /// open resumes by path; `ka-agent transcript` exports it).
+    Strand {
+        /// Strand id.
+        strand_id: String,
+        /// The strand file, now on disk.
+        strand_path: String,
+    },
     /// A turn began.
     TurnStarted,
     /// Visible assistant text delta.

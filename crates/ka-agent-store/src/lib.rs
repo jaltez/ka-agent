@@ -237,6 +237,9 @@ pub struct IntentRow {
 /// The SQLite-backed store. Not `Clone`; share via `Arc<Store>`.
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The audit chain as last verified (see `audit.rs`): `None` until
+    /// the first ask, then kept in step by every append.
+    audit_chain: Mutex<Option<audit::Verified>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -272,6 +275,7 @@ impl Store {
         conn.pragma_update(None, "secure_delete", "ON")?;
         let store = Self {
             conn: Mutex::new(conn),
+            audit_chain: Mutex::new(None),
         };
         store.migrate()?;
         Ok(store)

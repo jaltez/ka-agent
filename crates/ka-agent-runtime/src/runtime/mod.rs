@@ -885,6 +885,7 @@ impl Runtime {
             next_task,
             timezone: tz.iana_name().unwrap_or("UTC").to_string(),
             capabilities: crate::status::Capabilities::from_config(&cfg),
+            audit_chain: self.sh.store.audit_chain().ok(),
             memory: self
                 .memory_report_for(who)
                 .ok()

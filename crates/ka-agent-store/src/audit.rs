@@ -2,6 +2,7 @@
 //! Split from lib.rs (moves only).
 
 use super::*;
+use ka_agent_core::audit::AuditChain;
 use sha2::{Digest, Sha256};
 
 /// Canonical audit serialization target. Field order below IS the canonical
@@ -32,6 +33,10 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// The chain as last verified, with the hash of its last record (empty
+/// for a broken chain or an empty log): what the next append must link to.
+pub(crate) type Verified = (AuditChain, String);
 
 impl Store {
     /// Append one audit record to the hash chain.
@@ -89,15 +94,78 @@ impl Store {
                 record.username
             ],
         )?;
-        record.hash = hash;
+        record.hash = hash.clone();
         tx.commit()?;
+        // The chain grew by one record: the verified state follows it
+        // when it links to the head, and records the break when it does
+        // not (a row was removed or inserted outside this store).
+        if let Some((state, head)) = self.verified_slot().as_mut()
+            && let AuditChain::Intact { records } = state
+        {
+            if *head == prev_hash {
+                *records += 1;
+                *head = hash;
+            } else {
+                *state = AuditChain::Broken {
+                    seq,
+                    why: "prev_hash does not link to the previous record".into(),
+                };
+                *head = String::new();
+            }
+        }
         Ok(())
+    }
+
+    /// The chain as this store last verified it (what `/status` shows):
+    /// in full the first time it is asked and after every explicit
+    /// [`verify`](Self::verify_audit_chain), then record by record as
+    /// they are appended.
+    pub fn audit_chain(&self) -> Result<AuditChain> {
+        let conn = self.lock();
+        if let Some((state, _)) = self.verified() {
+            return Ok(state);
+        }
+        match self.verify_locked(&conn) {
+            Ok(_) | Err(StoreError::BrokenAuditChain { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(self
+            .verified()
+            .map(|(state, _)| state)
+            .unwrap_or(AuditChain::Intact { records: 0 }))
     }
 
     /// Recompute every audit row's hash chain; returns the verified record
     /// count or [`StoreError::BrokenAuditChain`] at the first mismatch.
+    /// The outcome is kept as the verified state from then on.
     pub fn verify_audit_chain(&self) -> Result<usize> {
         let conn = self.lock();
+        self.verify_locked(&conn)
+    }
+
+    /// The scan, under the connection lock. Its outcome replaces the
+    /// verified state (an I/O error says nothing about the chain: nothing
+    /// is kept).
+    fn verify_locked(&self, conn: &Connection) -> Result<usize> {
+        let outcome = Self::scan_chain(conn);
+        let verified = match &outcome {
+            Ok((count, head)) => Some((AuditChain::Intact { records: *count }, head.clone())),
+            Err(StoreError::BrokenAuditChain { seq, why }) => Some((
+                AuditChain::Broken {
+                    seq: *seq,
+                    why: (*why).to_string(),
+                },
+                String::new(),
+            )),
+            Err(_) => None,
+        };
+        if let Some(verified) = verified {
+            *self.verified_slot() = Some(verified);
+        }
+        outcome.map(|(count, _)| count)
+    }
+
+    fn scan_chain(conn: &Connection) -> Result<(usize, String)> {
         let mut stmt = conn.prepare(
             "SELECT seq, at_ms, actor, action, subject, detail, prev_hash, hash
              FROM audit ORDER BY seq",
@@ -139,10 +207,19 @@ impl Store {
                     why: "hash mismatch",
                 });
             }
-            expected_prev = hash;
+            expected_prev.clone_from(&hash);
             count += 1;
         }
-        Ok(count)
+        Ok((count, expected_prev))
+    }
+
+    /// The verified state as last kept.
+    fn verified(&self) -> Option<Verified> {
+        self.verified_slot().clone()
+    }
+
+    fn verified_slot(&self) -> parking_lot::MutexGuard<'_, Option<Verified>> {
+        self.audit_chain.lock()
     }
 
     /// The most recent audit records, newest first (web audit view).
@@ -190,6 +267,17 @@ mod tests {
             assert_eq!(r.hash.len(), 64);
         }
         assert_eq!(store.verify_audit_chain().unwrap(), 3);
+        // The state shows the last verification, and follows each append.
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Intact { records: 3 }
+        );
+        let mut r4 = AuditRecord::new("operator", "test.event", "s4", None);
+        store.append_audit(&mut r4).unwrap();
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Intact { records: 4 }
+        );
 
         {
             let conn = store.lock();
@@ -200,6 +288,56 @@ mod tests {
         assert!(
             matches!(err, StoreError::BrokenAuditChain { seq: 2, .. }),
             "{err}"
+        );
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Broken {
+                seq: 2,
+                why: "hash mismatch".into()
+            }
+        );
+    }
+
+    /// A row removed outside the store shows at the next append: its
+    /// `prev_hash` is not the verified head.
+    #[test]
+    fn audit_chain_sees_an_outside_removal_at_the_next_append() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..3 {
+            let mut r = AuditRecord::new("operator", "test.event", &format!("s{i}"), None);
+            store.append_audit(&mut r).unwrap();
+        }
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Intact { records: 3 }
+        );
+        {
+            let conn = store.lock();
+            conn.execute("DELETE FROM audit WHERE seq = 3", []).unwrap();
+        }
+        // Nothing verified since: the state is what it was.
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Intact { records: 3 }
+        );
+        let mut r4 = AuditRecord::new("operator", "test.event", "s4", None);
+        store.append_audit(&mut r4).unwrap();
+        assert_eq!(r4.seq, 3, "the seq of the removed row is reused");
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Broken {
+                seq: 3,
+                why: "prev_hash does not link to the previous record".into()
+            }
+        );
+        // The removal itself left no trace in the chain: the new record
+        // links to the one before the removed row, so a full verify sees
+        // a linked chain again — which is why the check at append time
+        // matters. The state is the latest verification's outcome.
+        assert_eq!(store.verify_audit_chain().unwrap(), 3);
+        assert_eq!(
+            store.audit_chain().unwrap(),
+            AuditChain::Intact { records: 3 }
         );
     }
 }

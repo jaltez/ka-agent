@@ -135,6 +135,12 @@ async fn worker_main(run: WorkerRun) -> Result<(), String> {
     let mut saw_session_info = false;
     let mut last_was_idle = false;
     let mut turn_live = false; // a prompt cycle is (potentially) running
+    // The strand id from `session_info`, and whether its file was
+    // announced: a fresh strand materializes on its first append, after
+    // `session_info`, so the path is resolved again at the `Idle` that
+    // follows and announced then (a resumed strand's file exists at once).
+    let mut strand_id: Option<String> = None;
+    let mut strand_file_announced = false;
 
     loop {
         tokio::select! {
@@ -226,18 +232,38 @@ async fn worker_main(run: WorkerRun) -> Result<(), String> {
                 match ev {
                     Event::SessionInfo { id } => {
                         saw_session_info = true;
-                        out.emit_ka(Event::SessionInfo { id: id.clone() }).await;
                         let path = engine
                             .as_ref()
                             .map(|e| e.workspace.clone())
                             .and_then(|ws| strand_path(&ws, &id));
-                        out.emit(WorkerEvent::Strand { id, path }).await;
+                        strand_file_announced = path.is_some();
+                        out.emit_ka(Event::SessionInfo { id: id.clone() }).await;
+                        out.emit(WorkerEvent::Strand { id: id.clone(), path }).await;
+                        strand_id = Some(id);
                     }
                     other => {
                         let is_replay = matches!(other, Event::Replay { .. });
+                        let went_idle = last_was_idle;
                         out.emit_ka(other).await;
                         if is_replay {
                             reassert_policy(&mut engine, engine_cmds.as_ref()).await;
+                        }
+                        // The turn's records are on the strand by the time
+                        // the engine is idle: a fresh strand's file exists
+                        // now — say where.
+                        if went_idle
+                            && !strand_file_announced
+                            && let Some((id, ws)) = strand_id
+                                .as_deref()
+                                .zip(engine.as_ref().map(|e| &e.workspace))
+                            && let Some(path) = strand_path(ws, id)
+                        {
+                            strand_file_announced = true;
+                            out.emit(WorkerEvent::Strand {
+                                id: id.to_string(),
+                                path: Some(path),
+                            })
+                            .await;
                         }
                     }
                 }
@@ -256,7 +282,7 @@ async fn send_cmd(tx: &Sender<Command>, cmd: Command) {
 /// Resolve the strand file path for an id inside the worker's own
 /// `KA_DATA_DIR` (the port pins it before spawn). `None` while the file
 /// does not exist on disk yet — a fresh strand materializes only on its
-/// first append.
+/// first append, so it is asked for again at each `Idle` until it exists.
 fn strand_path(workspace: &Path, id: &str) -> Option<String> {
     match ka_strand::resolve_id(workspace, id) {
         Ok(ka_strand::IdMatch::Unique(summary)) => {

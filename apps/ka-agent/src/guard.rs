@@ -100,28 +100,12 @@ fn grants_env() -> Grants {
     }
 }
 
-/// Bash self-protection beyond the file-level list. In every mode the
-/// enumerated own files (config, store, secrets, …) are denied; when
-/// `hard` (allow mode or `grants.full`) no operator gate remains for
-/// bash, so the whole data root and the binary are protected too — the
-/// workspace (the hook's `cwd`) and the attachments dir stay writable. A
-/// glob is matched against the lists as what it may expand to.
-fn bash_protects(
-    resolved: &Path,
-    pattern: Option<&Path>,
-    cwd: &Path,
-    hard: bool,
-) -> Option<String> {
-    if let Some(hit) = lands(resolved, pattern, &protected("KA_AGENT_GUARD_WRITE")) {
-        return Some(format!(
-            "protected: ka-agent's own files ({} is inside {})",
-            resolved.display(),
-            hit.display()
-        ));
-    }
-    if !hard {
-        return None;
-    }
+/// The whole data root and the binary, for when no operator gate remains
+/// (`hard`: allow mode or `grants.full`) — then a tool that never asks
+/// is all that stands between the model and the store, the memory, every
+/// conversation. The workspace (the hook's `cwd`) and the attachments dir
+/// stay open. A glob is matched as what it may expand to.
+fn hard_protects(resolved: &Path, pattern: Option<&Path>, cwd: &Path) -> Option<String> {
     let root = std::env::var_os("KA_AGENT_DATA_DIR").map(PathBuf::from)?;
     let hit = lands(resolved, pattern, std::slice::from_ref(&root))?;
     let r = resolve(resolved);
@@ -142,6 +126,29 @@ fn bash_protects(
         r.display(),
         hit.display()
     ))
+}
+
+/// Bash self-protection beyond the file-level list. In every mode the
+/// enumerated own files (config, store, secrets, …) are denied; when
+/// `hard` (allow mode or `grants.full`) no operator gate remains for
+/// bash, so the whole data root and the binary are protected too — the
+/// workspace (the hook's `cwd`) and the attachments dir stay writable. A
+/// glob is matched against the lists as what it may expand to.
+fn bash_protects(
+    resolved: &Path,
+    pattern: Option<&Path>,
+    cwd: &Path,
+    hard: bool,
+) -> Option<String> {
+    if let Some(hit) = lands(resolved, pattern, &protected("KA_AGENT_GUARD_WRITE")) {
+        return Some(format!(
+            "protected: ka-agent's own files ({} is inside {})",
+            resolved.display(),
+            hit.display()
+        ));
+    }
+    hard.then(|| hard_protects(resolved, pattern, cwd))
+        .flatten()
 }
 
 /// Strip one level of quotes when they wrap the whole word.
@@ -383,6 +390,15 @@ pub fn run() -> std::process::ExitCode {
             resolved.display(),
             hit.display()
         );
+        return std::process::ExitCode::from(2);
+    }
+    // Self-protection holds whatever the grants, and reads never ask: in
+    // allow mode (or `grants.full`) no gate stands before the data root,
+    // so the whole root is protected, exactly like for bash.
+    if g.hard
+        && let Some(reason) = hard_protects(&resolved, None, &cwd)
+    {
+        eprintln!("{reason}");
         return std::process::ExitCode::from(2);
     }
     if !g.full

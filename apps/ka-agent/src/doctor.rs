@@ -789,6 +789,16 @@ pub fn doctor(
         let identities = store.list_identities().unwrap_or_default();
         let ids = identities.len();
         rep.ok(format!("identities {ids} linked"));
+        // The audit log is evidence only while every record links to the
+        // one before it: a rewritten or removed row breaks it.
+        match store.verify_audit_chain() {
+            Ok(records) => rep.ok(format!("audit chain intact ({records} records)")),
+            Err(ka_agent_store::StoreError::BrokenAuditChain { seq, why }) => rep.fail(format!(
+                "audit chain broken at record {seq}: {why} — a row was rewritten, removed or \
+                 inserted outside ka-agent; run `ka-agent audit verify`"
+            )),
+            Err(e) => rep.fail(format!("audit chain: {e}")),
+        }
         // A role removed from the config leaves its identities running
         // fail-closed (read-only); say so instead of letting them wonder.
         for id in &identities {

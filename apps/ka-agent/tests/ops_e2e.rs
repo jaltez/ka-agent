@@ -77,6 +77,65 @@ fn doctor_reports_pin_contract_state_and_backup() {
         .unwrap();
     assert!(out.status.success());
 
+    // The audit row that wrote is a linked chain: doctor and `audit
+    // verify` both say so.
+    let out = ka(&data).arg("audit").arg("verify").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("audit chain intact: 1 records"), "{said}");
+    let out = ka(&data)
+        .arg("doctor")
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let doc = String::from_utf8_lossy(&out.stdout);
+    assert!(doc.contains("audit chain intact (1 records)"), "{doc}");
+
+    // A rewritten row breaks it: both name the record and fail.
+    let conn = rusqlite::Connection::open(data.join("state.db")).unwrap();
+    let detail: Option<String> = conn
+        .query_row("SELECT detail FROM audit WHERE seq = 1", [], |r| r.get(0))
+        .unwrap();
+    conn.execute("UPDATE audit SET detail = 'mallory' WHERE seq = 1", [])
+        .unwrap();
+    drop(conn);
+    let out = ka(&data).arg("audit").arg("verify").output().unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("audit chain broken at record 1: hash mismatch"),
+        "{said}"
+    );
+    let out = ka(&data)
+        .arg("doctor")
+        .arg("--config")
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        said.contains("audit chain broken at record 1: hash mismatch — "),
+        "{said}"
+    );
+    // Put the record back: the chain is whole again.
+    let conn = rusqlite::Connection::open(data.join("state.db")).unwrap();
+    conn.execute("UPDATE audit SET detail = ?1 WHERE seq = 1", [&detail])
+        .unwrap();
+    drop(conn);
+    let out = ka(&data).arg("audit").arg("verify").output().unwrap();
+    assert!(out.status.success());
+
     // No backup yet → the honest line.
     let out = ka(&data)
         .arg("doctor")
@@ -260,6 +319,32 @@ fn drive_instance(root: &Path, marker: &str) {
     }
     let _ = writeln!(stdin, "/quit");
     let _ = child.wait();
+}
+
+/// A session's strand file lands with its first turn: the session row
+/// learns its path then, so `ka-agent transcript` renders it — not the
+/// refusal "no strand file yet".
+#[test]
+fn transcript_renders_after_the_first_turn() {
+    let root = temp_root("transcript");
+    drive_instance(&root, "transcript marker alpha");
+    let out_path = root.join("transcript.html");
+    let out = ka(&root.join("data"))
+        .args(["transcript", "-o", out_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "transcript: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let html = std::fs::read_to_string(&out_path).unwrap();
+    assert!(
+        html.contains("forty-two"),
+        "the answer is in the page: {html}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
