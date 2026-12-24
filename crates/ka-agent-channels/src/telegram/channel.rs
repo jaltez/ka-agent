@@ -1191,10 +1191,12 @@ impl TelegramChannel {
                     })
             })
         };
-        // A card whose approval is gone — it lapsed, or died with a
-        // previous process — is settled by the press made on it: the
-        // callback names the very message.
-        let lapsed = |toast: &str| {
+        // A press on a card whose approval is no longer pending is answered
+        // by what became of it: a card that was decided is left as its
+        // decision settled it (a second tap on Allow), one whose approval
+        // lapsed, was cancelled, or died with a previous process is
+        // settled by the press itself — the callback names the very message.
+        let what_became = |status: ApprovalStatus| {
             let head = cb["message"]["text"]
                 .as_str()
                 .unwrap_or("")
@@ -1202,10 +1204,21 @@ impl TelegramChannel {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            CallbackReply::settle(toast, format!("[Expired] {head}"))
+            match status {
+                ApprovalStatus::Approved => CallbackReply::toast("already approved"),
+                ApprovalStatus::Denied => CallbackReply::toast("already denied"),
+                ApprovalStatus::Expired | ApprovalStatus::Pending => {
+                    CallbackReply::settle("expired", format!("[Expired] {head}"))
+                }
+                other => CallbackReply::settle("expired", format!("[{other:?}] {head}")),
+            }
         };
         let Some(full) = full else {
-            return lapsed("expired");
+            let ended = self
+                .runtime
+                .approval_ending_with(&who, short)
+                .map_or(ApprovalStatus::Expired, |a| a.status);
+            return what_became(ended);
         };
         let decision = if verdict == "y" {
             ApprovalDecision::Allow
@@ -1220,8 +1233,12 @@ impl TelegramChannel {
                 "✖ denied"
             }),
             Err(RtError::UnknownApproval(_)) => {
-                surface.settle_card(&full, ApprovalStatus::Expired);
-                lapsed("expired")
+                // Decided from elsewhere while the press was on its way.
+                let ended = self
+                    .runtime
+                    .approval_status(&full)
+                    .unwrap_or(ApprovalStatus::Expired);
+                what_became(ended)
             }
             Err(e) => {
                 eprintln!("telegram: decide {full}: {e}");

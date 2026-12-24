@@ -166,7 +166,13 @@ fn now_ms() -> i64 {
 /// to what the model wrote. Returns the text to send and whether a block
 /// is open after it.
 pub(crate) fn balance_fences(text: &str, open: bool) -> (String, bool) {
-    let left_open = (text.matches("```").count() % 2 == 1) != open;
+    // Fence lines, as the renderer reads them: a ``` in running text is
+    // no fence.
+    let fences = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    let left_open = (fences % 2 == 1) != open;
     let sent = match open {
         true => format!("```\n{text}"),
         false => text.to_string(),
@@ -302,8 +308,14 @@ mod tests {
         // after a closed chunk: the text as it is, nothing left open
         assert_eq!(balance_fences("plain", false), ("plain".into(), false));
         assert_eq!(
+            balance_fences("```a\nb\n```\ntail", false),
+            ("```a\nb\n```\ntail".into(), false)
+        );
+        // a fence line opens, and only a line of backticks closes: the
+        // renderer takes this block to the end, so the next chunk continues it
+        assert_eq!(
             balance_fences("```a\nb``` tail", false),
-            ("```a\nb``` tail".into(), false)
+            ("```a\nb``` tail".into(), true)
         );
         // a block opened here and not closed: the text as it is (the
         // renderer closes it), and remembered for the next chunk
@@ -312,15 +324,29 @@ mod tests {
             ("```rust\nfn main() {}".into(), true)
         );
         // the chunk before left a block open: this one opens it again, and
-        // its own closing fence closes it
+        // its own closing fence line closes it
+        assert_eq!(
+            balance_fences("still in the block\n```", true),
+            ("```\nstill in the block\n```".into(), false)
+        );
+        // a ``` that ends a line of text closes nothing: the block stays open
         assert_eq!(
             balance_fences("still in the block```", true),
-            ("```\nstill in the block```".into(), false)
+            ("```\nstill in the block```".into(), true)
         );
         // nothing added to a chunk that keeps the block open
         assert_eq!(
             balance_fences("more code", true),
             ("```\nmore code".into(), true)
+        );
+        // a ``` in running text is no fence
+        assert_eq!(
+            balance_fences("use ``` to fence, then ``` again", false),
+            ("use ``` to fence, then ``` again".into(), false)
+        );
+        assert_eq!(
+            balance_fences("a `code` span\n```rust\nfn a(){}\n```", false).1,
+            false
         );
     }
 }

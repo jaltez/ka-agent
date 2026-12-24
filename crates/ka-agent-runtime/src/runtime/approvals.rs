@@ -111,6 +111,27 @@ impl Runtime {
         Ok(())
     }
 
+    /// How the approval a card's button names ended: a card carries the
+    /// last twelve characters of its approval's id, and a press can
+    /// outlive the decision. `None` when no approval of `who`'s ends so.
+    pub fn approval_ending_with(&self, who: &Principal, suffix: &str) -> Option<Approval> {
+        self.sh
+            .store
+            .approvals_ending_with(&who.username, suffix, 1)
+            .ok()?
+            .into_iter()
+            .next()
+    }
+
+    /// An approval's status, when its row exists.
+    pub fn approval_status(&self, id: &str) -> Option<ApprovalStatus> {
+        self.sh
+            .store
+            .get_approval(&ApprovalId(id.to_string()))
+            .ok()
+            .map(|a| a.status)
+    }
+
     /// Decide a pending approval: answer the engine ask and audit (SEED
     /// §5.5: single-use).
     pub async fn decide(

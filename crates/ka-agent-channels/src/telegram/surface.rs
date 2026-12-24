@@ -20,6 +20,7 @@ use ka_agent_runtime::surface::Surface;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Notify;
 
 use crate::voice;
 // ---------------------------------------------------------------------------
@@ -101,6 +102,11 @@ pub(super) struct SurfaceInner {
     /// splits an answer at paragraph boundaries, which can fall inside
     /// one): their next chunk starts inside it and opens it again.
     open_fences: Mutex<HashSet<String>>,
+    /// The turns whose final chunks are going out: the next chunk's index.
+    /// Every chunk is sent from its own task and tasks race; a chunk waits
+    /// for the ones before it, so an answer arrives in its order.
+    next_chunk: Mutex<HashMap<String, u32>>,
+    chunk_gone: Notify,
     /// A reply could not be spoken this run and the Notice went out: the
     /// next failures are silent until a reply is spoken again.
     voice_noted: AtomicBool,
@@ -291,7 +297,38 @@ impl SurfaceInner {
             voice_out: AtomicBool::new(false),
             voice_held: Mutex::new(HashMap::new()),
             open_fences: Mutex::new(HashSet::new()),
+            next_chunk: Mutex::new(HashMap::new()),
+            chunk_gone: Notify::new(),
             voice_noted: AtomicBool::new(false),
+        }
+    }
+
+    /// Run `send` for final chunk `index` of `turn` once the chunks before
+    /// it have gone out, and let the next one go. The runtime numbers an
+    /// answer's chunks from 1.
+    async fn in_chunk_order(&self, turn: &str, index: u32, send: impl Future<Output = ()>) {
+        loop {
+            let gone = self.chunk_gone.notified();
+            tokio::pin!(gone);
+            gone.as_mut().enable();
+            let mine = {
+                let mut next = self.next_chunk.lock().unwrap_or_else(|e| e.into_inner());
+                *next.entry(turn.to_string()).or_insert(1) == index
+            };
+            if mine {
+                send.await;
+                if let Some(next) = self
+                    .next_chunk
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(turn)
+                {
+                    *next = index + 1;
+                }
+                self.chunk_gone.notify_waiters();
+                return;
+            }
+            gone.await;
         }
     }
 
@@ -600,42 +637,51 @@ impl SurfaceInner {
             // No chat known: the hold's own task still owns the entry.
             None
         };
+        let gate = turn.clone();
         tokio::spawn(async move {
-            // From here to the API's answer the row says undelivered —
-            // through the voice hold too: the next start's drain delivers
-            // whatever a crash leaves in flight.
-            let row = ChunkRow::new(inner.store.as_deref(), &turn, index.saturating_sub(1));
-            row.in_flight();
-            if voicing {
-                if voice::opens_answer(index) {
-                    tokio::time::sleep(voice::CHUNK_HOLD).await;
-                    // A later chunk took it: that chunk's task sends it.
-                    let alone = inner
-                        .voice_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&turn)
-                        .is_some();
-                    if !alone {
-                        return;
+            // The chunks of one answer go out in their order, whatever
+            // order their tasks run in.
+            let body = Arc::clone(&inner);
+            inner
+                .in_chunk_order(&gate, index, async move {
+                    // From here to the API's answer the row says
+                    // undelivered — through the voice hold too: the next
+                    // start's drain delivers whatever a crash leaves in
+                    // flight.
+                    let row = ChunkRow::new(body.store.as_deref(), &turn, index.saturating_sub(1));
+                    row.in_flight();
+                    if voicing {
+                        if voice::opens_answer(index) {
+                            tokio::time::sleep(voice::CHUNK_HOLD).await;
+                            // A later chunk took it: that chunk's task sends it.
+                            let alone = body
+                                .voice_held
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&turn)
+                                .is_some();
+                            if !alone {
+                                return;
+                            }
+                            if let Some(chat) = chat
+                                && let Some(message_id) = body.speak(chat, &text).await
+                            {
+                                row.settle(Some(message_id));
+                                return;
+                            }
+                        } else if let Some(chat) = chat
+                            && let Some(first) = first
+                        {
+                            // A split answer is text: the held first chunk
+                            // goes out ahead of this one.
+                            let held = ChunkRow::new(body.store.as_deref(), &turn, 0);
+                            held.in_flight();
+                            body.send_chunk(Some(chat), &held, &first).await;
+                        }
                     }
-                    if let Some(chat) = chat
-                        && let Some(message_id) = inner.speak(chat, &text).await
-                    {
-                        row.settle(Some(message_id));
-                        return;
-                    }
-                } else if let Some(chat) = chat
-                    && let Some(first) = first
-                {
-                    // A split answer is text: the held first chunk goes
-                    // out ahead of this one.
-                    let held = ChunkRow::new(inner.store.as_deref(), &turn, 0);
-                    held.in_flight();
-                    inner.send_chunk(Some(chat), &held, &first).await;
-                }
-            }
-            inner.send_chunk(chat, &row, &text).await;
+                    body.send_chunk(chat, &row, &text).await;
+                })
+                .await;
         });
     }
 
@@ -987,7 +1033,10 @@ impl SurfaceInner {
     fn turn_finished(self: &Arc<Self>, env: &Envelope, stop: &str) {
         let chat = self.dest(env);
         if let Some(turn) = env.turn.as_deref() {
-            self.open_fences
+            let mut fences = self.open_fences.lock().unwrap_or_else(|e| e.into_inner());
+            fences.remove(turn);
+            drop(fences);
+            self.next_chunk
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(turn);
@@ -1029,7 +1078,11 @@ impl SurfaceInner {
             if let Some(card) = cards.get_mut(&short)
                 && card.message_id.is_none()
             {
-                card.settle = Some(status);
+                // The decision that came first is the card's: a second
+                // press, or a lapse that lands meanwhile, changes nothing.
+                if card.settle.is_none() {
+                    card.settle = Some(status);
+                }
                 return;
             }
             cards.remove(&short).map(|card| KeptCard {

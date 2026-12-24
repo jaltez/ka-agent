@@ -51,6 +51,26 @@ impl Store {
         collect_rows(rows)
     }
 
+    /// A user's approvals whose id ends with `suffix`, whatever their
+    /// status, the newest first: a card's button carries those last
+    /// characters, and a press can arrive after the decision.
+    pub fn approvals_ending_with(
+        &self,
+        username: &str,
+        suffix: &str,
+        limit: usize,
+    ) -> Result<Vec<Approval>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session, turn, kind_json, status, expires_at_ms, decided_at_ms, created_ms, username, escalated
+             FROM approvals
+             WHERE username = ?1 AND id LIKE '%' || ?2
+             ORDER BY created_ms DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![username, suffix, limit as i64], row_to_approval)?;
+        collect_rows(rows)
+    }
+
     /// Pending escalations: cards only the admin may decide (D9).
     pub fn escalated_approvals(&self, limit: usize) -> Result<Vec<Approval>> {
         let conn = self.lock();

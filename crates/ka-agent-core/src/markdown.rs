@@ -31,11 +31,17 @@ pub fn render(md: &str, target: Target) -> String {
         let line = lines[i];
         if let Some(rest) = line.trim_start().strip_prefix("```") {
             close_list(&mut out, &mut list_open, target);
-            // A fence nobody closes takes the rest of the reply.
+            // The opener's own length: a fence closes with a line of at
+            // least as many backticks and nothing else, so a ``` inside a
+            // ```` block is content. A fence nobody closes takes the rest
+            // of the reply.
+            let ticks = 3 + rest.chars().take_while(|c| *c == '`').count();
             let close = (i + 1..lines.len())
-                .find(|&j| lines[j].trim() == "```")
+                .find(|&j| closes(lines[j], ticks))
                 .unwrap_or(lines.len());
-            out.push(code_block(fence_lang(rest), &lines[i + 1..close], target));
+            // the language follows the last backtick
+            let info = &rest[ticks - 3..];
+            out.push(code_block(fence_lang(info), &lines[i + 1..close], target));
             i = close + 1;
             continue;
         }
@@ -59,6 +65,13 @@ pub fn render(md: &str, target: Target) -> String {
         Target::Html => join_html(&out),
         _ => out.join("\n"),
     }
+}
+
+/// Whether `line` closes a fence opened with `ticks` backticks: that many
+/// or more, and nothing else on the line.
+fn closes(line: &str, ticks: usize) -> bool {
+    let t = line.trim();
+    t.len() >= ticks && t.bytes().all(|b| b == b'`')
 }
 
 /// One complete line outside a code fence (streaming terminals render line
@@ -316,6 +329,11 @@ mod tests {
         );
         assert_eq!(h("```\nx < y\n```"), "<pre><code>x &lt; y</code></pre>");
         assert_eq!(h("```\n**x**\n```"), "<pre><code>**x**</code></pre>");
+        // a longer fence keeps a shorter one as content
+        assert_eq!(
+            h("````markdown\n```rust\nfn main() {}\n```\n````\n\n**after the block**"),
+            "<pre><code class=\"language-markdown\">```rust\nfn main() {}\n```</code></pre>\n\n<b>after the block</b>"
+        );
         // a fence nobody closes runs to the end of the reply
         assert_eq!(
             h("```py\n**x**"),
