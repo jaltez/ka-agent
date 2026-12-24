@@ -809,15 +809,18 @@ impl Runtime {
             if !lapsed && row.status == ApprovalStatus::Pending {
                 continue;
             }
-            if lapsed {
-                let owner = self.lapsed_owner(&row);
-                self.audit_as(
+            if lapsed
+                && let Err(e) = self.audit_as(
                     "runtime",
-                    &owner,
+                    &self.lapsed_owner(&row),
                     audit_actions::APPROVAL_EXPIRE,
                     id.as_str(),
                     None,
-                )?;
+                )
+            {
+                // the child is answered all the same: a lost audit row must
+                // not park it on its ask
+                eprintln!("runtime: approval expire audit {id}: {e}");
             }
             // Fail closed by shape: the decline is the ask's own last
             // option — index 2 only for the permission triple.

@@ -603,9 +603,39 @@ impl Runtime {
     /// live ask or without one: a card left pending by a crash expires
     /// like any other.
     pub async fn expire_approvals(&self) -> Result<Vec<ApprovalId>, Error> {
-        let expired = self.sh.store.expire_pending(ka_agent_core::now_ms())?;
+        let mut expired = self.sh.store.expire_pending(ka_agent_core::now_ms())?;
+        // A sweep that stopped between marking a row and disarming its ask
+        // (an audit error, a crash) leaves the ask in the pending set with
+        // a row no longer pending: the next sweep would find no lapse for
+        // it. Every ask whose row is already terminal is lapsed here.
+        for (_, st) in self.users_by_activity() {
+            let stale: Vec<ApprovalId> = {
+                let g = st.lock();
+                g.live
+                    .as_ref()
+                    .map(|l| {
+                        l.pending_asks
+                            .keys()
+                            .filter(|id| {
+                                self.sh
+                                    .store
+                                    .get_approval(id)
+                                    .map_or(false, |row| row.status != ApprovalStatus::Pending)
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            for id in stale {
+                if !expired.contains(&id) {
+                    expired.push(id);
+                }
+            }
+        }
         // A delegate child's asks wait outside the `users` map, on the
-        // child's own port (`runtime/delegate.rs`).
+        // child's own port (`runtime/delegate.rs`); its sweep declines any
+        // armed ask whose row is no longer pending.
         let mut declined = self.expire_delegate_asks(&expired).await?;
         if expired.is_empty() {
             return Ok(expired);
@@ -640,16 +670,22 @@ impl Runtime {
                 Principal::new(g.session.username.as_str(), g.role.as_str())
             };
             for (id, port, ask_id) in answers {
-                self.audit_as("runtime", &actor, audit_actions::APPROVAL_EXPIRE, &id, None)?;
+                let settled = ApprovalId(id.clone());
                 // Off the pending set before the engine learns of the
                 // decline, so the turn it may end finds no orphan to settle
-                // a second time (as in `decide`'s Deny arm).
-                let settled = ApprovalId(id.clone());
+                // a second time (as in `decide`'s Deny arm) — and before
+                // the audit, so a failed row cannot leave it pending with a
+                // terminal approval behind it.
                 {
                     let mut g = st.lock();
                     if let Some(live) = g.live.as_mut() {
                         live.pending_asks.remove(&settled);
                     }
+                }
+                if let Err(e) =
+                    self.audit_as("runtime", &actor, audit_actions::APPROVAL_EXPIRE, &id, None)
+                {
+                    eprintln!("runtime: approval expire audit {id}: {e}");
                 }
                 // Fail closed by shape: the decline is the ask's own last
                 // option — index 2 only for the permission triple.
