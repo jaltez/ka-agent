@@ -489,10 +489,15 @@ mod imp {
         }
     }
 
+    /// The daemon's journal. `--user-unit`, not `--user`: the latter reads
+    /// only per-user journal files, and a journald that keeps none of them
+    /// (the daemon running as root, a volatile journal) answers "no journal
+    /// files" with exit 0 — the lines are in the system journal all the
+    /// same, and this finds them there too.
     pub fn logs(_root: &Path, follow: bool, n: usize) -> ExitCode {
         let n = n.to_string();
         let unit = names().daemon_unit;
-        let mut args = vec!["--user", "-u", &unit, "-n", &n, "-o", "cat"];
+        let mut args = vec!["--user-unit", &unit, "-n", &n, "-o", "cat"];
         if follow {
             args.push("-f");
         }
