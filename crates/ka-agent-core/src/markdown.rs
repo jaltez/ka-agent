@@ -3,10 +3,12 @@
 //!
 //! Deliberately small: fenced code, `#` headings, bullet lists, `**bold**`
 //! / `__bold__`, `` `code` ``, `[text](http(s)://…)` links. No italics
-//! (single `*`/`_` are ambiguous in model prose). Unbalanced markers stay
-//! literal. Every target escapes model text first, so only markup this
-//! module emits reaches the surface — including the terminal, where ESC
-//! and other control characters from the model are dropped.
+//! (single `*`/`_` are ambiguous in model prose). Unbalanced inline
+//! markers stay literal; a fence nobody closes runs to the end of the
+//! reply, as a reader takes it. Every target escapes model text first, so
+//! only markup this module emits reaches the surface — including the
+//! terminal, where ESC and other control characters from the model are
+//! dropped.
 
 /// Where the markup goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,10 +29,12 @@ pub fn render(md: &str, target: Target) -> String {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if let Some(rest) = line.trim_start().strip_prefix("```")
-            && let Some(close) = (i + 1..lines.len()).find(|&j| lines[j].trim() == "```")
-        {
+        if let Some(rest) = line.trim_start().strip_prefix("```") {
             close_list(&mut out, &mut list_open, target);
+            // A fence nobody closes takes the rest of the reply.
+            let close = (i + 1..lines.len())
+                .find(|&j| lines[j].trim() == "```")
+                .unwrap_or(lines.len());
             out.push(code_block(fence_lang(rest), &lines[i + 1..close], target));
             i = close + 1;
             continue;
@@ -312,7 +316,15 @@ mod tests {
         );
         assert_eq!(h("```\nx < y\n```"), "<pre><code>x &lt; y</code></pre>");
         assert_eq!(h("```\n**x**\n```"), "<pre><code>**x**</code></pre>");
-        assert_eq!(h("```py\n**x**"), "```py\n<b>x</b>");
+        // a fence nobody closes runs to the end of the reply
+        assert_eq!(
+            h("```py\n**x**"),
+            "<pre><code class=\"language-py\">**x**</code></pre>"
+        );
+        assert_eq!(
+            h("before\n\n```python\nprint(1)\n"),
+            "before\n\n<pre><code class=\"language-python\">print(1)\n</code></pre>"
+        );
         assert_eq!(h("```\" onclick=x\nhi\n```"), "<pre><code>hi</code></pre>");
     }
 
