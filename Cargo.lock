@@ -2118,6 +2118,7 @@ dependencies = [
  "ka-agent-runtime",
  "ka-agent-store",
  "ka-agent-web",
+ "ka-engine",
  "ka-sandbox",
  "rand_core 0.6.4",
  "ratatui-core",

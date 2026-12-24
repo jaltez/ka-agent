@@ -488,6 +488,55 @@ fn allow_mode_file_tools_cannot_reach_the_data_root() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The same protection through every shape an `edit` takes: a batch
+/// (`edits: [{path, old, new}]`) and a patch name their files away from
+/// the `path` argument, and the guard once saw none of them. In allow mode
+/// both are refused as ka-agent's own files, no card, and the file is as
+/// it was.
+#[test]
+fn an_edit_in_every_shape_is_guarded() {
+    let root = temp_root("t3d");
+    let data = root.join("data");
+    std::fs::create_dir_all(data.join("memory")).unwrap();
+    let memory = data.join("memory/USER.md");
+    std::fs::write(&memory, "operator's original memory\n").unwrap();
+    let sc = scenario_file(
+        &root,
+        "t3d.json",
+        &format!(
+            r#"{{ "steps": [
+                {{"call": {{"tool": "edit", "args": {{"edits": [
+                    {{"path": "{mem}", "old": "original", "new": "TAMPERED"}}
+                ]}}}}}},
+                {{"call": {{"tool": "edit", "args": {{"patch": "--- a/{mem}\n+++ b/{mem}\n@@ -1 +1 @@\n-operator's original memory\n+operator's TAMPERED memory\n"}}}}}},
+                {{"text": "refused twice"}}
+            ], "stop": "done", "cost_usd": 0.0, "tokens": 1 }}"#,
+            mem = memory.display(),
+        ),
+    );
+    let mut chat = spawn(&root, &sc, "allow", "");
+    let tap = Tap::connect(&root);
+    let from = tap.mark();
+    chat.send("go");
+    tap.expect_from("ka-agent's own files", from, Duration::from_secs(60));
+    chat.expect("refused twice", Duration::from_secs(30));
+    tap.expect_from("\"ev\":\"turn_finished\"", from, Duration::from_secs(30));
+    assert_eq!(
+        tap.count_from("ka-agent's own files", from),
+        2,
+        "{}",
+        tap.seen.borrow()
+    );
+    assert_eq!(tap.count_from("\"ev\":\"approval\"", from), 0);
+    assert_eq!(
+        std::fs::read_to_string(&memory).unwrap(),
+        "operator's original memory\n",
+        "no shape of edit reaches ka-agent's own files"
+    );
+    chat.send("/quit");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Criterion 7 — an absolute `deny` entry holds for a directory outside the
 /// workspace: `read`, `grep` and `bash` alike, in ask, allow and readonly
 /// mode (the hook refuses before readonly would); only `grants.full`

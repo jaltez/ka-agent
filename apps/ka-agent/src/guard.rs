@@ -36,6 +36,19 @@ fn protected(var: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// A path as the tool spelled it, made absolute: `~/` against the home
+/// directory, anything else against `cwd`.
+fn spelled(raw: &str, cwd: &Path) -> Option<PathBuf> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        home.join(rest).display().to_string()
+    } else {
+        raw.to_string()
+    };
+    let p = PathBuf::from(expanded);
+    Some(if p.is_absolute() { p } else { cwd.join(p) })
+}
+
 /// The path argument of a file tool (`grep`, `glob` and `code_map` may
 /// omit it: then `cwd`).
 fn target_path(tool: &str, args: &Value, cwd: &Path) -> Option<PathBuf> {
@@ -51,14 +64,22 @@ fn target_path(tool: &str, args: &Value, cwd: &Path) -> Option<PathBuf> {
         None if matches!(tool, "grep" | "glob" | "code_map") => cwd.display().to_string(),
         None => return None,
     };
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
-        home.join(rest).display().to_string()
-    } else {
-        raw
-    };
-    let p = PathBuf::from(expanded);
-    Some(if p.is_absolute() { p } else { cwd.join(p) })
+    spelled(&raw, cwd)
+}
+
+/// Every file a file tool touches. An `edit` may name several: a batch
+/// (`edits: [{path, old, new}, …]`), a patch (whose `---` and `+++`
+/// headers do), or one file. The engine's own reader enumerates them, so
+/// the guard sees exactly the files the hand would write; anything else
+/// is the one `path` argument.
+fn targets(tool: &str, args: &Value, cwd: &Path) -> Vec<PathBuf> {
+    if tool == "edit" {
+        let all = ka_engine::hands::edit::target_paths(args);
+        if !all.is_empty() {
+            return all.iter().filter_map(|raw| spelled(raw, cwd)).collect();
+        }
+    }
+    target_path(tool, args, cwd).into_iter().collect()
 }
 
 /// Grant decisions from the worker env (`KA_AGENT_GUARD_GRANTS`,
@@ -375,42 +396,51 @@ pub fn run() -> std::process::ExitCode {
         let command = args["command"].as_str().unwrap_or("");
         return bash_guard(command, &cwd, &g);
     }
-    let Some(target) = target_path(tool, &args, &cwd) else {
+    let targets = targets(tool, &args, &cwd);
+    if targets.is_empty() {
         return std::process::ExitCode::SUCCESS;
-    };
-    let resolved = resolve(&target);
+    }
     let list = match tool {
         "write" | "edit" => protected("KA_AGENT_GUARD_WRITE"),
         "read" | "grep" | "code_map" => protected("KA_AGENT_GUARD_READ"),
         _ => return std::process::ExitCode::SUCCESS,
     };
-    if let Some(hit) = inside(&resolved, &list) {
-        eprintln!(
-            "protected: ka-agent's own files ({} is inside {})",
-            resolved.display(),
-            hit.display()
-        );
-        return std::process::ExitCode::from(2);
-    }
-    // Self-protection holds whatever the grants, and reads never ask: in
-    // allow mode (or `grants.full`) no gate stands before the data root,
-    // so the whole root is protected, exactly like for bash.
-    if g.hard
-        && let Some(reason) = hard_protects(&resolved, None, &cwd)
-    {
-        eprintln!("{reason}");
-        return std::process::ExitCode::from(2);
-    }
-    if !g.full
-        && let Some(hit) = inside(&resolved, &g.deny)
-    {
-        eprintln!("{}", deny_reason(&hit, false));
-        return std::process::ExitCode::from(2);
+    // One file outside every rule is enough to refuse the whole call: a
+    // batch is one write, and a patch that touches ka-agent's own memory
+    // beside a granted file is not a granted patch.
+    let mut all_granted = true;
+    for target in &targets {
+        let resolved = resolve(target);
+        if let Some(hit) = inside(&resolved, &list) {
+            eprintln!(
+                "protected: ka-agent's own files ({} is inside {})",
+                resolved.display(),
+                hit.display()
+            );
+            return std::process::ExitCode::from(2);
+        }
+        // Self-protection holds whatever the grants, and reads never ask:
+        // in allow mode (or `grants.full`) no gate stands before the data
+        // root, so the whole root is protected, exactly like for bash.
+        if g.hard
+            && let Some(reason) = hard_protects(&resolved, None, &cwd)
+        {
+            eprintln!("{reason}");
+            return std::process::ExitCode::from(2);
+        }
+        if !g.full
+            && let Some(hit) = inside(&resolved, &g.deny)
+        {
+            eprintln!("{}", deny_reason(&hit, false));
+            return std::process::ExitCode::from(2);
+        }
+        all_granted &= inside(&resolved, &g.allow).is_some();
     }
     // A granted dir pre-approves the write/edit call (the hook's allow
     // only downgrades an ask: engine deny rules still refuse). This is
-    // the mechanism for N allow dirs — no first-rule-per-tool quirk.
-    if matches!(tool, "write" | "edit") && (g.full || inside(&resolved, &g.allow).is_some()) {
+    // the mechanism for N allow dirs — no first-rule-per-tool quirk, and
+    // every file of the call has to be in one.
+    if matches!(tool, "write" | "edit") && (g.full || all_granted) {
         println!("{{\"decision\":\"allow\"}}");
     }
     std::process::ExitCode::SUCCESS
@@ -433,6 +463,55 @@ mod tests {
             .collect::<Vec<_>>();
         let _ = std::fs::remove_dir_all(&home);
         hits
+    }
+
+    #[test]
+    fn an_edit_is_read_through_every_file_it_names() {
+        let cwd = Path::new("/ws");
+        // a batch, by `path` and by the engine's `file_path` alias
+        let batch = serde_json::json!({"edits": [
+            {"path": "src/a.rs", "old": "x", "new": "y"},
+            {"file_path": "notes/b.md", "old": "x", "new": "y"}
+        ]});
+        assert_eq!(
+            targets("edit", &batch, cwd),
+            vec![
+                PathBuf::from("/ws/src/a.rs"),
+                PathBuf::from("/ws/notes/b.md")
+            ]
+        );
+        // a patch: the files its headers name
+        let patch = serde_json::json!({"patch": "--- a/one.txt\n+++ b/one.txt\n@@ -1 +1 @@\n-x\n+y\n--- /abs/two.txt\n+++ /abs/two.txt\n@@ -1 +1 @@\n-x\n+y\n"});
+        let mut from_patch = targets("edit", &patch, cwd);
+        from_patch.sort();
+        from_patch.dedup();
+        assert_eq!(
+            from_patch,
+            vec![PathBuf::from("/abs/two.txt"), PathBuf::from("/ws/one.txt")]
+        );
+        // one file, and the other tools' one path
+        assert_eq!(
+            targets(
+                "edit",
+                &serde_json::json!({"path": "one.md", "old": "x", "new": "y"}),
+                cwd
+            ),
+            vec![PathBuf::from("/ws/one.md")]
+        );
+        assert_eq!(
+            targets(
+                "write",
+                &serde_json::json!({"path": "out.txt", "content": "x"}),
+                cwd
+            ),
+            vec![PathBuf::from("/ws/out.txt")]
+        );
+        assert_eq!(
+            targets("grep", &serde_json::json!({"pattern": "x"}), cwd),
+            vec![PathBuf::from("/ws")]
+        );
+        // a call that names no file is no file call for the guard
+        assert!(targets("edit", &serde_json::json!({"old": "x", "new": "y"}), cwd).is_empty());
     }
 
     #[test]

@@ -29,6 +29,9 @@ ka-agent-channels = { workspace = true }
 ka-agent-plugins = { workspace = true }
 ka-agent-web = { workspace = true }
 ka-sandbox = { workspace = true }
+# The guard reads the files an `edit` call names with the engine's own
+# reader, so it sees exactly what the hand would write.
+ka-engine = { workspace = true }
 rand_core = { workspace = true }
 unicode-width = { workspace = true }
 serde = { workspace = true }
