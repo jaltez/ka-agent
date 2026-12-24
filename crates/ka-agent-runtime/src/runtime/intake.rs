@@ -65,7 +65,7 @@ fn narrow_tools(
 }
 
 /// What one submit attaches beyond its explicit list: the trigger/paths
-/// skills and the per-kind names `/skill-doctor` counts.
+/// skills and the per-kind names `/skill_doctor` counts.
 #[derive(Default)]
 struct SkillAttach {
     /// Names to put on the wire (explicit + trigger + paths, deduped).
@@ -93,7 +93,7 @@ fn plan_skill_attach(
     }
     // A skill whose engine copy carries shell lines is never submitted —
     // not by trigger, paths or an explicit name (engine homes populated
-    // before the rule; `/skill-doctor` lists them as refused).
+    // before the rule; `/skill_doctor` lists them as refused).
     let resolved: Vec<crate::skills::ResolvedSkill> =
         crate::skills::Skills::new(&sh.paths.user_engine_home(&who.username))
             .resolved()
@@ -150,7 +150,7 @@ fn plan_skill_attach(
     out
 }
 
-/// Persist the attach counts (`/skill-doctor`) and the paths markers.
+/// Persist the attach counts (`/skill_doctor`) and the paths markers.
 /// Called only after the submit handshake succeeded: nothing counted that
 /// the engine never saw.
 fn record_skill_attach(
@@ -2135,7 +2135,7 @@ impl Runtime {
         crate::skills::Skills::new(&self.sh.paths.user_engine_home(&who.username)).enabled()
     }
 
-    /// The firing view (`/skill-doctor`): enabled names joined with the
+    /// The firing view (`/skill_doctor`): enabled names joined with the
     /// operator library's triggers/paths/allowed_tools.
     pub fn skills_resolved(&self, who: &Principal) -> Vec<crate::skills::ResolvedSkill> {
         crate::skills::Skills::new(&self.sh.paths.user_engine_home(&who.username)).resolved()

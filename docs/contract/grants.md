@@ -95,12 +95,48 @@ access = "allow"    # allow | ask | deny ("always" still reads as allow)
   pattern-valued option (`ls -I`, `diff -x`, `--exclude`) and a quoted
   glob are the program's pattern, not a file. The error
   names the entry: `denied by grant for <dir> — remove or change the
-  [[grants.path]] entry to allow it`. The scan is lexical: a path a
+  `[[grants.path]] entry to allow it`. The scan is lexical — save a
+  package manager's install, read by convention below: a path a
   program derives without naming it (`cd $X` from a command's output,
   `python3 -c "open(…)"`, a file's content, text a program decodes before
   a shell runs it — `base64 -d | bash`), a command that walks the whole
   workspace without naming it (`tar -cf x .`, `grep -r x .`), and a
   mount namespace are the sandbox's business, not the hook's.
+- One directory no word names is read by convention: a package manager's
+  install. When the command word is `npm`, `pnpm`, `yarn` or `bun` —
+  behind `sudo`/`env`…, after a `cd` — and its subcommand puts, moves or
+  removes packages (`install`, `ci`, `add`, `update`, `uninstall`,
+  `remove`, `link`, `unlink`, `dedupe`, `prune`, `rebuild`,
+  `install-test`, `npm audit fix`, with npm's and pnpm's aliases `i`,
+  `ic`, `it`, `in`, `isntall`, `up`, `upgrade`, `un`, `rm`, `r`, `ln`,
+  `ddp`, `rb`…, pnpm's `fetch` and `clean`, yarn's `upgrade-interactive`
+  and `autoclean`, bun's `a`), the scan names the `node_modules` beside
+  the nearest `package.json` or `node_modules` up from the directory in
+  effect (npm's `prefix`; the directory itself when there is none), as a
+  plain path — no pattern, no `cd`. The install the command moves is
+  named where it lands: `--prefix DIR`, `--prefix=DIR` and npm's
+  `-C DIR`/`-CDIR` name `DIR/node_modules` exactly; `--cwd`, `--dir` and
+  the others' `-C` name the `node_modules` the nearest `package.json` up
+  from DIR decides; yarn's `--modules-folder DIR` and pnpm's
+  `--modules-dir DIR` name DIR itself. Written apart, the value of
+  `--prefix`, `--cwd`, `--dir`, `-C` is a path of its own, as any
+  directory flag's value is. These options are read wherever they stand,
+  before or after the subcommand; `--` ends them. What follows a
+  subcommand that writes nothing there (`npm cache add x`,
+  `npm run install`) is its own, read like any word; any other word
+  before the subcommand is an option's value (`npm --cache secret install`
+  installs, and `secret` is still read as a directory flag's value).
+  `-g`/`--global` — in a short cluster too, `-Dg` — and `yarn global add`
+  write nothing there, nor do `--dry-run`, `--package-lock-only` and
+  `--lockfile-only` (`npm install --package-lock-only` rewrites
+  `node_modules/.package-lock.json`: accepted); npm's global install lands
+  in the prefix the command gave (`npm i -g --prefix=DIR`, or
+  `npm_config_prefix=DIR` / `NPM_CONFIG_PREFIX=DIR` assigned or exported
+  in the same command — a local install ignores it), which is then named
+  itself. Out of reach: the other `node_modules` a workspace install
+  writes (`npm install -w a -w b`, `pnpm install -r`), a package manager
+  another program runs (`xargs npm install`, `find -exec npm install`),
+  an environment a command before it set, and `npm audit` without `fix`.
 
 ### Install gate
 
@@ -125,7 +161,8 @@ deny dirs are ignored; bash and file writes are pre-approved. ka-agent's
 own files stay protected in every mode: the enumerated file list always,
 and the whole data root (minus the workspace and `attachments/`) plus
 the binary whenever no operator gate remains (`mode = "allow"` or
-`full`).
+`full`) — for bash and the file tools alike, whatever an `allow` entry
+inside the data root says.
 
 With `grants.advisory = true` (default), `/status` shows
 `⚠ full access (grants.full): nothing asks` and `doctor` a warn line

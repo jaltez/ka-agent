@@ -159,6 +159,11 @@ ka-agent pair matrix          # same idea for Matrix
 ka-agent pair whatsapp        # your own account as a linked device (scan the QR)
 ```
 
+With the daemon running, `ka-agent pair` prints the code and the one-tap
+link and returns; the daemon redeems it and the bot greets the phone.
+Without a daemon the CLI polls the bot itself and prints the phone that
+paired. It never prints a pairing before one happened.
+
 Pairing happens once; the bot then answers only you (unknown senders stay
 silent, and anything they tried shows in `ka-agent identity pending` with the
 exact `identity link` command). Telegram setup needs a bot token from

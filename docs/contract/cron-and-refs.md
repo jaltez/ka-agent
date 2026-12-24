@@ -169,7 +169,7 @@ word starting with `@`:
 
 | Form | Expansion |
 | --- | --- |
-| `@<path>` | file content (8 000-char cap, read is byte-bounded at the source), workspace-relative or absolute |
+| `@<path>` | file content (8 000-char cap, read is byte-bounded at the source), workspace-relative or absolute — an image file is the exception: it stays a reference and rides along as an image input |
 | `@<dir>` | shallow listing (depth 2, 50 entries, dirs get `/`) |
 | `@turn:<prefix>` / `@t:<prefix>` | that turn's question and answer |
 | `@session:<prefix>` / `@s:<prefix>` | that conversation's header (short id, owner, created date, turn count) plus its last three exchanges, each citing its turn id |
@@ -181,6 +181,12 @@ Failures are visible markers (`[ref @x: not found]`,
 `[ref @url refused: no grant …]`), never a dropped message. Total
 expansion budget: 24 000 chars, then `… [refs truncated]`. Words like
 `bob@example.com` are not references (only a leading `@` counts).
+
+An image reference is the exception to the replacement above: its token
+is what is persisted. The bytes are read when the turn is submitted,
+inside the sender's file scope, so they survive the queue and a retry;
+under a model that takes no images the turn's text names the file as
+saved and not attached.
 
 `@<path>` reads inside what the caller may read, as `__guard` holds the
 engine's `read`. ka-agent's own files are never expanded by anyone: the

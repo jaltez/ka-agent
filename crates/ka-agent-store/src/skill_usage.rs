@@ -1,5 +1,5 @@
 //! Skill attach counts (B12): one row per (username, skill), bumped when a
-//! turn actually attaches the skill. `/skill-doctor` reads the rows; the
+//! turn actually attaches the skill. `/skill_doctor` reads the rows; the
 //! counts are the only skill state the store owns (the text stays in the
 //! operator library).
 
@@ -61,7 +61,7 @@ impl Store {
         Ok(())
     }
 
-    /// One user's rows, name-ordered (`/skill-doctor`).
+    /// One user's rows, name-ordered (`/skill_doctor`).
     pub fn skill_usage(&self, username: &str) -> Result<Vec<SkillUsage>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(

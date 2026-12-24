@@ -30,7 +30,8 @@ operator accepts stable-memory writes.
   entry-by-entry; later files are replaced by a one-line omission marker.
   The result is written to `<engine-home>/.config/ka/MEMORY.md` (ka's
   user-tier memory, re-read per prompt — validation §5: no worker restart
-  needed).
+  needed) and mirrored, same text, to `<data>/memory/MEMORY.md` on every
+  install (the `/memory` report recompiles the mirror alone).
   An entry's `valid_until` is set when it is accepted (a dream's
   `VALID_UNTIL`, below) or later by `/memory expire`; it must name a real
   `YYYY-MM-DD` day, and the entry stays valid through that day.
@@ -150,7 +151,8 @@ operator accepts stable-memory writes.
   `notes_append` and every scheduling path (`/remind`, `/cron`, the
   `cron_manage` tool) answer with a refusal, and no episode rows are
   indexed — usage accounting (model, tokens, cost) still records, with
-  no text. The conversation's engine state is contained too: its worker
+  no text, and `/history` and the history picker list none of its turns.
+  The conversation's engine state is contained too: its worker
   runs with a per-session scratch `KA_DATA_DIR` and `XDG_STATE_HOME`
   (`<root>/tmp/private-engine-<short-id>/`) so strands, waypoints and spilled
   tool outputs stay out of the shared engine dirs; the directory is

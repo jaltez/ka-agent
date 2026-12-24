@@ -424,7 +424,7 @@ def _(ctx):
     return b.finish()
 
 
-@case("corner.skills.empty", "/skills, /skill and /skill-doctor answer a fresh install without noise or duplicates",
+@case("corner.skills.empty", "/skills, /skill and /skill_doctor answer a fresh install without noise or duplicates",
       corners=("skills",), invariants=("I6", "I8"))
 def _(ctx):
     b = ctx.bench("corner.skills.empty", mode="allow", scenario=[{"end_turn": "x"}])
@@ -436,7 +436,7 @@ def _(ctx):
             b.stderr()[-300:], tag="I6")
     got = reply_after(b, "/skill nosuchskill hello")
     v.check(got and len(got) == 1, "skill.unknown", f"{got}", tag="I6")
-    got = reply_after(b, "/skill-doctor")
+    got = reply_after(b, "/skill_doctor")
     v.check(got and len(got) == 1 and ("skill" in got[0].lower()), "skill.doctor", f"{got}", tag="I6")
     return b.finish()
 

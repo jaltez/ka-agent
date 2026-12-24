@@ -95,7 +95,7 @@ provisioned engine copies, firing frontmatter from the operator library under
 `user_dirs` precedence. An `[enabled, no source copy]` skill resolves with
 empty firing metadata (explicit `/skill` only) and is marked by the doctor.
 
-## `/skill-doctor`
+## `/skill_doctor`
 
 Per resolved skill: estimated advertised cost (`~N tok`, name+description
 bytes / 4 — the engine assembles the prompt, so this is an estimate), the
@@ -115,7 +115,7 @@ stripped: `skills enable` fails with
 `ka-agent import` skips it (dry run prints the reason), `/skills accept`
 refuses it, and an engine-home copy that predates the rule (or was edited in
 place) is never put in `Submit.skills` — not by trigger, `paths` or
-`/skill`, which answers with the same reason — and `/skill-doctor` marks it
+`/skill`, which answers with the same reason — and `/skill_doctor` marks it
 `REFUSED, never attached`.
 
 ## What skills never get

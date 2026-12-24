@@ -157,19 +157,21 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Count of ``` fences in `text` is odd → make the chunk render as a
-/// balanced block: if the chunk itself opens the block (starts with a
-/// fence) append a closer; if it continues a block opened in an earlier
-/// chunk, prepend the opener.
-pub(crate) fn balance_fences(text: &str) -> String {
-    if text.matches("```").count().is_multiple_of(2) {
-        return text.to_string();
-    }
-    if text.trim_start().starts_with("```") {
-        format!("{text}\n```")
-    } else {
-        format!("```\n{text}")
-    }
+/// One final chunk as a message of its own. The runtime splits an answer
+/// at paragraph boundaries, which can fall inside a code block: `open`
+/// says whether the chunk before left one open, and this chunk then starts
+/// inside it — it opens the block again, so the renderer keeps its lines
+/// code. A block this chunk leaves open is the renderer's to close (it
+/// takes a fence nobody closes to the end of the text): nothing is added
+/// to what the model wrote. Returns the text to send and whether a block
+/// is open after it.
+pub(crate) fn balance_fences(text: &str, open: bool) -> (String, bool) {
+    let left_open = (text.matches("```").count() % 2 == 1) != open;
+    let sent = match open {
+        true => format!("```\n{text}"),
+        false => text.to_string(),
+    };
+    (sent, left_open)
 }
 
 /// Split an over-long plain-text fallback into sendable pieces at
@@ -297,25 +299,28 @@ mod tests {
 
     #[test]
     fn fence_balancing() {
-        // even count: untouched
-        assert_eq!(balance_fences("plain"), "plain");
-        assert_eq!(balance_fences("```a\nb``` tail"), "```a\nb``` tail");
-        // odd count, block opened in this chunk: closer appended
+        // after a closed chunk: the text as it is, nothing left open
+        assert_eq!(balance_fences("plain", false), ("plain".into(), false));
         assert_eq!(
-            balance_fences("```rust\nfn main() {}"),
-            "```rust\nfn main() {}\n```"
+            balance_fences("```a\nb``` tail", false),
+            ("```a\nb``` tail".into(), false)
         );
-        // odd count, chunk continues an earlier block: opener prepended
+        // a block opened here and not closed: the text as it is (the
+        // renderer closes it), and remembered for the next chunk
         assert_eq!(
-            balance_fences("still in the block```"),
-            "```\nstill in the block```"
+            balance_fences("```rust\nfn main() {}", false),
+            ("```rust\nfn main() {}".into(), true)
         );
-        // every balanced result has an even fence count
-        for balanced in [
-            balance_fences("```rust\nfn main() {}"),
-            balance_fences("still in the block```"),
-        ] {
-            assert_eq!(balanced.matches("```").count() % 2, 0);
-        }
+        // the chunk before left a block open: this one opens it again, and
+        // its own closing fence closes it
+        assert_eq!(
+            balance_fences("still in the block```", true),
+            ("```\nstill in the block```".into(), false)
+        );
+        // nothing added to a chunk that keeps the block open
+        assert_eq!(
+            balance_fences("more code", true),
+            ("```\nmore code".into(), true)
+        );
     }
 }

@@ -236,13 +236,29 @@ def _(ctx):
     time.sleep(2)
     expected_after_exit(b, v, crashed=True)
     b.restart()
-    # the card is live with buttons; nothing in the new process remembers it
-    b.stub.wait_for(lambda e: e.get("method") == "editMessageText" and _int(e["body"].get("message_id")) == mid, 40)
+    # The card is live with buttons. The new process settles the approval in
+    # the chat: it edits the card when the old process had the Bot API's
+    # answer to the post, else — the message was never learned — it posts
+    # the settled card after it.
+    settled = b.stub.wait_for(
+        lambda e: e.get("method") in ("editMessageText", "sendMessage")
+        and (e.get("body", {}).get("text") or "").startswith(("[Expired]", "[Cancelled]")), 40)
     b.quiet(1.0)
+    v.check(settled is not None, "orphan_card.settled_after_restart",
+            f"no settle reached the chat; it reads {[m['plain'][:60] for m in b.stub.messages(ADMIN_UID)]}", tag="I7")
     m = next(m for m in b.stub.messages(ADMIN_UID) if m["message_id"] == mid)
-    v.check(m["plain"].startswith("[Expired]") or m["plain"].startswith("[Cancelled]"), "orphan_card.settled_after_restart",
-            f"card still reads {m['plain'][:70]!r}", tag="I7")
-    v.check(not (m.get("reply_markup") or {}).get("inline_keyboard"), "orphan_card.keyboard_removed", tag="I7")
+    if settled and settled["method"] == "editMessageText" and _int(settled["body"].get("message_id")) == mid:
+        v.check(not (m.get("reply_markup") or {}).get("inline_keyboard"), "orphan_card.keyboard_removed", tag="I7")
+    else:
+        # The card that stayed is harmless: a press only settles it.
+        b.press(card, "y")
+        b.stub.wait_for(lambda e: e.get("method") == "editMessageText" and _int(e["body"].get("message_id")) == mid, 15)
+        b.quiet(0.5)
+        m = next(m for m in b.stub.messages(ADMIN_UID) if m["message_id"] == mid)
+        v.check(m["plain"].startswith(("[Expired]", "[Cancelled]"))
+                and not (m.get("reply_markup") or {}).get("inline_keyboard"),
+                "orphan_card.stale_press_settles", f"after a press the card reads {m['plain'][:70]!r}", tag="I7")
+        v.check(not (b.sandbox.ws / "m.txt").exists(), "orphan_card.stale_press_runs_nothing", tag="I4")
     v.equal(b.db("SELECT status FROM approvals"), [("expired",)], "orphan_card.row", tag="I5")
     v.check(not (b.sandbox.ws / "m.txt").exists(), "orphan_card.no_effect", tag="I4")
     return b.finish()

@@ -95,7 +95,10 @@ message to the model, never a command against an already-settled id.
 A turn that ends in a retryable error (`rate_limit`, `network`) prints
 `· /retry re-sends the question; nothing runs automatically` under the
 `! [class] …` row; `/retry` re-submits the newest `error`/`interrupted`
-turn's stored text (never automatically).
+turn's stored text (never automatically). In the daemon's journal that
+row is one line per error report, `! [class] <turn> · <message>` inside
+a turn — the id leads it, so every line of a turn can be followed back
+to the turn — and `! [class] <message>` outside one (a scheduler error).
 
 ## Full-screen client (`ka-agent tui`)
 

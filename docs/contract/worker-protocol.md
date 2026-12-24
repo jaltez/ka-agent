@@ -91,7 +91,10 @@ kill flagged `deliberate_close`: it books **no crash**, no backoff, no
 degradation. The next message starts a fresh worker that resumes the
 strand by path (the §3.6 resume path, replay noted, nothing re-delivered).
 Verified by `idle_worker_is_stopped_then_restarted_on_demand` (chat e2e).
-- `Submit.images`: image inputs for multimodal prompts; `Submit.skills`:
+- `Submit.images`: image inputs for multimodal prompts — the image files
+  the submitted text's `@path` references name (JPEG, PNG, GIF, WebP, at
+  most 20 MB each), never sent under a model whose catalog row takes no
+  images; `Submit.skills`:
   skill names to enable for this turn; `Submit.allowed_tools` (optional):
   exact hand names this turn may use (`null` = every tool the engine
   exposes). Absent = `null`, so an older daemon stays compatible.
@@ -116,7 +119,7 @@ Spawning: the daemon runs `binary` with `OpenRequest.worker_args` as argv
 prefix (the app passes `["__worker"]`; the port test worker passes none),
 then `--scenario <path>` when a scripted speaker is requested, then the
 NDJSON protocol below over stdio.
-| `Strand` — emitted after `open`, once the strand id is known (from `session_info`) | `{"ev":"strand","id":"01J8Z0W7…"}` |
+| `Strand` — emitted after `open`, once the strand id is known (from `session_info`), and again at the first `idle` once a fresh strand's file exists, then with its path | `{"ev":"strand","id":"01J8Z0W7…"}` / `{"ev":"strand","id":"01J8Z0W7…","path":"/…/01J8Z0W7….jsonl"}` |
 | `Ka` — one wrapped ka `Event` (verbatim serde form of ka-protocol's `Event`) | `{"ev":"ka","event":{"type":"delta","kind":"text","text":"Hello"}}` |
 | `EngineClosed` — engine event channel closed (with reason) | `{"ev":"engine_closed","reason":"engine task exited without idle"}` |
 | `Fatal` — unrecoverable worker error | `{"ev":"fatal","message":"open strand: record decode error"}` |

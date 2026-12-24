@@ -89,7 +89,7 @@ gap G12); durable grants live in Ka Agent's own rules layer instead.
 
 | Ka event | PortEvent | Notes |
 |---|---|---|
-| `session_info` | — (captured) | Strand identity: the worker resolves the id to its file and reports it as the `strand` line (`worker-protocol.md` §1); it fills `strand_id` / `strand_path` on the next `Bootstrap`. Arrives first (probe V-03). |
+| `session_info` | — (captured) | Strand identity: the worker resolves the id to its file and reports it as the `strand` line (`worker-protocol.md` §1); it fills `strand_id` / `strand_path` on the next `Bootstrap`. Arrives first (probe V-03). A fresh strand's file lands on its first append: the `strand` line comes again at the `idle` that follows, with its path, and the runtime binds the session to it (`PortEvent::Strand`). |
 | `replay` | `Bootstrap{strand_id, strand_path, replay_messages}` | Exactly one per attach. Never forwarded to a channel; used only for continuity checking (SEED §3.7). |
 | `mode_changed`, `effort_changed`, `features_changed` | — (dropped) | Bootstrap state echo, verified by contract tests rather than streamed. |
 | `model_changed` | `ModelChanged(selector)` | A fallback hop or a live selector change: surfaces show the model actually answering (F3). |
@@ -198,7 +198,10 @@ because the engine takes an index as it comes.
   default 900 s);
 - if the TTL lapses with no operator decision, Ka Agent answers the ask's
   **decline** (`deny` on a permission ask; fail closed) and records the
-  expiry in the audit log;
+  expiry in the audit log — its row's actor is `runtime`: a lapse is
+  nobody's decision. An approval whose ask died with a previous process
+  is expired by the next sweep with the same row, and its card settles
+  all the same;
 - `abort` while awaiting an ask is allowed and cancels the cycle;
 - an ask from a turn a schedule started (cron, briefing — a trigger
   fire never reaches this arm) is declined the moment it arrives when

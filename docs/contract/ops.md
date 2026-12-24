@@ -17,17 +17,28 @@ root.
 - `ka-agent.service` — `Restart=always` (a clean exit is also a restart;
   `ka-agent restart` drives exactly that), start-rate limited (5 in 10 min
   → the unit stops until the operator intervenes), `ProtectSystem=strict`
-  with write access only to the data root and config dir.
+  with write access only to the data root and config dir. It does not
+  restart on exit code 78 (a refused bot token: see Restart).
 - One instance per operator profile: a second operator = a second profile
   (or template instance) with its own `KA_AGENT_DATA_DIR`. Within one
   profile, roles partition subjects (ADR-0002): the terminal/web/CLI
   remain the operator, linked identities act as their role.
+- One bot token, one poller: a credential lock is held while its channel
+  runs and leaves with its holder — on Linux an abstract socket name the
+  kernel drops with the process, so a crash leaves nothing behind and
+  never blocks a restart; elsewhere `~/.ka-agent/locks/<kind>-<hash>`,
+  removed on a clean shutdown, and a stale file after a crash is free. A
+  second daemon on the same credential refuses the channel and names the
+  holder.
 
 ## Transcript export and strand retention
 
 - `ka-agent transcript [<session>] [-o PATH]` — one session's transcript as
   the self-contained HTML page (`ka export --html`'s page, rendered from the
-  strand). A session with no strand file yet is named, never invented.
+  strand). A session with no strand file yet is named, never invented —
+  a fresh session's file lands with its first append and the session is
+  bound to it at the idle that follows, so the first completed turn can
+  be exported.
 - `retention.strands_days` (default 0 = keep forever) — the retention pass
   deletes strand files older than the window and snapshot journals no strand
   needs any more. A strand is always kept when its session has a live worker,
@@ -54,6 +65,11 @@ root.
   systemd brings it straight back; without one it simply stops.
 - The daemon registers its SIGINT/SIGTERM handlers before any channel or
   socket starts, so an early kill can never bypass the graceful path.
+- A channel that stops for good — the Bot API refused the bot token —
+  ends the daemon with exit code 78 (`EX_CONFIG`) and one journal line.
+  The token has to be fixed before the daemon is started again; the
+  systemd unit does not restart it on that code (under launchd it is
+  brought back, throttled).
 
 ## doctor
 
@@ -69,10 +85,22 @@ version (the plugin sandbox prerequisite), enabled skills, linked
 identities, installed/enabled plugins, and the last backup age. Read-only;
 every check names what to do about it. Two scoping rules: the service,
 timer and `ka-agent logs` lines describe the profile's unit — when
-`KA_AGENT_DATA_DIR` points at another root, doctor says so instead of
-reporting that unit's state as this root's; and `ka-agent doctor --fix`
-applies the safe repairs only (data/secrets dirs to 0700, secret files to
-0600, one line per change) — everything else stays advisory.
+  `KA_AGENT_DATA_DIR` points at another root, doctor says so instead of
+  reporting that unit's state as this root's; and `ka-agent doctor --fix`
+  applies the safe repairs only (data/secrets dirs to 0700, secret files
+  to 0600, one line per change) — everything else stays advisory.
+- The audit chain is one of its checks: `audit chain intact (N records)`,
+  or `✗ audit chain broken at record N` naming what to run.
+
+## Audit chain
+
+`ka-agent audit verify` recomputes the audit log's hash chain: exit 0 when
+every record links to the one before it, exit 1 naming the first that
+does not. `/status` carries the chain's state (`audit_chain`) and shows a
+line when it is broken. The runtime verifies the chain the first time
+`/status` or `doctor` asks and checks each record it appends against the
+verified head; a row rewritten behind a running daemon is seen by the
+next explicit verify or restart, not by the cached state.
 
 ## First-run setup
 

@@ -11,7 +11,8 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
 - The offset persists in the store (`meta: telegram.offset`) and is advanced
   to `update_id + 1` **after** dispatch: at-least-once delivery, deduplicated
   by offset. A crash between dispatch and persist re-delivers the tail;
-  consumers are idempotent (queue single-flight, store dedupe).
+  consumers are idempotent (queue single-flight, store dedupe). The same
+  `update_id` twice inside one batch is one delivery.
 - Auth: private chats only, and `from.id` must be linked in the
   `identities` table (`ka-agent identity link telegram <id>`; the
   deprecated `telegram.allow_user_ids` migrates there on daemon start) —
@@ -20,12 +21,11 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   closes its spinner), one rate-limited stderr note per minute, and an
   audit row (`telegram:<uid>` / `telegram.unauthorized`).
 - Commands route through the shared router (`commands::route`) and never
-  reach the engine. The bot-command menu registers `/help /status /new
-  /stop /resume /model /mode /remember /forget /memory /history /remind
-  /reminders /cron /watch /calendar /skills /skill /approvals /y /n /steer
-  /cleanup /update /voice` (the shared table's `telegram` flag); `/persona
-  /effort /undo /queue /tools` also work from the phone but stay out of
-  the menu, and `/quit` refuses from any remote channel. `/watch` creates
+  reach the engine. The bot-command menu registers every command the
+  shared table flags `telegram` (a menu is per bot: it is not filtered by
+  role); `/persona /effort /undo /queue /tools` also work from the phone
+  but stay out of the menu, and `/quit` refuses from any remote channel.
+  `/watch` creates
   webhook and schedule triggers from the phone; a shell watcher (`/watch
   <when> <name> -- <command>`) is refused there and named as the terminal's.
 - `/new private` starts an incognito conversation from the phone: the
@@ -121,7 +121,9 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   callback also gets only an empty answer (it closes the spinner and
   reveals nothing), plus the audit row every unauthorized update gets.
 - On startup (after the `getMe` token check) the channel registers the
-  command list via `setMyCommands` so clients autocomplete it, and sets
+  command list via `setMyCommands` so clients autocomplete it — every
+  name matches `[a-z0-9_]{1,32}`, the only shape Telegram registers (a
+  test holds the table to it) — and sets
   the bot profile via `setMyDescription` (the empty-chat "What can this
   bot do?" screen) and `setMyShortDescription` (the chat-list blurb);
   all best-effort — a refusal never disables the channel.
@@ -135,7 +137,11 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   caption** the caption is the operator's message: it is submitted as a
   turn (👀 receipt, router, `@reference` expansion, engine) with every
   saved file riding along as `caption\n@attachments/…` refs — there is
-  no bare ack to lose the question. A failed download is a visible
+  no bare ack to lose the question. An image file is never read as text:
+  under a model whose catalog row takes images it rides along as an
+  image input, under any other model the turn's text names it as saved
+  and not attached (the stored turn keeps the bare reference in both
+  cases). A failed download is a visible
   `! [attachment] …` reply, never a silent drop.
 - Albums (media groups): messages sharing a `media_group_id` are each
   saved at once, then answered **once** after a 750 ms debounce (the
@@ -143,10 +149,13 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   Caption-less albums get one `saved N files — reference them with @…`
   ack naming every ref; an album with a caption on any member becomes
   one caption turn carrying all the refs.
-- Unsupported media kinds (`video_note`, `video`, `animation`,
-  `sticker`, `location`, `contact`) get an explicit
-  `! [media] <kind> isn't supported yet` reply (human kind names, e.g.
-  `video note`) — no turn, no 👀, never a silent drop.
+- Every message that carries no text and nothing the channel handles
+  gets an explicit `! [media] <kind> isn't supported yet` reply — a
+  known kind by its human name (`video note`, `sticker`, `dice`, `poll`),
+  a kind this build never heard of by its Bot API field, so a new one is
+  never dropped in silence — no turn, no 👀. A message that tells about
+  the chat (something pinned, someone joined, the title changed) is not
+  content and gets no reply.
 - Accepted free text gets a `👀` reaction (`setMessageReaction`) at once —
   a receipt, kept after the answer (clearing costs a call per message).
 - Engine errors render as structured cards, not raw dumps: bold
@@ -201,7 +210,9 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   write: the operator's (an admin's), refused for any other role.
 - Callback `m:<short>:y|n` settles a memory proposal card (below).
 - Bad token (getMe 401/404): one `! [auth]` message to the known chat, then
-  the channel exits (the daemon exits). Network errors: 1 s→60 s backoff.
+  the channel exits and the daemon with it, with code 78 (`EX_CONFIG`) and
+  one journal line — the token has to be fixed before it is started
+  again. Network errors: 1 s→60 s backoff, the daemon stays up.
 
 ## Outbound (TelegramSurface)
 
@@ -239,14 +250,21 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
 - Final answer: the `final_chunk` envelope (carrying its `turn` id)
   sends one message per chunk (runtime chunks ≤3800 chars at paragraph
   boundaries), or one voice note when voice out speaks it (below); the
-  surface closes unbalanced ``` fences per chunk and
-  spaces sends ≥1 s (official per-chat guidance ~1/s). Every
+  surface adds nothing to the text: a ``` fence nobody closes runs to
+  the end of its message (the shared renderer closes it, on every
+  surface), and a chunk that continues a code block the chunk before left
+  open opens it again; sends are spaced ≥1 s (official per-chat guidance
+  ~1/s). Every
   `sendMessage`/`sendMessageHTML` tolerates 429 flood control: sleep
   `retry_after` (clamped 1..=60 s) and retry exactly once — a second
-  refusal returns the error. A final chunk that still cannot be sent
-  after the retry is requeued in the outbox (`status = 'queued'`), so
-  the startup drain redelivers it after the next restart (private
-  sessions write no outbox rows — nothing to requeue). The plain-text
+  refusal returns the error. A final chunk's outbox row is `queued`
+  before anything is sent and becomes `sent` only once the channel has
+  the API's answer; a refused send marks it `failed`, which the poll
+  loop's retry pass redelivers within a cycle and the startup drain
+  after a restart; a send in flight when the daemon dies leaves the row
+  `queued` for that drain (private sessions write no rows). Only a
+  channel that reports its sends is handed a `queued` row: every other
+  surface gets the chunk as sent. The plain-text
   fallback for an over-long render splits at paragraph boundaries
   (hard-break at 4000 chars) and sends the pieces sequentially; notices
   and error cards are bounded by construction and never split.
@@ -281,11 +299,21 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   `callback_data = a:<last-12-of-id>:y|n`
   (≤64 bytes, asserted by test). Decisions answer the engine ask, audit, and
   edit the card to `[Approved]/[Denied]/[Expired]` with the keyboard removed.
-  "Always" is never offered from Telegram (gap G12).
+  A card settles whichever way the timing goes: a decision that reaches it
+  before the Bot API has answered its post is applied the moment the post
+  does, exactly one edit. Its place is kept in the store before the post
+  leaves, so a card left pending by a crash is settled when the next
+  process hears the lapse: edited when the old process had the Bot API's
+  answer, else — the message was never learned — answered by a settled
+  card posted after it (the one that stayed then only settles when
+  pressed, and a press runs nothing). "Always" is never offered from
+  Telegram (gap G12).
 - Formatting: answers are rendered by `ka_agent_core::markdown` (Telegram
   HTML subset, everything escaped first) and sent with `parse_mode: HTML`;
   a refusal (`can't parse entities`) or an over-long render falls back to
-  the plain text.
+  the plain text — so does any other refusal (a 5xx, a second 429), and
+  the journal names the Bot API code: only `can't parse entities` is
+  logged as the markup's refusal.
 - Memory proposal cards: each new `memory_propose` candidate (found by the
   runtime's maintenance tick, at most 3 per tick plus a "N more" notice) is
   posted with `✅ Remember` / `✖ Discard` (`callback_data =
