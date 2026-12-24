@@ -386,14 +386,20 @@ impl Shared {
         self.surface.emit(&Envelope::from(seq, ev, source));
     }
 
-    /// Sequence and fan out one event stamped with the source it belongs
-    /// to and with whether that conversation is private: a private
-    /// envelope still reaches the operator's own live surfaces, and no
-    /// sink that forwards text out of the process (hooks).
-    pub(super) fn emit_tagged(&self, ev: AgentEvent, source: Option<&str>, private: bool) {
+    /// Sequence and fan out one event stamped with the turn and the source
+    /// it belongs to and with whether that conversation is private: a
+    /// private envelope still reaches the operator's own live surfaces,
+    /// and no sink that forwards text out of the process (hooks).
+    pub(super) fn emit_tagged(
+        &self,
+        ev: AgentEvent,
+        turn: Option<&str>,
+        source: Option<&str>,
+        private: bool,
+    ) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         self.surface
-            .emit(&Envelope::from(seq, ev, source).private(private));
+            .emit(&Envelope::from(seq, ev, source).private(private).turn(turn));
     }
 }
 

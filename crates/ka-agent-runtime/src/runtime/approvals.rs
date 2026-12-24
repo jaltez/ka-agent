@@ -158,21 +158,25 @@ impl Runtime {
             if let Some(st) = self.user_handle(&asking)
                 && let Some((ask_id, port)) = ask_target(&self.sh, &st, &id)
             {
+                // The ask leaves the pending set before the engine learns
+                // of the deny (see the Deny arm of `decide` below).
+                {
+                    let mut g = st.lock();
+                    if let Some(live) = g.live.as_mut() {
+                        live.pending_asks.remove(&id);
+                    }
+                    if g.session.status == SessionStatus::AwaitingApproval {
+                        let from = g.session.status;
+                        g.session
+                            .transition(SessionStatus::Running)
+                            .map_err(|t| illegal_session(from, t))
+                            .ok();
+                    }
+                    delegate::forget_ask(&self.sh, &id, true);
+                }
                 answer_ask(&port, ask_id, ApprovalDecision::Deny, ask_options(&row))
                     .await
                     .ok();
-                let mut g = st.lock();
-                if let Some(live) = g.live.as_mut() {
-                    live.pending_asks.remove(&id);
-                }
-                if g.session.status == SessionStatus::AwaitingApproval {
-                    let from = g.session.status;
-                    g.session
-                        .transition(SessionStatus::Running)
-                        .map_err(|t| illegal_session(from, t))
-                        .ok();
-                }
-                delegate::forget_ask(&self.sh, &id, true);
             }
             self.sh
                 .store
@@ -222,7 +226,11 @@ impl Runtime {
             ApprovalDecision::Deny => ApprovalStatus::Denied,
         };
         if status == ApprovalStatus::Denied {
-            answer_ask(&port, ask_id, decision, ask_options(&row)).await?;
+            // Everything settles before the engine is released, as on the
+            // Allow path ([`Self::answer_allow`]). Answering first let the
+            // worker end its turn while the ask still sat in the pending
+            // set: the finish handler's orphan sweep then settled and
+            // audited the same deny a second time.
             self.sh
                 .store
                 .decide_approval(&id, status, ka_agent_core::now_ms())?;
@@ -236,18 +244,22 @@ impl Runtime {
                 id: approval_id.to_string(),
                 status: format!("{status:?}"),
             });
-            let mut g = st.lock();
-            if let Some(live) = g.live.as_mut() {
-                live.pending_asks.remove(&id);
+            {
+                let mut g = st.lock();
+                if let Some(live) = g.live.as_mut() {
+                    live.pending_asks.remove(&id);
+                }
+                if g.session.status == SessionStatus::AwaitingApproval {
+                    let from = g.session.status;
+                    g.session
+                        .transition(SessionStatus::Running)
+                        .map_err(|t| illegal_session(from, t))?;
+                }
             }
-            if g.session.status == SessionStatus::AwaitingApproval {
-                let from = g.session.status;
-                g.session
-                    .transition(SessionStatus::Running)
-                    .map_err(|t| illegal_session(from, t))?;
-            }
-            drop(g);
             delegate::forget_ask(&self.sh, &id, true);
+            // On an answer error the deny is recorded and the engine's own
+            // ask expiry declines it: fail closed, as for Allow.
+            answer_ask(&port, ask_id, decision, ask_options(&row)).await?;
             return Ok(());
         }
         // The one Allow settle site: every allow-class path — an operator
@@ -613,6 +625,15 @@ impl Runtime {
             };
             for (id, port, ask_id) in answers {
                 self.audit_for(&actor, audit_actions::APPROVAL_EXPIRE, &id, None)?;
+                // Off the pending set before the engine learns of the
+                // decline, so the turn it may end finds no orphan to settle
+                // a second time (as in `decide`'s Deny arm).
+                {
+                    let mut g = st.lock();
+                    if let Some(live) = g.live.as_mut() {
+                        live.pending_asks.remove(&ApprovalId(id.clone()));
+                    }
+                }
                 // Fail closed by shape: the decline is the ask's own last
                 // option — index 2 only for the permission triple.
                 let options = self.approval_options(&id);
@@ -623,10 +644,6 @@ impl Runtime {
                     id: id.clone(),
                     status: format!("{:?}", ApprovalStatus::Expired),
                 });
-                let mut g = st.lock();
-                if let Some(live) = g.live.as_mut() {
-                    live.pending_asks.remove(&ApprovalId(id));
-                }
             }
             // An expired ask while the session sat in `awaiting_approval` is
             // the end of that wait: with nothing else pending the turn must

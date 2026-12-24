@@ -273,6 +273,14 @@ fn history_remember_forget_flow() {
         !compiled.contains("concise answers"),
         "compiled memory still has it:\n{compiled}"
     );
+    // Neither does its mirror under the data dir — the `/memory` report
+    // above compiled the fact into it, and the forget used to leave it
+    // there.
+    let mirrored = std::fs::read_to_string(root.join("data/memory/MEMORY.md")).unwrap();
+    assert!(
+        !mirrored.contains("concise answers"),
+        "the mirrored compile still has it:\n{mirrored}"
+    );
     // The memory git repo recorded both operations.
     let log = std::process::Command::new("git")
         .arg("-C")

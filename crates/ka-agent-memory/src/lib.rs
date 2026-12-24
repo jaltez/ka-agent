@@ -352,7 +352,10 @@ impl MemoryStore {
         Ok(self.compile_inner(budget_bytes, "", CompileScope::Full)?.1)
     }
 
-    /// Compile and install to `<engine_config_ka_dir>/MEMORY.md`, creating the dir.
+    /// Compile and install to `<engine_config_ka_dir>/MEMORY.md`, creating
+    /// the dir, and mirror the same text to `<root>/MEMORY.md`: the two
+    /// are the one compiled memory, and neither may lag the other (the
+    /// mirror is what a person reads; the engine never opens it).
     /// `preamble` (e.g. the operator's timezone) goes right after the header
     /// line and counts against the budget; empty means none.
     pub fn install_compiled(
@@ -364,6 +367,7 @@ impl MemoryStore {
         let (report, text) = self.compile_inner(budget_bytes, preamble, CompileScope::Full)?;
         std::fs::create_dir_all(engine_config_ka_dir)?;
         std::fs::write(engine_config_ka_dir.join("MEMORY.md"), &text)?;
+        std::fs::write(self.root.join("MEMORY.md"), &text)?;
         Ok(report)
     }
 
@@ -1360,6 +1364,12 @@ mod tests {
             installed,
             store.compiled_text(DEFAULT_BUDGET_BYTES).unwrap()
         );
+        // The same text is mirrored into the store: one compiled memory,
+        // never one copy lagging the other.
+        assert_eq!(
+            std::fs::read_to_string(root.join("MEMORY.md")).unwrap(),
+            installed
+        );
 
         // A preamble lands right after the header line and fits the budget.
         let pre = "Operator timezone: Europe/Madrid (UTC+02:00 now).";
@@ -1369,6 +1379,48 @@ mod tests {
         assert_eq!(lines.nth(1), Some(pre));
         assert!(installed.contains("prefers concise answers"));
         assert!(report.total_bytes <= 200, "{installed}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("MEMORY.md")).unwrap(),
+            installed
+        );
+    }
+
+    /// A forgotten entry leaves both copies of the compiled memory. The
+    /// mirror used to be written by `compile` alone (the `/memory`
+    /// report), so it kept the last report's compile — the fact included
+    /// — while the engine's copy moved on.
+    #[test]
+    fn forgetting_an_entry_updates_the_mirror_with_the_engine_copy() {
+        let root = tmp_root("forget-mirror");
+        let store = MemoryStore::open(&root).unwrap();
+        let id = store
+            .add(MemoryFile::Facts, "likes tea", "operator", None)
+            .unwrap();
+        let target = root.join("engine-config/ka");
+        store
+            .install_compiled(&target, DEFAULT_BUDGET_BYTES, "")
+            .unwrap();
+        // `/memory`: a report compile, mirroring the store.
+        store.compile(DEFAULT_BUDGET_BYTES).unwrap();
+        let mirror = root.join("MEMORY.md");
+        assert!(
+            std::fs::read_to_string(&mirror)
+                .unwrap()
+                .contains("likes tea")
+        );
+
+        assert!(store.remove(id.as_str()).unwrap());
+        store
+            .install_compiled(&target, DEFAULT_BUDGET_BYTES, "")
+            .unwrap();
+        for path in [target.join("MEMORY.md"), mirror] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains("likes tea"),
+                "{} still has it:\n{text}",
+                path.display()
+            );
+        }
     }
 
     #[test]

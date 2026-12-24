@@ -373,11 +373,13 @@ pub(super) async fn drain_queue(
     // delegate's report is runtime-authored, not something anyone said: no
     // echo.
     if !delegate::is_report(&item.text) {
+        // No turn yet: the inbound echo precedes the turn it starts.
         sh.emit_tagged(
             AgentEvent::Inbound {
                 source: item.source.clone(),
                 text: item.text.clone(),
             },
+            None,
             None,
             private,
         );
@@ -1270,6 +1272,7 @@ impl Runtime {
                 source: source.to_string(),
                 text: text.to_string(),
             },
+            None,
             None,
             private,
         );

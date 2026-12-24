@@ -305,6 +305,23 @@ async fn an_ask_with_its_own_options_is_answered_by_them() {
     wait_for("the third turn to settle", idle).await;
     let line = s.answer_for("ask_3").unwrap();
     assert!(line.contains(r#""choice":3"#), "not the decline: {line}");
+    // One decision, one row. The worker ends its turn the moment it reads
+    // the decline; the finish handler's orphan sweep used to find the ask
+    // still pending and settle it a second time (`deny: its turn already
+    // finished`) beside the operator's own row.
+    let decided: Vec<_> = s
+        .store
+        .recent_audit(50)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.action == "approval.decide" && row.subject == third)
+        .map(|row| row.detail)
+        .collect();
+    assert_eq!(
+        decided,
+        [Some("Deny".into())],
+        "a deny by hand writes exactly one approval.decide row"
+    );
 
     s.rt.handle_message("fourth", "console").await.unwrap();
     let fourth = wait_for("the fourth card", || {

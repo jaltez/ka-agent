@@ -77,6 +77,32 @@ pub fn split_final_text(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// Whether the channel behind a turn's source reports how its sends went:
+/// it answers each `FinalChunk` by settling the chunk's outbox row itself
+/// — `sent` once the API took the message, `failed` when it did not.
+/// Telegram and WhatsApp do; Matrix, Slack and Discord and the local chat
+/// surfaces (console, web, terminals) never touch the outbox.
+pub(crate) fn channel_settles_outbox(source: Option<&str>) -> bool {
+    source.is_some_and(|s| s.starts_with("telegram:") || s.starts_with("whatsapp:"))
+}
+
+/// Write one final chunk's outbox row at the `idle` handoff: the durable
+/// copy the next start's drain delivers (SEED §3.7). `settled_by_channel`
+/// is [`channel_settles_outbox`] for the turn's source: a channel that
+/// reports its sends settles the row when the API answers, so the row
+/// stays `queued` from here — a crash while the send is in flight finds
+/// it undelivered and redelivers it. Where nothing reports, the handoff
+/// is the row's last word: it is marked sent now, since a `queued` row
+/// nobody settles would come back from every later start's drain.
+fn handoff_chunk(sh: &Shared, turn: &TurnId, index: u32, text: &str, settled_by_channel: bool) {
+    sh.store
+        .push_chunk(&OutboxChunk::new(turn.clone(), index, text.to_string()))
+        .ok();
+    if !settled_by_channel {
+        sh.store.mark_sent(turn, index, index as i64).ok();
+    }
+}
+
 /// How the engine words its grant-only ask (the bash gate's `Gate::Allow`
 /// arm): the permission gate already allowed the call; only the paths it
 /// needs beyond the sandbox policy are left to decide.
@@ -252,11 +278,12 @@ impl TurnAnnouncements {
     }
 }
 
-/// Where one worker's events go: the source of the turn they belong to and
-/// the conversation's privacy — one stamping for every event of a cycle,
-/// and for a delegate child's events with it.
+/// Where one worker's events go: the turn they belong to, the source of
+/// that turn and the conversation's privacy — one stamping for every
+/// event of a cycle, and for a delegate child's events with it.
 #[derive(Clone)]
 pub(super) struct Stamp {
+    turn: Option<TurnId>,
     source: Option<String>,
     private: bool,
 }
@@ -268,6 +295,7 @@ impl Stamp {
         let g = st.lock();
         let live = g.live.as_ref();
         Self {
+            turn: live.and_then(|l| l.current_turn.clone()),
             source: live
                 .and_then(|l| l.current_turn_delivery.clone())
                 .or_else(|| live.and_then(|l| l.current_turn_source.clone())),
@@ -276,7 +304,12 @@ impl Stamp {
     }
 
     pub(super) fn emit(&self, sh: &Shared, ev: AgentEvent) {
-        sh.emit_tagged(ev, self.source.as_deref(), self.private);
+        sh.emit_tagged(
+            ev,
+            self.turn.as_ref().map(|t| t.as_str()),
+            self.source.as_deref(),
+            self.private,
+        );
     }
 }
 
@@ -630,7 +663,12 @@ pub(super) async fn ask_arrival(
                 if escalated {
                     // The admin queue: no turn source, so every operator
                     // surface sees it.
-                    sh.emit_tagged(card.to_event(), None, stamp.private);
+                    sh.emit_tagged(
+                        card.to_event(),
+                        stamp.turn.as_ref().map(|t| t.as_str()),
+                        None,
+                        stamp.private,
+                    );
                     stamp.emit(
                         sh,
                         AgentEvent::Notice {
@@ -642,7 +680,12 @@ pub(super) async fn ask_arrival(
                     );
                 } else {
                     // The acting user's own card, on their surface.
-                    sh.emit_tagged(card.to_event(), stamp.source.as_deref(), stamp.private);
+                    sh.emit_tagged(
+                        card.to_event(),
+                        stamp.turn.as_ref().map(|t| t.as_str()),
+                        stamp.source.as_deref(),
+                        stamp.private,
+                    );
                 }
             }
             return;
@@ -808,12 +851,15 @@ pub(super) async fn drive(
         if !is_current() {
             continue;
         }
-        // Turn-scoped events carry the source they belong to: surfaces with
-        // per-identity delivery route replies to the originating chat.
-        let (turn_source, private, delivery) = {
+        // Turn-scoped events carry the turn they belong to and the source
+        // they belong to: surfaces with per-identity delivery route replies
+        // to the originating chat, and a journal line that carries no turn
+        // of its own (an error) still names it.
+        let (turn_id, turn_source, private, delivery) = {
             let g = st.lock();
             let live = g.live.as_ref();
             (
+                live.and_then(|l| l.current_turn.clone()),
                 live.and_then(|l| l.current_turn_source.clone()),
                 g.session.private,
                 live.and_then(|l| l.current_turn_delivery.clone()),
@@ -821,7 +867,14 @@ pub(super) async fn drive(
         };
         // A member's scheduled turn answers on their own surfaces.
         let stamp = delivery.or_else(|| turn_source.clone());
-        let emit = |ev: AgentEvent| sh.emit_tagged(ev, stamp.as_deref(), private);
+        let emit = |ev: AgentEvent| {
+            sh.emit_tagged(
+                ev,
+                turn_id.as_ref().map(|t| t.as_str()),
+                stamp.as_deref(),
+                private,
+            )
+        };
         // Any event is activity: the idle reap's clock resets.
         {
             let mut g = st.lock();
@@ -1077,6 +1130,7 @@ pub(super) async fn drive(
                     )
                 };
                 let stamp = Stamp {
+                    turn: Some(turn.clone()),
                     source: stamp.clone(),
                     private,
                 };
@@ -1224,12 +1278,14 @@ pub(super) async fn drive(
                 // text lived only in the in-memory buffer. The rows are
                 // cumulative — every finish rewrites them from the whole
                 // buffered text — and `idle` still owns the actual
-                // handoff: it re-pushes the final split and marks the rows
-                // sent as its `FinalChunk` events go out. A send that is
-                // refused later goes to `failed`, which the channel's
-                // retry pass redelivers in-run. Private conversations
-                // write no rows (their answers never outlive the session;
-                // delivery rides the FinalChunk events only).
+                // handoff: it re-pushes the final split before its
+                // `FinalChunk` events go out, and the rows become `sent`
+                // only through the delivering channel's own report
+                // ([`handoff_chunk`]). A send that is refused goes to
+                // `failed`, which the channel's retry pass redelivers
+                // in-run. Private conversations write no rows (their
+                // answers never outlive the session; delivery rides the
+                // FinalChunk events only).
                 if let Some(tid) = turn_result {
                     let silent = full_text.trim_start().starts_with("[SILENT]");
                     if !private && !silent && !full_text.trim().is_empty() {
@@ -1343,7 +1399,7 @@ pub(super) async fn drive(
                 // `[SILENT]`: a scheduled turn with nothing to say delivers
                 // nothing (the turn still finishes).
                 let silent = text.trim_start().starts_with("[SILENT]");
-                let (scheduled, briefing) = {
+                let (scheduled, briefing, settled_by_channel) = {
                     let g = st.lock();
                     let source = g
                         .live
@@ -1352,6 +1408,7 @@ pub(super) async fn drive(
                     (
                         source.is_some_and(|s| is_scheduled(Some(s))),
                         source == Some(crate::briefing::SOURCE),
+                        channel_settles_outbox(source),
                     )
                 };
                 // The briefing's header travels with its answer, and a
@@ -1388,11 +1445,7 @@ pub(super) async fn drive(
                         // the answer — a private conversation delivers
                         // through the FinalChunk events only.
                         if !private {
-                            let mut oc = OutboxChunk::new(tid.clone(), i as u32, chunk.clone());
-                            sh.store.push_chunk(&oc).ok();
-                            oc.status = ka_agent_core::OutboxStatus::Sent;
-                            oc.channel_message_id = Some(i as i64);
-                            sh.store.mark_sent(&oc.turn, oc.chunk_index, i as i64).ok();
+                            handoff_chunk(&sh, tid, i as u32, chunk, settled_by_channel);
                         }
                         let index = if parts.len() > 1 { i as u32 + 1 } else { 1 };
                         emit(AgentEvent::FinalChunk {
@@ -1475,8 +1528,8 @@ pub(super) async fn drive(
                     // earns one nudge; a nudge turn never nudges again —
                     // that is the loop bound), and when the re-ask comes
                     // back empty too, deliver an explicit message through
-                    // the hardened chunk pipeline — a queued outbox row
-                    // plus a FinalChunk — never a bare Notice, which a
+                    // the hardened chunk pipeline — an outbox row plus
+                    // a FinalChunk — never a bare Notice, which a
                     // surface with no known chat drops on the floor.
                     if text.trim().is_empty()
                         && let Some(tid) = &turn_id
@@ -1544,9 +1597,7 @@ pub(super) async fn drive(
                             }
                             give_up.push_str("\n\n/retry or rephrase.");
                             if !private {
-                                let oc = OutboxChunk::new(tid.clone(), 0, give_up.clone());
-                                sh.store.push_chunk(&oc).ok();
-                                sh.store.mark_sent(tid, 0, 0).ok();
+                                handoff_chunk(&sh, tid, 0, &give_up, settled_by_channel);
                             }
                             emit(AgentEvent::FinalChunk {
                                 index: 1,
