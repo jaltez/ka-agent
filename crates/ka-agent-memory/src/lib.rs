@@ -340,11 +340,14 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Compile and mirror to `<root>/MEMORY.md`.
-    pub fn compile(&self, budget_bytes: usize) -> Result<CompileReport, Error> {
-        let (report, text) = self.compile_inner(budget_bytes, "", CompileScope::Full)?;
-        std::fs::write(self.root.join("MEMORY.md"), &text)?;
-        Ok(report)
+    /// What a full compile produces, `preamble` included, writing nothing:
+    /// the report `/memory`, the doctor and a candidate's preview show.
+    /// The compiled memory's two copies are written by
+    /// [`Self::install_compiled`] alone, so neither can lag the other.
+    pub fn report(&self, budget_bytes: usize, preamble: &str) -> Result<CompileReport, Error> {
+        Ok(self
+            .compile_inner(budget_bytes, preamble, CompileScope::Full)?
+            .0)
     }
 
     /// Compile without writing anything (tests, dry runs).
@@ -1315,10 +1318,10 @@ mod tests {
         // omission note (plus a few spare bytes that are still too few for
         // the Preferences header): preferences and facts must be dropped.
         let budget = header + profile_section + note.len() + 6;
-        let report = store.compile(budget).unwrap();
+        let report = store.report(budget, "").unwrap();
         assert!(report.truncated);
         assert!(report.total_bytes <= budget);
-        let small = std::fs::read_to_string(root.join("MEMORY.md")).unwrap();
+        let small = store.compiled_text(budget).unwrap();
         assert_eq!(small.len(), report.total_bytes);
         assert!(small.contains("profile line 0 padding"));
         assert!(small.contains("profile line 2 padding"));
@@ -1400,14 +1403,16 @@ mod tests {
         store
             .install_compiled(&target, DEFAULT_BUDGET_BYTES, "")
             .unwrap();
-        // `/memory`: a report compile, mirroring the store.
-        store.compile(DEFAULT_BUDGET_BYTES).unwrap();
+        // `/memory`: a report compile writes nothing, and the two copies
+        // stay the install's — equal, and neither the report's to touch.
+        store
+            .report(DEFAULT_BUDGET_BYTES, "a preamble the report shows\n")
+            .unwrap();
         let mirror = root.join("MEMORY.md");
-        assert!(
-            std::fs::read_to_string(&mirror)
-                .unwrap()
-                .contains("likes tea")
-        );
+        let installed = std::fs::read_to_string(target.join("MEMORY.md")).unwrap();
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), installed);
+        assert!(installed.contains("likes tea"));
+        assert!(!installed.contains("a preamble the report shows"));
 
         assert!(store.remove(id.as_str()).unwrap());
         store

@@ -604,10 +604,16 @@ pub fn doctor(
     }
 
     // Memory: compiled under a byte budget; past it entries are left out
-    // without anyone noticing unless we say so.
+    // without anyone noticing unless we say so. Measured, never written:
+    // doctor reads.
     if paths.root().join("memory").is_dir()
         && let Ok(mem) = ka_agent_memory::MemoryStore::open(&paths.root().join("memory"))
-        && let Ok(report) = mem.compile(ka_agent_memory::DEFAULT_BUDGET_BYTES)
+        && let Ok(report) = mem.report(
+            ka_agent_memory::DEFAULT_BUDGET_BYTES,
+            &cfg.as_ref()
+                .map(ka_agent_runtime::memory_preamble)
+                .unwrap_or_default(),
+        )
     {
         let line = format!(
             "memory {:.1} of {:.1} KB",

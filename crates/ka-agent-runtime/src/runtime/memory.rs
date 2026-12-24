@@ -507,14 +507,16 @@ impl Runtime {
         Ok(updated)
     }
 
-    /// `/memory`: what is injected and at what budget.
+    /// `/memory`: what is injected and at what budget — a compile that
+    /// writes nothing.
     pub fn memory_report_for(
         &self,
         who: &Principal,
     ) -> Result<ka_agent_memory::CompileReport, Error> {
-        Ok(self
-            .memory_store(&who.username)?
-            .compile(ka_agent_memory::DEFAULT_BUDGET_BYTES)?)
+        Ok(self.memory_store(&who.username)?.report(
+            ka_agent_memory::DEFAULT_BUDGET_BYTES,
+            &memory_preamble(&self.cfg()),
+        )?)
     }
 
     /// Accepted memory entries, newest first, for the web memory view.
@@ -927,7 +929,10 @@ impl Runtime {
     > {
         let file = Self::memory_file_of(row.file.as_deref())?;
         let memory = self.memory_store(&row.username)?;
-        let before = memory.compile(ka_agent_memory::DEFAULT_BUDGET_BYTES)?;
+        let before = memory.report(
+            ka_agent_memory::DEFAULT_BUDGET_BYTES,
+            &memory_preamble(&self.cfg()),
+        )?;
         let (preview, after) =
             memory.dry_run_add(file, &row.text, ka_agent_memory::DEFAULT_BUDGET_BYTES)?;
         Ok((preview, before.total_bytes, after))
