@@ -563,14 +563,20 @@ pub(crate) fn track_card(pending: &mut Option<PendingCard>, ev: &AgentEvent) {
     }
 }
 
-/// What Tab completion needs: the workspace `@paths` resolve against, and
-/// the `/model` selector table, read once from the registry cache (no
-/// fetch; empty without one — Tab then offers commands only).
+/// What Tab completion needs: the workspace `@paths` resolve against, the
+/// `/model` selector table, read once from the registry cache (no fetch;
+/// empty without one — Tab then offers commands only), and the commands
+/// the local surface may run. A local surface is the operator
+/// (`Runtime::principal_for_source`), so the table is every command.
 pub(crate) fn completion_context(
     backend: &Backend,
     paths: &Paths,
     config: &Path,
-) -> (PathBuf, crate::term::complete::Models) {
+) -> (
+    PathBuf,
+    crate::term::complete::Models,
+    crate::term::complete::Commands,
+) {
     let workspace = match backend {
         Backend::Local { host, .. } => host
             .runtime
@@ -579,9 +585,19 @@ pub(crate) fn completion_context(
             .map(|c| c.workspace_path())
             .unwrap_or_else(|_| PathBuf::from(".")),
     };
+    let operator = ka_agent_core::Principal::operator();
+    let commands = match backend {
+        Backend::Local { host, .. } => {
+            crate::term::complete::Commands::for_role(&host.runtime, &operator.role)
+        }
+        // Attached: the daemon routes the terminal's lines as the operator
+        // too, and there is no local runtime to ask.
+        Backend::Attached { .. } => crate::term::complete::Commands::operator(),
+    };
     (
         workspace,
         crate::term::complete::Models::from_registry_cache(paths.root()),
+        commands,
     )
 }
 
@@ -600,8 +616,8 @@ pub async fn chat(config: PathBuf, scenario: Option<PathBuf>) -> std::process::E
     // The inline client (plan 3.1) takes over the same loop when both ends
     // are TTYs; the piped path keeps the line reader untouched.
     let mut terminal = if interactive {
-        let (ws, models) = completion_context(&backend, &paths, &config);
-        crate::term::Terminal::start(ws, persona_name(), String::new(), models)
+        let (ws, models, commands) = completion_context(&backend, &paths, &config);
+        crate::term::Terminal::start(ws, persona_name(), String::new(), models, commands)
     } else {
         None
     };

@@ -158,7 +158,7 @@ async fn skill_review(ctx: Ctx<'_>, verb: &str, arg: &str) -> Outcome {
     }
 }
 
-/// `/skill-doctor`: per-skill context cost and attach counts. The engine
+/// `/skill_doctor`: per-skill context cost and attach counts. The engine
 /// assembles the prompt, so token figures are labeled estimates (bytes/4).
 pub(super) fn run_skill_doctor<'a>(ctx: Ctx<'a>) -> CmdFuture<'a> {
     Box::pin(async move {

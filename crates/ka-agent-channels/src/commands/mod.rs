@@ -6,7 +6,9 @@
 //! One table drives everything: [`COMMANDS`] lists every command with its
 //! aliases, reach, Telegram-menu flag and handler; [`route`], [`help_text`],
 //! [`help_for`] and the Telegram `setMyCommands` menu all iterate it, so
-//! help, menu and routing can never drift apart.
+//! help, menu and routing can never drift apart. Help, the typo
+//! suggestion and terminal completion show a sender only what `route`
+//! lets them run ([`commands_for`]).
 
 mod approvals;
 mod memory;
@@ -338,10 +340,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: skills::run_skill,
     },
     CommandSpec {
-        name: "skill-doctor",
+        name: "skill_doctor",
         args: "",
         summary: "skills: context cost and attach counts",
-        example: "/skill-doctor",
+        example: "/skill_doctor",
         telegram: true,
         aliases: &[],
         reach: Reach::Everywhere,
@@ -541,10 +543,45 @@ fn run_keys<'a>(_ctx: Ctx<'a>) -> CmdFuture<'a> {
     Box::pin(async move { Outcome::Reply(keys_text()) })
 }
 
-/// One line per command: `/name args — summary`.
-pub fn help_text() -> String {
-    let mut out = COMMANDS
+/// The commands one role may use, in table order: the single rule `route`
+/// enforces. Admin gets every command; a subject gets its configured list
+/// (by name or alias) plus the `help`/`status` floor, and the hard
+/// admin-only set stays unreachable whatever the list says. `/help`, the
+/// typo suggestion, the Telegram picker gate and terminal completion all
+/// read it, so none can offer what routing refuses.
+pub fn commands_for<'a>(
+    runtime: &'a Runtime,
+    role: &str,
+) -> impl Iterator<Item = &'static CommandSpec> + use<'a> {
+    let granted = (!role_is_admin(role)).then(|| runtime.effective_role(role).commands);
+    COMMANDS
         .iter()
+        .filter(move |c| granted.as_deref().is_none_or(|g| permitted(g, c)))
+}
+
+fn role_is_admin(role: &str) -> bool {
+    role == ka_agent_core::ADMIN_ROLE
+}
+
+/// `model` is permission-filtered per caller (the group allowlist), so it
+/// left the hard admin-only set with the team edition.
+const ADMIN_ONLY: &[&str] = &["update", "keys", "quit", "persona", "config"];
+const FLOOR: &[&str] = &["help", "status"];
+
+/// A non-admin role's grant list against one command. An empty list means
+/// every non-admin-only command.
+fn permitted(granted: &[String], spec: &CommandSpec) -> bool {
+    !ADMIN_ONLY.contains(&spec.name)
+        && (granted.is_empty()
+            || granted
+                .iter()
+                .any(|c| c == spec.name || spec.aliases.contains(&c.as_str()))
+            || FLOOR.contains(&spec.name))
+}
+
+/// One line per command the sender may use: `/name args — summary`.
+pub fn help_text(runtime: &Runtime, role: &str) -> String {
+    let mut out = commands_for(runtime, role)
         .map(|c| {
             if c.args.is_empty() {
                 format!("/{} — {}", c.name, c.summary)
@@ -560,51 +597,32 @@ pub fn help_text() -> String {
     out
 }
 
-/// `/help <name>`: usage, summary, example. Resolves aliases too.
-pub fn help_for(name: &str) -> Option<String> {
-    let c = COMMANDS
-        .iter()
-        .find(|c| c.name == name || c.aliases.contains(&name))?;
+/// `/help <name>`: usage, summary, example. Resolves aliases too. `None`
+/// for a command this sender may not use — as unknown as one that does
+/// not exist.
+pub fn help_for(runtime: &Runtime, role: &str, name: &str) -> Option<String> {
+    let c = commands_for(runtime, role).find(|c| c.name == name || c.aliases.contains(&name))?;
     Some(format!(
         "/{} {}\n{}\nexample: {}",
         c.name, c.args, c.summary, c.example
     ))
 }
 
-/// Whether one role may use a command by name (or alias): admin always
-/// can; a subject gets its configured list plus the `help`/`status` floor,
-/// and the hard admin-only set stays unreachable whatever the list says.
+/// Whether one role may use a command by name (or alias).
 pub fn allowed_for(runtime: &Runtime, role: &str, name: &str) -> bool {
-    if role == ka_agent_core::ADMIN_ROLE {
-        return true;
-    }
-    // `model` is permission-filtered per caller (the group allowlist), so it
-    // left the hard admin-only set with the team edition.
-    const ADMIN_ONLY: &[&str] = &["update", "keys", "quit", "persona", "config"];
-    const FLOOR: &[&str] = &["help", "status"];
-    let Some(spec) = COMMANDS
-        .iter()
-        .find(|c| c.name == name || c.aliases.contains(&name))
-    else {
-        return false;
-    };
-    if ADMIN_ONLY.contains(&spec.name) {
-        return false;
-    }
-    let allowed = runtime.effective_role(role).commands;
-    allowed.is_empty()
-        || allowed
+    role_is_admin(role)
+        || COMMANDS
             .iter()
-            .any(|c| c == spec.name || spec.aliases.contains(&c.as_str()))
-        || FLOOR.contains(&spec.name)
+            .find(|c| c.name == name || c.aliases.contains(&name))
+            .is_some_and(|c| permitted(&runtime.effective_role(role).commands, c))
 }
 
 /// The command a mistyped word most likely meant: the closest name or
-/// alias within a typo or two (one for short words, none for the very
-/// short). `None` when nothing is close.
-fn closest_command(name: &str) -> Option<&'static str> {
+/// alias this role may use, within a typo or two (one for short words,
+/// none for the very short). `None` when nothing is close.
+fn closest_command(runtime: &Runtime, role: &str, name: &str) -> Option<&'static str> {
     let mut best: Option<(usize, &'static str)> = None;
-    for c in COMMANDS {
+    for c in commands_for(runtime, role) {
         for candidate in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
             let d = edit_distance(name, candidate);
             let limit = match candidate.len() {
@@ -657,7 +675,12 @@ pub async fn route(runtime: &Runtime, source: &str, text: &str) -> Outcome {
         .iter()
         .find(|c| c.name == name || c.aliases.contains(&name))
     else {
-        return Outcome::Reply(match closest_command(name) {
+        // The suggestion offers only what this sender may use (an unlinked
+        // identity has no role, so no suggestion).
+        let near = runtime
+            .role_for_source(source)
+            .and_then(|role| closest_command(runtime, &role, name));
+        return Outcome::Reply(match near {
             Some(near) => {
                 format!("unknown command {word} — did you mean /{near}? (/help lists them all)")
             }
@@ -724,12 +747,19 @@ mod tests {
     use ka_agent_store::Store;
     use std::sync::Arc;
 
+    const ADMIN: &str = ka_agent_core::ADMIN_ROLE;
+
     struct NullSurface;
     impl Surface for NullSurface {
         fn emit(&self, _env: &ka_agent_runtime::Envelope) {}
     }
 
     fn test_runtime() -> Runtime {
+        test_runtime_with(Vec::new())
+    }
+
+    /// A runtime whose config defines `roles`.
+    fn test_runtime_with(roles: Vec<ka_agent_core::config::RoleSpec>) -> Runtime {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ka-cmd-{}-{}",
@@ -740,6 +770,7 @@ mod tests {
         let store = Arc::new(Store::open(&dir.join("state.db")).unwrap());
         let cfg = DaemonConfig {
             workspace: dir.clone(),
+            roles,
             ..DaemonConfig::default()
         };
         Runtime::new(
@@ -794,7 +825,11 @@ mod tests {
             );
         }
         // /btw needs its question; without one it explains the usage.
-        assert!(help_for("btw").unwrap().contains("/btw <question>"));
+        assert!(
+            help_for(&test_runtime(), ADMIN, "btw")
+                .unwrap()
+                .contains("/btw <question>")
+        );
     }
 
     #[tokio::test]
@@ -811,27 +846,126 @@ mod tests {
 
     #[test]
     fn help_lists_every_command_with_usage() {
+        let runtime = test_runtime();
         for c in COMMANDS {
             assert!(
-                help_text().contains(&format!("/{}", c.name)),
+                help_text(&runtime, ADMIN).contains(&format!("/{}", c.name)),
                 "/{} missing from help",
                 c.name
             );
             assert!(!c.summary.is_empty());
         }
-        assert!(help_text().contains("Tip: just talk to me"));
-        assert!(help_for("remind").unwrap().contains("/remind <when>"));
-        assert!(help_for("nope").is_none());
+        assert!(help_text(&runtime, ADMIN).contains("Tip: just talk to me"));
+        assert!(
+            help_for(&runtime, ADMIN, "remind")
+                .unwrap()
+                .contains("/remind <when>")
+        );
+        assert!(help_for(&runtime, ADMIN, "nope").is_none());
     }
 
     #[test]
     fn help_for_resolves_aliases() {
-        assert!(help_for("start").unwrap().contains("list commands"));
+        let runtime = test_runtime();
         assert!(
-            help_for("exit")
+            help_for(&runtime, ADMIN, "start")
+                .unwrap()
+                .contains("list commands")
+        );
+        assert!(
+            help_for(&runtime, ADMIN, "exit")
                 .unwrap()
                 .contains("leave the terminal chat")
         );
+    }
+
+    /// A runtime whose config defines one role with exactly `commands`.
+    fn runtime_with_role(name: &str, commands: &[&str]) -> Runtime {
+        test_runtime_with(vec![ka_agent_core::config::RoleSpec {
+            name: name.into(),
+            mode: "readonly".into(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            ..ka_agent_core::config::RoleSpec::default()
+        }])
+    }
+
+    #[test]
+    fn help_shows_a_role_exactly_its_commands_and_the_floor() {
+        let runtime = runtime_with_role("dev", &["remind", "history", "skills"]);
+        let help = help_text(&runtime, "dev");
+        let listed: Vec<&str> = help
+            .lines()
+            .filter_map(|l| l.strip_prefix('/'))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(listed, ["help", "status", "history", "remind", "skills"]);
+        // A topic outside the list is as unknown as one that does not exist,
+        // whether it is merely unlisted or hard admin-only.
+        for topic in ["config", "keys", "model", "nope"] {
+            assert!(help_for(&runtime, "dev", topic).is_none(), "{topic}");
+        }
+        assert!(
+            help_for(&runtime, "dev", "skills")
+                .unwrap()
+                .contains("/skills")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typo_suggests_only_what_the_sender_may_use() {
+        let runtime = runtime_with_role("dev", &["remind"]);
+        runtime
+            .store()
+            .link_identity_as("telegram", "7", "test", "dev")
+            .unwrap();
+        // `history` is a typo away, but not this role's: no suggestion.
+        assert_eq!(
+            route(&runtime, "telegram:7", "/historie").await,
+            Outcome::Reply("unknown command /historie — /help lists them".into())
+        );
+        assert_eq!(
+            route(&runtime, "telegram:7", "/remnd").await,
+            Outcome::Reply(
+                "unknown command /remnd — did you mean /remind? (/help lists them all)".into()
+            )
+        );
+        // The floor is suggestible; the operator sees everything.
+        assert_eq!(
+            route(&runtime, "telegram:7", "/statu").await,
+            Outcome::Reply(
+                "unknown command /statu — did you mean /status? (/help lists them all)".into()
+            )
+        );
+        assert!(matches!(
+            route(&runtime, "console", "/historie").await,
+            Outcome::Reply(r) if r.contains("did you mean /history?")
+        ));
+        // `/help config` names nothing to the subject.
+        assert_eq!(
+            route(&runtime, "telegram:7", "/help config").await,
+            Outcome::Reply("unknown command /config — /help lists them".into())
+        );
+        assert_eq!(
+            route(&runtime, "telegram:7", "/help").await,
+            Outcome::Reply(help_text(&runtime, "dev"))
+        );
+    }
+
+    #[test]
+    fn telegram_menu_names_are_ones_telegram_accepts() {
+        assert!(COMMANDS.iter().any(|c| c.name == "skill_doctor"));
+        // The bot-command menu is per bot: Telegram takes `[a-z0-9_]{1,32}`.
+        for c in COMMANDS.iter().filter(|c| c.telegram) {
+            assert!(
+                !c.name.is_empty()
+                    && c.name.len() <= 32
+                    && c.name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{} is not a Telegram command name",
+                c.name
+            );
+        }
     }
 
     #[tokio::test]
@@ -849,7 +983,7 @@ mod tests {
         // A phone capitalizes the first letter; that is still the command.
         assert_eq!(
             route(&runtime, "console", "/HELP").await,
-            Outcome::Reply(help_text())
+            Outcome::Reply(help_text(&runtime, ADMIN))
         );
         // A typo names the command it most likely meant.
         assert_eq!(
@@ -873,11 +1007,11 @@ mod tests {
         // the command list like a bare `/start`, never "unknown command".
         assert_eq!(
             route(&runtime, "telegram:1", "/start abc123").await,
-            Outcome::Reply(help_text())
+            Outcome::Reply(help_text(&runtime, ADMIN))
         );
         assert_eq!(
             route(&runtime, "telegram:1", "/start@my_bot abc123").await,
-            Outcome::Reply(help_text())
+            Outcome::Reply(help_text(&runtime, ADMIN))
         );
         // `/help <topic>` still resolves the topic.
         assert!(
@@ -1509,7 +1643,7 @@ mod tests {
     #[test]
     fn usage_names_the_contract_flags() {
         for name in ["cron", "watch"] {
-            let help = help_for(name).unwrap();
+            let help = help_for(&test_runtime(), ADMIN, name).unwrap();
             assert!(
                 help.contains("--allow") && help.contains("--outcome"),
                 "{help}"

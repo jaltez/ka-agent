@@ -1478,7 +1478,7 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
         Err(code) => return code,
     };
     let attached = backend.is_attached();
-    let (workspace, models) = chat::completion_context(&backend, &paths, &config);
+    let (workspace, models, commands) = chat::completion_context(&backend, &paths, &config);
     if !enter_screen() {
         backend.close();
         eprintln!("ka-agent tui cannot take over this terminal");
@@ -1736,7 +1736,7 @@ pub async fn tui(config: PathBuf, scenario: Option<PathBuf>) -> std::process::Ex
                     },
                     Step::Complete => {
                         let width = screen.view.width;
-                        screen.hint = cycle.tab(&mut editor, &workspace, &models, width);
+                        screen.hint = cycle.tab(&mut editor, &workspace, &models, &commands, width);
                     }
                     Step::Search => search = Some(String::new()),
                     Step::ExternalEditor => {

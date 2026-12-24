@@ -1,5 +1,5 @@
 //! B12 e2e: skills frontmatter (`triggers`, `paths`, `allowed_tools`),
-//! turn-scoped tool binding, and `/skill-doctor`, through the real
+//! turn-scoped tool binding, and `/skill_doctor`, through the real
 //! `ka-agent` binary with its scripted engine speaker.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -168,7 +168,7 @@ fn line_with<'a>(transcript: &'a str, prefix: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {prefix:?} line in:\n{transcript}"))
 }
 
-/// A whole-word trigger fires a plain message; `/skill-doctor` counts it;
+/// A whole-word trigger fires a plain message; `/skill_doctor` counts it;
 /// an unrelated message changes nothing.
 #[test]
 fn skill_triggers_attach_on_mention() {
@@ -192,7 +192,7 @@ fn skill_triggers_attach_on_mention() {
     chat.expect("deploy-ack", Duration::from_secs(30));
     chat.expect("turn done", Duration::from_secs(10));
 
-    chat.send("/skill-doctor");
+    chat.send("/skill_doctor");
     chat.expect("1× (trigger)", Duration::from_secs(10));
 
     // No trigger in this message: the count must not move. (The scripted
@@ -201,7 +201,7 @@ fn skill_triggers_attach_on_mention() {
     chat.send("unrelated chatter");
     chat.expect("asking again", Duration::from_secs(30));
     std::thread::sleep(Duration::from_millis(500));
-    chat.send("/skill-doctor");
+    chat.send("/skill_doctor");
     let mark = chat.mark();
     chat.expect_from("1× (trigger)", mark, Duration::from_secs(10));
     chat.send("/quit");
@@ -258,13 +258,13 @@ fn skill_paths_attach_once_on_touch() {
     chat.expect_from("paths-ack", mark, Duration::from_secs(30));
     chat.expect("turn done", Duration::from_secs(10));
 
-    chat.send("/skill-doctor");
+    chat.send("/skill_doctor");
     chat.expect("1× (paths)", Duration::from_secs(10));
     chat.send("/quit");
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// `/skill-doctor` prices the advertised line + body, echoes firing
+/// `/skill_doctor` prices the advertised line + body, echoes firing
 /// metadata, and marks a provisioned copy whose source vanished.
 #[test]
 fn skill_doctor_prices_context() {
@@ -295,7 +295,7 @@ fn skill_doctor_prices_context() {
     let mut chat = spawn_chat(&root, &sc, &cfg_home, "guarded", "");
     chat.expect("local session", Duration::from_secs(60));
 
-    chat.send("/skill-doctor");
+    chat.send("/skill_doctor");
     chat.expect("tok advertised · ", Duration::from_secs(10));
     chat.expect("standing:", Duration::from_secs(10));
     chat.expect("triggers: beta", Duration::from_secs(10));
@@ -322,7 +322,7 @@ fn skill_doctor_prices_context() {
 
 /// A skill whose body carries `!`command`` lines is refused at enable; a
 /// copy that reached the engine home before that rule is never attached
-/// (trigger or explicit) and `/skill-doctor` lists it as refused.
+/// (trigger or explicit) and `/skill_doctor` lists it as refused.
 #[test]
 fn skill_with_shell_lines_is_refused_and_never_attached() {
     let root = temp_root("shell-lines");
@@ -378,7 +378,7 @@ fn skill_with_shell_lines_is_refused_and_never_attached() {
         Duration::from_secs(10),
     );
 
-    chat.send("/skill-doctor");
+    chat.send("/skill_doctor");
     chat.expect("REFUSED, never attached", Duration::from_secs(10));
     let transcript = chat.transcript();
     let line = line_with(&transcript, "sneaky ");
