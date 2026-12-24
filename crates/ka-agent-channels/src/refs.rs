@@ -17,13 +17,16 @@
 //! references only its workspace and its grants — the marker is the same
 //! whether or not the file exists, so a refusal reveals nothing.
 //!
+//! An image file is never read as text: its token stays as written, and
+//! the turn carries the file as an image input
+//! (`ka_agent_port::images`, resolved when the turn is submitted).
+//!
 //! Failed references render as visible `[ref …]` markers — never a silent
 //! drop. Total expansion budget: 24 000 chars.
 
 use std::fs::File;
-use std::path::PathBuf;
 
-use ka_agent_core::FileScope;
+use ka_agent_core::fs::{FileScope, OpenRefusal, Opened};
 
 use ka_agent_store::Store;
 
@@ -35,10 +38,6 @@ const REF_BUDGET: usize = 24_000;
 const DIR_MAX_ENTRIES: usize = 50;
 /// Directory listings: max depth.
 const DIR_MAX_DEPTH: usize = 2;
-/// The most path components one reference may spell. A deeper tree is
-/// nobody's to read through a message, and resolving one costs its depth
-/// squared.
-const REF_MAX_COMPONENTS: usize = 64;
 
 /// One source a reference pulled into the message (provenance for the
 /// share-time check). The store owns the type: it stages and records it.
@@ -46,9 +45,10 @@ pub use ka_agent_store::StagedSource as RefSource;
 
 /// Expand every `@reference` in `text` for the acting principal, within the
 /// files that identity may read (`scope`). Text without references is
-/// returned unchanged. The returned sources are the ones that
-/// actually fed the text (`@kb:` always; `@file` only when the file was
-/// readable) — the runtime records them as `turn_sources`.
+/// returned unchanged. The returned sources are the ones that actually fed
+/// the text (`@kb:` always; `@file` only when the file was readable — as
+/// content, or as the image input an image file becomes) — the runtime
+/// records them as `turn_sources`.
 pub async fn expand(
     store: &Store,
     scope: &FileScope,
@@ -90,8 +90,10 @@ pub async fn expand(
         }
         out.push_str(&expanded);
     }
+    // An image reference leaves its word as written and still feeds the
+    // turn: the text may be unchanged while its sources are not.
     if !any {
-        return (text.to_string(), Vec::new());
+        return (text.to_string(), sources);
     }
     let out = if out.chars().count() > REF_BUDGET {
         let mut cut: String = out.chars().take(REF_BUDGET).collect();
@@ -145,10 +147,9 @@ async fn expand_word(
 /// `@<path>`: file content or a shallow directory listing, inside what the
 /// caller may read. A path outside that is refused before anything is
 /// opened, and what is opened is checked again by where its descriptor
-/// really is: a link swapped after the first check reads nothing.
+/// really is: a link swapped after the first check reads nothing. An image
+/// file is left as its token — its bytes are never text.
 fn path_ref(scope: &FileScope, who: &ka_agent_core::Principal, rel: &str, token: &str) -> String {
-    use ka_agent_core::fs::Opened;
-    let spelled = scope.spelling(rel);
     // the record of a reference stopped at the boundary: who tried, and
     // where the reference really landed
     let refuse = |why: ka_agent_core::fs::Refusal| {
@@ -159,40 +160,16 @@ fn path_ref(scope: &FileScope, who: &ka_agent_core::Principal, rel: &str, token:
             format!("[ref {token}: outside your granted paths]")
         }
     };
-    if spelled.components().count() > REF_MAX_COMPONENTS {
-        return format!("[ref {token}: not found]");
-    }
-    // a path that goes under `/proc` — spelled there, or through a link
-    // that leads there — is never touched: another process's `root`,
-    // `cwd` or descriptors lead into its mount namespace
-    if ka_agent_core::fs::links_into_proc(&spelled).unwrap_or(false) {
-        return refuse(ka_agent_core::fs::Refusal::Denied(PathBuf::from("/proc")));
-    }
-    let path = ka_agent_core::fs::resolve(&spelled);
-    if let Some(why) = scope.refusal(&path) {
-        return refuse(why);
-    }
-    let opened = match ka_agent_core::fs::open_target(&path) {
+    let opened = match scope.open_reference(rel) {
         Ok(opened) => opened,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return format!("[ref {token}: not found]");
-        }
-        Err(e) if ka_agent_core::fs::on_pseudo_filesystem(&e) => {
-            return refuse(ka_agent_core::fs::Refusal::Denied(PathBuf::from("/proc")));
-        }
-        Err(_) => return format!("[ref {token}: unreadable]"),
+        Err(OpenRefusal::NotFound) => return format!("[ref {token}: not found]"),
+        Err(OpenRefusal::Refused(why)) => return refuse(why),
+        Err(OpenRefusal::Unreadable) => return format!("[ref {token}: unreadable]"),
     };
-    let real = match &opened {
-        Opened::File { real, .. } => real,
-        Opened::Dir(dir) => &dir.real,
-    };
-    if let Some(why) = scope.refusal(real) {
-        return refuse(why);
+    if let Opened::File { real, .. } = &opened
+        && ka_agent_port::images::media_type(real).is_some()
+    {
+        return token.to_string();
     }
     match opened {
         Opened::File { file, .. } => match read_bounded(&file) {
@@ -507,6 +484,52 @@ mod tests {
         .await
         .0;
         assert_eq!(out, "resume --- @nota.md ---\nCONTENIDO-UNO please");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An image is never expanded as text: the token stays as written —
+    /// the turn carries the file as an image input — and still counts as
+    /// a source the turn read.
+    #[tokio::test]
+    async fn image_ref_stays_a_token_and_is_still_a_source() {
+        let root = temp_root("image");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("attachments")).unwrap();
+        let bytes = b"\xff\xd8\xff\xe0jpeg-BYTES";
+        std::fs::write(ws.join("attachments/photo-1.jpg"), bytes).unwrap();
+        let store = store_at(&root.join("data"));
+        let text = "what is in this picture?\n@attachments/photo-1.jpg";
+        let (out, sources) = expand(
+            &store,
+            &ka_agent_core::FileScope::workspace_only(&ws),
+            &ka_agent_core::Principal::operator(),
+            text,
+        )
+        .await;
+        assert_eq!(out, text, "no bytes, no marker: the token as written");
+        assert_eq!(
+            sources,
+            vec![RefSource {
+                kind: "file".into(),
+                reference: "attachments/photo-1.jpg".into(),
+                groups: Vec::new(),
+            }]
+        );
+        // a denied image keeps the visible marker, and feeds nothing
+        let mut denied = ka_agent_core::FileScope::workspace_only(&ws);
+        denied.denied.push(ws.join("attachments"));
+        let (out, sources) = expand(
+            &store,
+            &denied,
+            &ka_agent_core::Principal::operator(),
+            "look @attachments/photo-1.jpg",
+        )
+        .await;
+        assert!(
+            out.starts_with("look [ref @attachments/photo-1.jpg: not allowed — inside "),
+            "{out}"
+        );
+        assert!(sources.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

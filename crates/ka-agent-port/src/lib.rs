@@ -8,6 +8,7 @@
 //!
 //! - [`port`] — the boundary trait and the subprocess-worker client.
 //! - [`proto`] — the daemon ↔ worker wire envelope.
+//! - [`images`] — the image inputs a turn's `@path` references name.
 //! - [`worker`] — the worker-side engine host.
 //! - [`scenario`] — the scripted speaker for deterministic, network-free
 //!   tests and e2e runs.
@@ -16,6 +17,7 @@
 
 pub mod catalog;
 pub mod engine_layer;
+pub mod images;
 pub mod port;
 pub mod proto;
 pub mod registry;

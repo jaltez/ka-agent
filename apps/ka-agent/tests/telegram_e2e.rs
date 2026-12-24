@@ -426,9 +426,55 @@ async fn voice_note_becomes_a_turn_with_its_transcript() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The newest turn's stored text.
+fn newest_inbound(data: &Path) -> String {
+    let conn = rusqlite::Connection::open(data.join("state.db")).unwrap();
+    conn.query_row(
+        "SELECT inbound_text FROM turns ORDER BY created_ms DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The engine's user records — the wire text and image parts of every
+/// turn — in turn order, from the strand under `data`.
+fn user_records(data: &Path) -> Vec<serde_json::Value> {
+    fn strands_in(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                strands_in(&path, out);
+            } else if path.extension().is_some_and(|e| e == "jsonl") {
+                out.push(path);
+            }
+        }
+    }
+    let mut strands = Vec::new();
+    strands_in(data, &mut strands);
+    let mut records = Vec::new();
+    for strand in &strands {
+        for line in std::fs::read_to_string(strand).unwrap().lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                && v["role"] == "user"
+            {
+                records.push(v);
+            }
+        }
+    }
+    assert!(
+        !records.is_empty(),
+        "no user record under {}: {strands:?}",
+        data.display()
+    );
+    records
+}
+
 /// B1: a captioned photo is submitted as a turn — the caption is the
-/// prompt, the file rides along as an `@attachments/…` reference — and
-/// the bare "saved" ack is gone.
+/// prompt, the file rides along as an `@attachments/…` reference, never as
+/// bytes — and the bare "saved" ack is gone. The scripted speaker stands
+/// for a model the catalog does not mark for images: the wire then says
+/// the file is saved and named, and nothing is attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn captioned_photo_becomes_a_turn_with_caption_and_ref() {
     let root = temp_root("caption");
@@ -470,10 +516,13 @@ async fn captioned_photo_becomes_a_turn_with_caption_and_ref() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(inbound.contains("what is this?"), "caption kept: {inbound}");
     assert!(
-        inbound.contains("@attachments/"),
-        "the file rides along as a reference: {inbound}"
+        inbound.starts_with("what is this?\n@attachments/photo-"),
+        "the caption, then the file by name: {inbound}"
+    );
+    assert!(
+        !inbound.contains("fake jpeg payload"),
+        "an image is never expanded as text: {inbound}"
     );
     let turns: i64 = conn
         .query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))
@@ -485,6 +534,167 @@ async fn captioned_photo_becomes_a_turn_with_caption_and_ref() {
         .into_iter()
         .any(|c| send_message_text(&c).is_some_and(|t| t.contains("saved attachments/")));
     assert!(!acked, "no bare ack for a captioned photo");
+    // On the wire the reference is named, said to be saved, and nothing
+    // rides along: this model takes no images.
+    let inbound = newest_inbound(&data);
+    let token = inbound.rsplit('\n').next().unwrap();
+    let users = user_records(&data);
+    assert_eq!(users.len(), 1, "exactly one turn: {users:?}");
+    let user = &users[0];
+    assert!(
+        user.get("images").is_none(),
+        "nothing attached under a text-only model: {user}"
+    );
+    let content = user["content"].as_str().unwrap();
+    assert!(
+        content.ends_with(&format!(
+            "{inbound}\n[ref {token}: image file, saved — not attached: this model takes no images]"
+        )),
+        "{content}"
+    );
+    assert!(!content.contains("fake jpeg payload"), "{content}");
+    daemon.sigterm_wait(Duration::from_secs(10));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same photo under a model the catalog marks for images rides along
+/// as an image input: the text names the file, the engine's user record
+/// carries its bytes as one `image/jpeg` part, and nothing is read as text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captioned_photo_rides_along_as_an_image_under_a_vision_model() {
+    let root = temp_root("caption-vision");
+    let (fake, base) = FakeBotServer::spawn();
+    let cfg = write_config(&root, &base);
+    // The scripted speaker runs under whatever model the daemon names;
+    // this catalog row is marked `input = ["text", "image"]`.
+    std::fs::write(
+        &cfg,
+        format!(
+            "model = \"openai/gpt-5.1\"\n{}",
+            std::fs::read_to_string(&cfg).unwrap()
+        ),
+    )
+    .unwrap();
+    let sc = scenario_file(
+        &root,
+        "caption-vision.json",
+        r#"{ "steps": [ {"text": "Caption noted"} ], "stop": "done" }"#,
+    );
+    let data = root.join("data");
+    fake.push_file("p-cap-2", "photos/p-cap-2.jpg", b"fake jpeg payload");
+    let mut daemon = spawn_daemon(&cfg, &data, Some(&sc));
+    wait_polling(&fake);
+    fake.push_update(serde_json::json!({
+        "update_id": 1,
+        "message": {
+            "message_id": 1,
+            "from": { "id": 42, "is_bot": false, "first_name": "Tester" },
+            "chat": { "id": 42, "type": "private" },
+            "date": 0,
+            "photo": [
+                { "file_id": "p-cap-2-small", "width": 90, "height": 90 },
+                { "file_id": "p-cap-2", "width": 1280, "height": 720 }
+            ],
+            "caption": "what is this?"
+        }
+    }));
+    fake.await_capture(
+        |c| send_message_text(c).is_some_and(|t| t.contains("Caption noted")),
+        Duration::from_secs(30),
+    )
+    .expect("the caption became a turn");
+    let inbound = newest_inbound(&data);
+    assert!(
+        inbound.starts_with("what is this?\n@attachments/photo-"),
+        "the caption, then the file by name: {inbound}"
+    );
+    let users = user_records(&data);
+    assert_eq!(users.len(), 1, "exactly one turn: {users:?}");
+    let user = &users[0];
+    assert_eq!(
+        user["images"],
+        serde_json::json!([{ "data": "ZmFrZSBqcGVnIHBheWxvYWQ=", "media_type": "image/jpeg" }]),
+        "the photo's bytes as one image input: {user}"
+    );
+    let content = user["content"].as_str().unwrap();
+    assert!(content.ends_with(&inbound), "no note: {content}");
+    assert!(!content.contains("fake jpeg payload"), "{content}");
+    daemon.sigterm_wait(Duration::from_secs(10));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same photo sent while a turn runs waits in the queue
+/// (`busy_messages = "queue"`) and attaches as an image when its own turn
+/// is submitted: the queue carries the reference, and the bytes are read
+/// then, not when the photo arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_caption_photo_attaches_when_its_turn_is_submitted() {
+    let root = temp_root("caption-queued");
+    let (fake, base) = FakeBotServer::spawn();
+    let cfg = write_config(&root, &base);
+    std::fs::write(
+        &cfg,
+        format!(
+            "model = \"openai/gpt-5.1\"\nbusy_messages = \"queue\"\n{}",
+            std::fs::read_to_string(&cfg).unwrap()
+        ),
+    )
+    .unwrap();
+    // The first turn is slow; the steps after its `end_turn` answer the
+    // queued photo.
+    let sc = scenario_file(
+        &root,
+        "caption-queued.json",
+        r#"{ "steps": [ {"sleep_ms": 5000}, {"end_turn": "first done"}, {"end_turn": "photo answer"} ], "stop": "done" }"#,
+    );
+    let data = root.join("data");
+    fake.push_file("p-cap-3", "photos/p-cap-3.jpg", b"fake jpeg payload");
+    let mut daemon = spawn_daemon(&cfg, &data, Some(&sc));
+    wait_polling(&fake);
+    fake.push_text_message(1, 42, 42, "take your time");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    fake.push_update(serde_json::json!({
+        "update_id": 2,
+        "message": {
+            "message_id": 2,
+            "from": { "id": 42, "is_bot": false, "first_name": "Tester" },
+            "chat": { "id": 42, "type": "private" },
+            "date": 0,
+            "photo": [
+                { "file_id": "p-cap-3-small", "width": 90, "height": 90 },
+                { "file_id": "p-cap-3", "width": 1280, "height": 720 }
+            ],
+            "caption": "and this?"
+        }
+    }));
+    fake.await_capture(
+        |c| send_message_text(c).is_some_and(|t| t.contains("photo answer")),
+        Duration::from_secs(60),
+    )
+    .expect("the queued photo became the second turn");
+    let inbound = newest_inbound(&data);
+    assert!(
+        inbound.starts_with("and this?\n@attachments/photo-"),
+        "the caption, then the file by name: {inbound}"
+    );
+    let users = user_records(&data);
+    assert_eq!(users.len(), 2, "two turns: {users:?}");
+    assert!(
+        users[0].get("images").is_none(),
+        "the first turn carries no image: {}",
+        users[0]
+    );
+    assert_eq!(
+        users[1]["images"],
+        serde_json::json!([{ "data": "ZmFrZSBqcGVnIHBheWxvYWQ=", "media_type": "image/jpeg" }]),
+        "the queued photo's bytes as one image input: {}",
+        users[1]
+    );
+    assert!(
+        users[1]["content"].as_str().unwrap().ends_with(&inbound),
+        "{}",
+        users[1]
+    );
     daemon.sigterm_wait(Duration::from_secs(10));
     let _ = std::fs::remove_dir_all(&root);
 }
