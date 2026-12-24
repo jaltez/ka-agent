@@ -664,12 +664,15 @@ async fn a_card_pending_across_a_restart_settles_from_the_store() {
         Some(Arc::clone(&store)),
     );
     before.emit(&env(1, approval(id, "run `touch b`?")));
+    // The record is written before the post leaves and takes the message
+    // once the Bot API answers it.
     wait_until("the posted card's record", Duration::from_secs(5), || {
         store
             .meta_get(&key)
             .ok()
             .flatten()
-            .is_some_and(|value| !value.is_empty())
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+            .is_some_and(|kept| kept["message_id"].is_i64())
     })
     .await;
 
@@ -701,6 +704,59 @@ async fn a_card_pending_across_a_restart_settles_from_the_store() {
         Some(""),
         "a settled card is nothing a restart needs to find"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A daemon that died before the Bot API answered a card's post never
+/// learned its message: there is nothing to edit, so the settle reaches
+/// the chat as a settled card of its own, and the record goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_whose_message_was_never_learned_is_answered_with_a_settled_card() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir.join("state.db")).unwrap());
+    let id = "appr_0000000000unheard";
+    let key = format!("telegram.approval_card.{id}");
+    // What the previous process wrote before its post left.
+    store
+        .meta_set(
+            &key,
+            r#"{"chat":9,"message_id":null,"first_line":"run `touch c`?"}"#,
+        )
+        .unwrap();
+    let surface = TelegramSurface::new(
+        base,
+        "tok-unheard".to_string(),
+        Some(9),
+        Some(Arc::clone(&store)),
+    );
+    surface.emit(&env(
+        1,
+        AgentEvent::ApprovalSettled {
+            id: id.to_string(),
+            status: "Cancelled".to_string(),
+        },
+    ));
+    let settled = server
+        .await_capture(|c| c.method == "sendMessage", Duration::from_secs(5))
+        .expect("the chat is told");
+    assert_eq!(
+        settled.body["text"].as_str(),
+        Some("[Cancelled] run `touch c`?")
+    );
+    assert!(settled.body.get("reply_markup").is_none());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        server
+            .captured()
+            .iter()
+            .filter(|c| c.method == "editMessageText")
+            .count(),
+        0,
+        "there is no message to edit"
+    );
+    assert_eq!(store.meta_get(&key).unwrap().as_deref(), Some(""));
     std::fs::remove_dir_all(&dir).ok();
 }
 

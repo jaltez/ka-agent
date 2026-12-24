@@ -97,6 +97,10 @@ pub(super) struct SurfaceInner {
     /// [`voice::CHUNK_HOLD`] (the runtime may still emit the next one, and
     /// only a one-chunk answer is spoken) — turn id → its text.
     voice_held: Mutex<HashMap<String, String>>,
+    /// The turns whose last final chunk left a code block open (the runtime
+    /// splits an answer at paragraph boundaries, which can fall inside
+    /// one): their next chunk starts inside it and opens it again.
+    open_fences: Mutex<HashSet<String>>,
     /// A reply could not be spoken this run and the Notice went out: the
     /// next failures are silent until a reply is spoken again.
     voice_noted: AtomicBool,
@@ -117,13 +121,16 @@ pub(super) struct Card {
     pub(super) settle: Option<ApprovalStatus>,
 }
 
-/// What the store keeps of a posted card while its approval is pending
-/// (`meta`, under [`card_key`]): a restart loses the in-memory map, never
-/// the card's place, so the card still settles when its TTL does.
+/// What the store keeps of a pending approval's card (`meta`, under
+/// [`card_key`]). It is written before the card's post leaves, with no
+/// message yet: a restart loses the in-memory map, and a daemon that died
+/// before the Bot API answered the post never learns the message — either
+/// way the settle still reaches the chat.
 #[derive(Serialize, Deserialize)]
-struct PostedCard {
+struct KeptCard {
     chat: i64,
-    message_id: i64,
+    /// `None` until the Bot API answers the post.
+    message_id: Option<i64>,
     first_line: String,
 }
 
@@ -283,8 +290,25 @@ impl SurfaceInner {
             store: None,
             voice_out: AtomicBool::new(false),
             voice_held: Mutex::new(HashMap::new()),
+            open_fences: Mutex::new(HashSet::new()),
             voice_noted: AtomicBool::new(false),
         }
+    }
+
+    /// `text` is a final chunk of `turn`, as the runtime split it. Whether
+    /// the chunk before left a code block open is remembered per turn, so
+    /// this one opens it again when it starts inside — and whether this one
+    /// leaves one open is kept for the next. Called where the chunks arrive
+    /// in their order, never inside their tasks.
+    fn fence_across(&self, turn: &str, text: &str) -> String {
+        let mut open = self.open_fences.lock().unwrap_or_else(|e| e.into_inner());
+        let (sent, left_open) = balance_fences(text, open.contains(turn));
+        if left_open {
+            open.insert(turn.to_string());
+        } else {
+            open.remove(turn);
+        }
+        sent
     }
 
     /// The last adopted chat (today's behavior for inbound-triggered
@@ -552,7 +576,7 @@ impl SurfaceInner {
         let chat = self.dest(env);
         let inner = Arc::clone(self);
         let turn = turn.to_string();
-        let text = text.to_string();
+        let text = inner.fence_across(&turn, text);
         let voicing = self.voice_out.load(Ordering::Acquire) && voice::Out::global().is_on();
         // Both moves on the hold happen here, in `emit`'s order: chunk 1's
         // entry must be in the map before chunk 2's `emit` returns. Inside
@@ -723,10 +747,8 @@ impl SurfaceInner {
     /// Send one message as rendered HTML to `chat`, keeping ≥1 s between
     /// sends, and return its message id (for later cleanup tracking).
     async fn send_rich(&self, chat: i64, text: &str) -> Option<i64> {
-        let plain = balance_fences(text);
-        let html =
-            ka_agent_core::markdown::render(&plain, ka_agent_core::markdown::Target::Telegram);
-        self.send_card(chat, &html, &plain, None).await
+        let html = ka_agent_core::markdown::render(text, ka_agent_core::markdown::Target::Telegram);
+        self.send_card(chat, &html, text, None).await
     }
 
     /// One HTML-or-plain send to `chat` with ≥1 s spacing: HTML first,
@@ -964,6 +986,12 @@ impl SurfaceInner {
     /// and a successful turn clears the stale cards recorded before it.
     fn turn_finished(self: &Arc<Self>, env: &Envelope, stop: &str) {
         let chat = self.dest(env);
+        if let Some(turn) = env.turn.as_deref() {
+            self.open_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(turn);
+        }
         let (typing, progress, started_ms) = {
             let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             chat.and_then(|chat| turns.remove(&chat))
@@ -988,14 +1016,15 @@ impl SurfaceInner {
         }
     }
 
-    /// Settle approval `id`'s card as `status`: one edit to
-    /// `[{status}] <question>` with the keyboard gone, whichever way the
-    /// timing goes. A card whose post is still in flight keeps the decision
-    /// for the post to apply; one this process did not post (pending across
-    /// a crash) is found in the store.
+    /// Settle approval `id`'s card as `status`: `[{status}] <question>`
+    /// with the keyboard gone, whichever way the timing goes. A card
+    /// whose post is still in flight keeps the decision for the post to
+    /// apply; one this process did not post (pending across a crash) is
+    /// found in the store. A card whose message the daemon never learned
+    /// cannot be edited: the chat is told with a settled card of its own.
     pub(super) fn settle_card(&self, id: &str, status: ApprovalStatus) {
         let short = short_id(id, 12);
-        let posted = {
+        let own = {
             let mut cards = self.cards.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(card) = cards.get_mut(&short)
                 && card.message_id.is_none()
@@ -1003,39 +1032,36 @@ impl SurfaceInner {
                 card.settle = Some(status);
                 return;
             }
-            cards.remove(&short).and_then(|card| {
-                Some(PostedCard {
-                    chat: card.chat,
-                    message_id: card.message_id?,
-                    first_line: card.first_line,
-                })
+            cards.remove(&short).map(|card| KeptCard {
+                chat: card.chat,
+                message_id: card.message_id,
+                first_line: card.first_line,
             })
         };
-        // The record a post leaves for a restart goes with the card,
-        // whichever process posted it.
-        let leftover = self.posted_card(id);
-        if leftover.is_some() {
-            self.forget_card(id);
-        }
-        let Some(posted) = posted.or(leftover) else {
+        // The record goes with the card, whichever process wrote it.
+        let kept = own.or_else(|| self.kept_card(id));
+        self.forget_card(id);
+        let Some(kept) = kept else {
             return;
         };
-        self.edit_settled(&posted, status);
+        match kept.message_id {
+            Some(message_id) => self.edit_settled(&kept, message_id, status),
+            None => self.post_settled(&kept, status),
+        }
     }
 
-    /// The card a previous process posted for approval `id`, while the
-    /// store still holds it.
-    fn posted_card(&self, id: &str) -> Option<PostedCard> {
+    /// The card the store keeps for approval `id`, while it is pending.
+    fn kept_card(&self, id: &str) -> Option<KeptCard> {
         let value = self.store.as_ref()?.meta_get(&card_key(id)).ok()??;
         serde_json::from_str(&value).ok()
     }
 
-    /// Keep a just-posted card where a restart finds it.
-    fn remember_card(&self, id: &str, posted: &PostedCard) {
+    /// Keep approval `id`'s card where a restart finds it.
+    fn keep_card(&self, id: &str, kept: &KeptCard) {
         let Some(store) = &self.store else {
             return;
         };
-        let kept = serde_json::to_string(posted)
+        let kept = serde_json::to_string(kept)
             .map_err(|e| e.to_string())
             .and_then(|json| {
                 store
@@ -1048,30 +1074,34 @@ impl SurfaceInner {
     }
 
     /// The Bot API answered the post of card `short` with `message_id`: the
-    /// card takes its message and, when a decision reached it while the post
-    /// was in flight, leaves the map for the post to edit. A card that stays
-    /// pending is kept in the store under the same lock a settle takes, so
-    /// the record can never outlive the card.
+    /// card takes its message and the store's record with it; when a
+    /// decision reached it while the post was in flight, it leaves the map
+    /// for the post to edit — under the same lock a settle takes, so the
+    /// decision is applied once.
     fn post_answered(
         &self,
         cards: &mut HashMap<String, Card>,
         short: &str,
         message_id: i64,
-    ) -> Option<(PostedCard, ApprovalStatus)> {
+    ) -> Option<(KeptCard, ApprovalStatus)> {
         let card = cards.get_mut(short)?;
         card.message_id = Some(message_id);
         let status = card.settle.take();
-        let posted = PostedCard {
+        let kept = KeptCard {
             chat: card.chat,
-            message_id,
+            message_id: Some(message_id),
             first_line: card.first_line.clone(),
         };
-        if let Some(status) = status {
-            cards.remove(short);
-            return Some((posted, status));
+        match status {
+            Some(status) => {
+                cards.remove(short);
+                Some((kept, status))
+            }
+            None => {
+                self.keep_card(&card.full, &kept);
+                None
+            }
         }
-        self.remember_card(&card.full, &posted);
-        None
     }
 
     /// A settled card is nothing a restart needs to find.
@@ -1084,10 +1114,10 @@ impl SurfaceInner {
     }
 
     /// Edit a posted card to `[{status}] <question>` with the keyboard gone.
-    fn edit_settled(&self, posted: &PostedCard, status: ApprovalStatus) {
-        let text = format!("[{status:?}] {}", posted.first_line);
+    fn edit_settled(&self, kept: &KeptCard, message_id: i64, status: ApprovalStatus) {
+        let text = format!("[{status:?}] {}", kept.first_line);
         let client = self.client.clone();
-        let (chat, message_id) = (posted.chat, posted.message_id);
+        let chat = kept.chat;
         tokio::spawn(async move {
             let _ = client
                 .edit_message_text(
@@ -1097,6 +1127,19 @@ impl SurfaceInner {
                     Some(json!({ "inline_keyboard": [] })),
                 )
                 .await;
+        });
+    }
+
+    /// The card's message was never learned — the daemon died before the
+    /// Bot API answered its post — so there is nothing to edit: the chat
+    /// gets the settled card as a message of its own. The one that stayed
+    /// is harmless; a press on it only settles it.
+    fn post_settled(&self, kept: &KeptCard, status: ApprovalStatus) {
+        let text = format!("[{status:?}] {}", kept.first_line);
+        let client = self.client.clone();
+        let chat = kept.chat;
+        tokio::spawn(async move {
+            let _ = client.send_message(chat, &text, None).await;
         });
     }
 }
@@ -1297,9 +1340,18 @@ impl Surface for TelegramSurface {
                         [{ "text": "⛔ Deny", "callback_data": format!("a:{short}:n") }]
                     ]
                 });
-                // The card is known before its post leaves: a decision that
-                // arrives before the Bot API answers finds it, and the post
-                // settles it once it knows the message.
+                // The card is known before its post leaves, in the map and in
+                // the store: a decision that arrives before the Bot API
+                // answers finds it and the post settles it once it knows the
+                // message, and a daemon that dies before that answer still
+                // finds the chat on the next start.
+                let kept = KeptCard {
+                    chat,
+                    message_id: None,
+                    first_line: first_line.clone(),
+                };
+                let full_id = full.clone();
+                inner.keep_card(&full, &kept);
                 inner
                     .cards
                     .lock()
@@ -1316,26 +1368,20 @@ impl Surface for TelegramSurface {
                     );
                 let inner = Arc::clone(inner);
                 tokio::spawn(async move {
-                    // On a connection of its own: the answer carries the card's
-                    // message id, and the record below is only as durable
-                    // as that answer is prompt.
-                    let message_id = match inner
-                        .client
-                        .solo()
-                        .send_message(chat, &text, Some(markup))
-                        .await
-                    {
-                        Ok(message_id) => message_id,
-                        Err(e) => {
-                            eprintln!("telegram: approval card: {e}");
-                            inner
-                                .cards
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&short);
-                            return;
-                        }
-                    };
+                    let message_id =
+                        match inner.client.send_message(chat, &text, Some(markup)).await {
+                            Ok(message_id) => message_id,
+                            Err(e) => {
+                                eprintln!("telegram: approval card: {e}");
+                                inner
+                                    .cards
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&short);
+                                inner.forget_card(&full_id);
+                                return;
+                            }
+                        };
                     let settled = inner.post_answered(
                         &mut inner.cards.lock().unwrap_or_else(|e| e.into_inner()),
                         &short,
@@ -1343,8 +1389,9 @@ impl Surface for TelegramSurface {
                     );
                     // A decision that reached the card before its post
                     // answered: the edit is the post's own.
-                    if let Some((posted, status)) = settled {
-                        inner.edit_settled(&posted, status);
+                    if let Some((kept, status)) = settled {
+                        inner.forget_card(&full_id);
+                        inner.edit_settled(&kept, message_id, status);
                     }
                 });
             }

@@ -3,17 +3,6 @@
 use super::*;
 
 use serde_json::{Value, json};
-use std::sync::LazyLock;
-
-/// A `reqwest::Client` that keeps no idle connection: every request opens
-/// one of its own, so its answer comes back as fast as the network allows
-/// — nothing a pooled connection was doing holds it back.
-static SOLO: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-});
 
 /// Telegram's caption limit for `sendPhoto`/`sendDocument`, in characters
 /// (the limit counts characters, not bytes).
@@ -51,17 +40,6 @@ impl TelegramClient {
             base: format!("{api_base}/bot{token}"),
             download_base: format!("{api_base}/file/bot{token}"),
             token: token.to_string(),
-        }
-    }
-
-    /// This client with every request on a connection of its own. For the
-    /// send whose answer is kept the moment it arrives — an approval card's
-    /// message id, recorded for a restart — and must not wait behind a
-    /// pooled connection.
-    pub(crate) fn solo(&self) -> Self {
-        Self {
-            http: LazyLock::force(&SOLO).clone(),
-            ..self.clone()
         }
     }
 

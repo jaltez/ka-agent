@@ -646,9 +646,10 @@ impl TelegramChannel {
         }
 
         // A message that carries no text and nothing this channel handles
-        // (a video note, a sticker, a dice, a kind added to the Bot API
-        // yesterday) gets an explicit refusal instead of a silent drop: no
-        // turn, no 👀.
+        // (a video note, a sticker, a dice, a content kind added to the
+        // Bot API yesterday) gets an explicit refusal instead of a silent
+        // drop: no turn, no 👀. A message about the chat (a pin, someone
+        // joining) is not content and is let past in silence.
         if transcript.is_none()
             && message["text"].as_str().is_none()
             && let Some(kind) = unhandled_kind(message)
@@ -1949,11 +1950,54 @@ const ENVELOPE_FIELDS: &[&str] = &[
     "link_preview_options",
 ];
 
+/// The `message` fields that tell about the chat — something pinned,
+/// someone joined or left, the title or photo changed, a topic opened —
+/// rather than carry content a person sent. They are not addressed to
+/// the bot and are not refused: a reply to each would be noise in the
+/// chat it describes.
+const SERVICE_FIELDS: &[&str] = &[
+    "pinned_message",
+    "new_chat_members",
+    "left_chat_member",
+    "new_chat_title",
+    "new_chat_photo",
+    "delete_chat_photo",
+    "group_chat_created",
+    "supergroup_chat_created",
+    "channel_chat_created",
+    "message_auto_delete_timer_changed",
+    "migrate_to_chat_id",
+    "migrate_from_chat_id",
+    "chat_background_set",
+    "forum_topic_created",
+    "forum_topic_edited",
+    "forum_topic_closed",
+    "forum_topic_reopened",
+    "general_forum_topic_hidden",
+    "general_forum_topic_unhidden",
+    "proximity_alert_triggered",
+    "video_chat_scheduled",
+    "video_chat_started",
+    "video_chat_ended",
+    "voice_chat_scheduled",
+    "voice_chat_started",
+    "voice_chat_ended",
+    "giveaway_completed",
+    "giveaway_winners",
+    "write_access_allowed",
+    "write_access_denied",
+    "direct_message_price_changed",
+    "suggested_post_info",
+    "checklist_task_added",
+    "checklist_tasks_added",
+    "checklist_task_done",
+];
+
 /// What `message` carries that this channel does not handle: the first
-/// known kind by its human name, else the first field that is not an
-/// envelope one, by its Bot API name — a kind added to the Bot API
-/// tomorrow is still said out loud. `None` for a message that carries
-/// nothing but envelope fields.
+/// known kind by its human name, else the first field that is neither an
+/// envelope nor a service one, by its Bot API name — a content kind
+/// added to the Bot API tomorrow is still said out loud. `None` for a
+/// message that carries nothing but envelope and service fields.
 fn unhandled_kind(message: &Value) -> Option<String> {
     let object = message.as_object()?;
     UNHANDLED_KINDS
@@ -1962,7 +2006,10 @@ fn unhandled_kind(message: &Value) -> Option<String> {
         .or_else(|| {
             object
                 .keys()
-                .find(|key| !ENVELOPE_FIELDS.contains(&key.as_str()))
+                .find(|key| {
+                    !ENVELOPE_FIELDS.contains(&key.as_str())
+                        && !SERVICE_FIELDS.contains(&key.as_str())
+                })
                 .map(|key| key.replace('_', " "))
         })
 }
@@ -2001,5 +2048,16 @@ mod tests {
             ),
             None
         );
+        // A message about the chat is not content sent to the bot: a pin,
+        // a join, a title change are not refused.
+        for key in ["pinned_message", "new_chat_members", "new_chat_title"] {
+            assert_eq!(
+                unhandled_kind(
+                    &json!({ "message_id": 7, "from": {"id": 42}, "chat": {"id": 42}, "date": 0, key: {"x": 1} })
+                ),
+                None,
+                "{key}"
+            );
+        }
     }
 }
