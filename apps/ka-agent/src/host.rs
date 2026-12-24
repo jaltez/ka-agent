@@ -457,7 +457,10 @@ impl Host {
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 if let Err(reason) = channel.run(rx).await {
-                    let _ = fatal.send(Some(reason.to_string()));
+                    // `send_replace`, not `send`: the token can be refused
+                    // before `run_daemon` has its receiver, and `send` drops
+                    // a value nobody is listening for yet.
+                    fatal.send_replace(Some(reason.to_string()));
                 }
             }));
         }
