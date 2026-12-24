@@ -69,9 +69,8 @@ pub(crate) struct BashPath {
     pub(crate) pattern: bool,
 }
 
-/// The paths a bash command names.
-pub(crate) fn bash_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<BashPath> {
-    let mut scan = Scan {
+fn scanner(home: Option<&Path>) -> Scan {
+    Scan {
         home: home.map(PathBuf::from),
         out: Vec::new(),
         vars: HashMap::new(),
@@ -85,12 +84,27 @@ pub(crate) fn bash_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<
         exported: HashSet::new(),
         left_oldpwd: None,
         left_pushed: Vec::new(),
-    };
+        unreadable: None,
+    }
+}
+
+/// The paths a bash command names.
+pub(crate) fn bash_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<BashPath> {
+    let mut scan = scanner(home);
     scan.command(command, cwd.to_path_buf());
     let mut seen = std::collections::HashSet::new();
     scan.out
         .retain(|p| seen.insert((p.path.clone(), p.cd, p.pattern)));
     scan.out
+}
+
+/// The first path spelling the scan cannot read: a `~name` the shell
+/// would expand through the passwd database, not `$HOME`, so the scan
+/// cannot know the directory it names. `None` when there is none.
+pub(crate) fn unreadable_path(command: &str, cwd: &Path, home: Option<&Path>) -> Option<String> {
+    let mut scan = scanner(home);
+    scan.command(command, cwd.to_path_buf());
+    scan.unreadable
 }
 
 /// The entry of `dirs` a spelled path lands in — or, for a pattern, the
@@ -907,18 +921,23 @@ fn static_output(body: &str, depth: u8, written: &HashMap<PathBuf, String>) -> O
     {
         return Some(body.clone());
     }
-    printed(&words, depth, written)
+    printed(&words, depth, written, &HashMap::new())
 }
 
 /// What an `echo` or a `printf` of these words prints; `None` for any
 /// other command, or a word it cannot spell.
-fn printed(words: &[Word], depth: u8, written: &HashMap<PathBuf, String>) -> Option<String> {
+fn printed(
+    words: &[Word],
+    depth: u8,
+    written: &HashMap<PathBuf, String>,
+    vars: &HashMap<String, String>,
+) -> Option<String> {
     if words.is_empty() {
         return None;
     }
     let texts: Vec<String> = words
         .iter()
-        .map(|word| word_output(word, depth, written))
+        .map(|word| word_output(word, depth, written, vars))
         .collect::<Option<_>>()?;
     match basename(&texts[0]) {
         // `-n`, `-e`, `-E`, `--` are echo's own flags
@@ -1043,15 +1062,75 @@ fn plain_word(text: &str) -> Word {
 
 /// What a word spells when all of it is static: its text, and what its
 /// substitutions print.
-fn word_output(word: &Word, depth: u8, written: &HashMap<PathBuf, String>) -> Option<String> {
+fn word_output(
+    word: &Word,
+    depth: u8,
+    written: &HashMap<PathBuf, String>,
+    vars: &HashMap<String, String>,
+) -> Option<String> {
     let mut out = String::new();
     for part in &word.parts {
         match part {
-            Part::Text { text, .. } => out.push_str(text),
+            // The shell expands `$NAME`/`${NAME}` in the printed word as it
+            // prints it: `echo "cat ${P}" | sh` hands the shell the value.
+            Part::Text { text, .. } => out.push_str(&expand_known(text, vars)),
             Part::Script(body) => out.push_str(&static_output(body, depth + 1, written)?),
         }
     }
     Some(out)
+}
+
+/// `text` with the `$NAME` and `${NAME}` references the scan knows a value
+/// for replaced by it (`${NAME:start:len}` with literal bounds too). What
+/// it cannot spell stays as written, as the shell leaves an unset name.
+fn expand_known(text: &str, vars: &HashMap<String, String>) -> String {
+    if !text.contains('$') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let (used, value) = match reference(after) {
+            Ref::Name(name, len) => (len, vars.get(name).cloned()),
+            Ref::Slice {
+                name,
+                start,
+                take,
+                len,
+            } => {
+                let sliced = vars.get(name).map(|value| {
+                    let chars: Vec<char> = value.chars().collect();
+                    let n = chars.len() as isize;
+                    let from = if start < 0 {
+                        (n + start).max(0) as usize
+                    } else {
+                        (start.min(n)) as usize
+                    };
+                    let to = match take {
+                        Some(t) => from.saturating_add(t).min(chars.len()),
+                        None => chars.len(),
+                    };
+                    if from <= to {
+                        chars[from..to].iter().collect::<String>()
+                    } else {
+                        String::new()
+                    }
+                });
+                (len, sliced)
+            }
+            Ref::Nothing(len) => (len.max(1), None),
+            _ => (1, None),
+        };
+        match value {
+            Some(v) => out.push_str(&v),
+            None => out.push_str(&after[..used.max(1).min(after.len())]),
+        }
+        rest = &after[used.max(1).min(after.len())..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether the command of these words — behind `sudo`, `env`… and their
@@ -1428,6 +1507,9 @@ struct Scan {
     /// stack of `pushd` — for `eval`, which runs in this shell.
     left_oldpwd: Option<PathBuf>,
     left_pushed: Vec<PathBuf>,
+    /// A path spelling the scan cannot read (`~name/…`): the command is
+    /// refused rather than guessed at.
+    unreadable: Option<String>,
 }
 
 /// How deep scripts inside scripts go before the innermost is not read.
@@ -2318,14 +2400,17 @@ impl<'a> Stream<'a> {
                         _ => None,
                     })
                     .collect();
-                printed(&words, 0, &self.scan.written)
+                printed(&words, 0, &self.scan.written, &self.scan.vars)
             });
             let Some(text) = printed else {
                 left = i + 1;
                 continue;
             };
             self.static_feed = true;
-            if shell {
+            // A left side whose words expand (`echo "cat ${P}" | sh`) is
+            // read where the pipeline stands instead, once the variables
+            // it names are assigned: `expands` above.
+            if shell && !expands {
                 self.scan.shell_command(&text, self.cur.clone(), false);
             }
             if let Some(ahead) = reader.filter(|_| !expands) {
@@ -2425,8 +2510,8 @@ impl<'a> Stream<'a> {
             }
             // each segment of a pipeline runs in a subshell
             Op::Pipe | Op::PipeBoth => {
-                // `echo "$x" | while read c`: what the echo prints, spelled
-                // now that its words are expanded
+                // `echo "$x" | while read c`, `echo "cat ${P}" | sh`: what
+                // the echo prints, spelled now that its words are expanded
                 if self.text_program()
                     && !self.printf_words.is_empty()
                     && self.printf_name.is_none()
@@ -2435,16 +2520,33 @@ impl<'a> Stream<'a> {
                         .iter()
                         .take_while(|tok| !ends_list(tok))
                         .collect();
-                    if let Some(ahead) = reader_ahead(&downstream).filter(|ahead| !ahead.late) {
+                    let right: Vec<&Tok> = downstream
+                        .iter()
+                        .copied()
+                        .take_while(|tok| !matches!(tok, Tok::Op(Op::Pipe | Op::PipeBoth)))
+                        .collect();
+                    let shell = shell_ahead(&right)
+                        || downstream.iter().any(|tok| {
+                            matches!(tok, Tok::Word(word) if INTERPRETERS.contains(&basename(&word.text())))
+                        });
+                    let ahead = reader_ahead(&downstream).filter(|ahead| !ahead.late);
+                    if shell || ahead.is_some() {
                         let words: Vec<Word> =
                             std::iter::once(plain_word(self.program.as_deref().unwrap_or("echo")))
                                 .chain(self.printf_words.iter().map(|text| plain_word(text)))
                                 .collect();
-                        if let Some(out) = printed(&words, 0, &self.scan.written.clone()) {
-                            self.pipe_reads.push(Feed {
-                                lines: fed_lines(&out, ahead.lines),
-                                late: false,
-                            });
+                        if let Some(out) =
+                            printed(&words, 0, &self.scan.written.clone(), &self.scan.vars)
+                        {
+                            if shell {
+                                self.scan.shell_command(&out, self.cur.clone(), false);
+                            }
+                            if let Some(ahead) = ahead {
+                                self.pipe_reads.push(Feed {
+                                    lines: fed_lines(&out, ahead.lines),
+                                    late: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -2581,7 +2683,9 @@ impl<'a> Stream<'a> {
                         _ => None,
                     });
                     let proc_at = self.proc_at.take();
-                    if let Some(out) = body.or_else(|| printed(&words, 0, &self.scan.written)) {
+                    if let Some(out) =
+                        body.or_else(|| printed(&words, 0, &self.scan.written, &self.scan.vars))
+                    {
                         let same = self.proc_same_shell;
                         if self.proc_feeds_shell {
                             let left = self.scan.shell_command(&out, self.cur.clone(), same);
@@ -2759,7 +2863,7 @@ impl<'a> Stream<'a> {
             let words: Vec<Word> = std::iter::once(plain_word("printf"))
                 .chain(self.printf_words.drain(..).map(|text| plain_word(&text)))
                 .collect();
-            if let Some(out) = printed(&words, 0, &self.scan.written.clone()) {
+            if let Some(out) = printed(&words, 0, &self.scan.written.clone(), &self.scan.vars) {
                 match self.printf_name.take() {
                     Some(name) => self.remember(&name, &out, false),
                     None => {
@@ -2968,6 +3072,22 @@ impl<'a> Stream<'a> {
     }
 
     fn word(&mut self, word: &Word, next: usize) {
+        // `~name/…` unquoted: the shell expands it through the passwd
+        // database, and the scan cannot know the directory it names.
+        if let Some(Part::Text {
+            text: run,
+            quoted: false,
+        }) = word.parts.first()
+            && let Some(name) = run.strip_prefix('~')
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            self.scan
+                .unreadable
+                .get_or_insert_with(|| run.split('/').next().unwrap_or(run).to_string());
+        }
         for script in word.scripts() {
             self.scan.sub_command(script, self.cur.clone());
         }
@@ -4221,7 +4341,7 @@ impl<'a> Stream<'a> {
                             _ => None,
                         })
                         .collect();
-                    if let Some(out) = printed(&words, 0, &self.scan.written) {
+                    if let Some(out) = printed(&words, 0, &self.scan.written, &self.scan.vars) {
                         for name in out.split_whitespace() {
                             self.spell(name, false);
                         }
@@ -4568,9 +4688,17 @@ impl<'a> Stream<'a> {
             let len = match reference(from) {
                 Ref::Name(name, len) => {
                     elements = self.every(name);
-                    match self.known(name) {
-                        Some(value) => out.push_str(&value),
-                        None => out.push_str(&from[..len]),
+                    let nested = &from[..len];
+                    // a command substitution the scan does not model inside
+                    // the reference (`${PWD:0:$(…)}`): the word stays unknown
+                    if (nested.contains("$(") && !nested.contains("$((")) || nested.contains('`') {
+                        self.expand_unknown = true;
+                        out.push_str(nested);
+                    } else {
+                        match self.known(name) {
+                            Some(value) => out.push_str(&value),
+                            None => out.push_str(&from[..len]),
+                        }
                     }
                     len
                 }
@@ -5002,6 +5130,16 @@ impl<'a> Stream<'a> {
 fn spelled_path(token: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = token.strip_prefix("~/") {
         return home.map(|h| h.join(rest));
+    }
+    // `~name` is a user's home, not a relative name; the scan does not
+    // guess whose (the caller refuses the command).
+    if let Some(name) = token.strip_prefix('~')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
     }
     let path = Path::new(token);
     Some(if path.is_absolute() {
@@ -5773,7 +5911,7 @@ fn reference(s: &str) -> Ref<'_> {
                     len,
                 };
             }
-            return Ref::Nothing(len);
+            return Ref::Name(whole, len);
         }
     }
     let found = [
@@ -5789,7 +5927,9 @@ fn reference(s: &str) -> Ref<'_> {
     .into_iter()
     .find_map(|(sign, form)| op.strip_prefix(sign).map(|word| (form, word)));
     let Some((form, word)) = found else {
-        return if name.is_empty() || !op.is_empty() {
+        // An operator this scan does not read (`${P:0:$((${#P}-5))}`,
+        // `${P@Q}`): the whole value is read rather than nothing.
+        return if name.is_empty() {
             Ref::Nothing(len)
         } else {
             Ref::Name(name, len)
@@ -6112,6 +6252,65 @@ mod tests {
 
     fn paths(command: &str) -> Vec<BashPath> {
         bash_paths(command, &ws().join("ws"), Some(&ws().join("home/u")))
+    }
+
+    #[test]
+    fn a_variable_in_text_handed_to_a_shell_by_a_pipe_is_read() {
+        let has = |cmd: &str, needle: &str| {
+            paths(cmd)
+                .iter()
+                .any(|p| p.path.display().to_string().contains(needle))
+        };
+        for cmd in [
+            "P=/abs/deny/secret.txt; echo \"cat ${P}\" | sh",
+            "P=/abs/deny/secret.txt; echo \"cat ${P}\" | bash",
+            "P=/abs/deny/secret.txt; printf 'cat %s\\n' \"${P}\" | sh",
+            "P=/abs/deny/secret.txt; printf 'cat %s\\n' \"${P}\" | sh",
+            "P=/abs/deny/secret.txt; Q=$P; echo \"cat ${Q}\" | sh",
+        ] {
+            assert!(has(cmd, "/abs/deny/secret.txt"), "{cmd}: {:?}", paths(cmd));
+        }
+        // A variable nobody assigned stays unknown, as the shell leaves it
+        assert!(paths("echo \"cat ${NOPE}\" | sh").is_empty());
+    }
+
+    #[test]
+    fn a_slice_or_operator_the_scan_cannot_spell_reads_the_whole_value() {
+        let has = |cmd: &str, needle: &str| {
+            paths(cmd)
+                .iter()
+                .any(|p| p.path.display().to_string().contains(needle))
+        };
+        for cmd in [
+            "P=/abs/deny/secret.txt; cat \"${P:0:$((${#P}-5))}\"",
+            "P=/abs/deny/secret.txt; cat \"${P@Q}\"",
+            "P=/abs/deny/secret.txt; e=P; cat \"${!e}\"",
+            "P=/abs/deny/secret.txt; cat \"${P:0:${#P}}\"",
+        ] {
+            assert!(has(cmd, "/abs/deny"), "{cmd}: {:?}", paths(cmd));
+        }
+    }
+
+    #[test]
+    fn a_named_user_home_is_refused_not_guessed() {
+        let cwd = ws().join("ws");
+        let home = ws().join("home/u");
+        for cmd in [
+            "cat ~root/.ka-agent/x",
+            "cd ~root && cat x",
+            "ls ~postgres/data",
+        ] {
+            assert!(
+                unreadable_path(cmd, &cwd, Some(&home)).is_some(),
+                "{cmd} names a user's home"
+            );
+        }
+        // quoted: a literal name in the workspace, never a home
+        assert_eq!(unreadable_path("cat \"~root/x\"", &cwd, Some(&home)), None);
+        // `~/`, `~+`, `~-` and a plain command are read as before
+        for cmd in ["cat ~/x", "cd ~+ && ls", "ls -la", "cat ~"] {
+            assert_eq!(unreadable_path(cmd, &cwd, Some(&home)), None, "{cmd}");
+        }
     }
 
     /// The path as it reads from the scratch tree: from the workspace when

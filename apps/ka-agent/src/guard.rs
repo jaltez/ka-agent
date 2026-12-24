@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use ka_agent_core::fs::{inside, resolve};
 use serde_json::Value;
 
-use crate::shell_scan::{bash_paths, lands};
+use crate::shell_scan::{bash_paths, lands, unreadable_path};
 
 /// Protected lists, from the worker env (set by the daemon).
 fn protected(var: &str) -> Vec<PathBuf> {
@@ -332,6 +332,13 @@ fn install_class(command: &str) -> bool {
 /// always has; the shell one reads the rest the way bash spells them.
 fn bash_guard(command: &str, cwd: &Path, g: &Grants) -> std::process::ExitCode {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    // A `~name` the shell expands through the passwd database: the scan
+    // cannot know whose home it is, so the command is refused rather than
+    // guessed at.
+    if let Some(spelling) = unreadable_path(command, cwd, home.as_deref()) {
+        eprintln!("{spelling}: a ~user path cannot be checked — write the full path");
+        return std::process::ExitCode::from(2);
+    }
     for token in coarse_path_tokens(command) {
         for path in coarse_spelled(&token, cwd, home.as_deref()) {
             let resolved = resolve(&path);

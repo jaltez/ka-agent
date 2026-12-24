@@ -206,9 +206,31 @@ impl TelegramChannel {
 
         // Crash recovery (SEED §3.7): chunks the record cannot call
         // delivered — queued, in flight when the last run died, or refused
-        // — go out first, oldest first, before any new traffic. Without a
-        // known chat they wait for the operator's first message.
-        let recover = self
+        // — go out first, oldest first, before any new traffic. Each goes
+        // to the chat whose turn it was, whichever session the turn was
+        // in; the operator's rows a turn without a channel source left
+        // (a scheduled run, a retry) wait for the operator's first message.
+        let sourced = self
+            .store
+            .undelivered_chunks_for_channel("telegram", true)
+            .unwrap_or_default();
+        let mut owned: HashSet<(String, u32)> = HashSet::new();
+        let mut by_chat: std::collections::BTreeMap<i64, Vec<OutboxChunk>> =
+            std::collections::BTreeMap::new();
+        for (chunk, source) in sourced {
+            owned.insert((chunk.turn.as_str().to_string(), chunk.chunk_index));
+            if let Some(chat) = source
+                .strip_prefix("telegram:")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                by_chat.entry(chat).or_default().push(chunk);
+            }
+        }
+        for (chat, chunks) in by_chat {
+            eprintln!("telegram: recovered {} queued chunk(s)", chunks.len());
+            self.deliver_recovered(&client, chat, chunks).await;
+        }
+        let recover: Vec<OutboxChunk> = self
             .store
             .latest_session_for_user(ka_agent_core::OPERATOR_USER)
             .ok()
@@ -218,7 +240,10 @@ impl TelegramChannel {
                     .pending_chunks_for_session(&s.id)
                     .unwrap_or_default()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !owned.contains(&(c.turn.as_str().to_string(), c.chunk_index)))
+            .collect();
         if !recover.is_empty() {
             eprintln!("telegram: recovered {} queued chunk(s)", recover.len());
             match surface.chat() {
@@ -466,6 +491,29 @@ impl TelegramChannel {
     /// one poll interval instead of silence until the next restart.
     /// Same scope as the startup drain: the operator's latest session.
     async fn retry_failed_chunks(&self, client: &TelegramClient, surface: &Arc<SurfaceInner>) {
+        // Every chat this channel knows a refusal for, whichever session
+        // the turn belonged to; the operator's rows of a turn without a
+        // channel source take the admin chat, as before.
+        let mut owned: HashSet<(String, u32)> = HashSet::new();
+        let mut by_chat: std::collections::BTreeMap<i64, Vec<OutboxChunk>> =
+            std::collections::BTreeMap::new();
+        for (chunk, source) in self
+            .store
+            .undelivered_chunks_for_channel("telegram", false)
+            .unwrap_or_default()
+        {
+            owned.insert((chunk.turn.as_str().to_string(), chunk.chunk_index));
+            if let Some(chat) = source
+                .strip_prefix("telegram:")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                by_chat.entry(chat).or_default().push(chunk);
+            }
+        }
+        for (chat, chunks) in by_chat {
+            eprintln!("telegram: retrying {} failed chunk(s)", chunks.len());
+            self.deliver_recovered(client, chat, chunks).await;
+        }
         let Some(chat) = surface.admin_chat() else {
             return;
         };
@@ -475,10 +523,13 @@ impl TelegramChannel {
         else {
             return;
         };
-        let chunks = self
+        let chunks: Vec<OutboxChunk> = self
             .store
             .failed_chunks_for_session(&session.id)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !owned.contains(&(c.turn.as_str().to_string(), c.chunk_index)))
+            .collect();
         if chunks.is_empty() {
             return;
         }
@@ -924,17 +975,15 @@ impl TelegramChannel {
         let Some(data) = data else {
             return CallbackReply::none();
         };
-        // Model switching, memory review and skill installation are the
-        // operator's, whatever card a subject happens to hold.
         let uid = cb["from"]["id"].as_i64().unwrap_or(0);
         let who = self.who(uid);
         let role = who.role.clone();
-        let admin_only = data == "mx"
-            || data.starts_with("mp:")
-            || data.starts_with("mm:")
-            || data.starts_with("m:")
-            || data.starts_with("sk:");
-        if admin_only && role != ka_agent_core::ADMIN_ROLE {
+        // Every button of a card acts for its command: a role may press
+        // only what it may run. The data is forgeable (any client can
+        // answer it), so the command's own rule decides here too.
+        if let Some(command) = callback_command(data)
+            && !crate::commands::allowed_for(&self.runtime, &role, command)
+        {
             return CallbackReply::toast("not available for this role");
         }
         // The native `/model` `/mode` `/effort` pickers (checked first:
@@ -1718,6 +1767,44 @@ impl TelegramChannel {
     }
 }
 
+/// The command a card's button acts for: model and mode pickers,
+/// effort, retry, memory and skill proposals, the approvals picker, the
+/// queue, forget and history paging. `None` for a control that belongs
+/// to no command (a picker's ✕, an approval card's own Allow/Deny).
+fn callback_command(data: &str) -> Option<&'static str> {
+    if data == "mx" || data.starts_with("mp:") || data.starts_with("mm:") {
+        return Some("model");
+    }
+    if data.starts_with("mo:") {
+        return Some("mode");
+    }
+    if data.starts_with("ef:") {
+        return Some("effort");
+    }
+    if data == "retry:last" {
+        return Some("retry");
+    }
+    if data.starts_with("m:") {
+        return Some("remember");
+    }
+    if data.starts_with("sk:") {
+        return Some("skills");
+    }
+    if data.starts_with("ap:") {
+        return Some("approvals");
+    }
+    if data.starts_with("qx:") || data.starts_with("qu:") || data == "qclr" {
+        return Some("queue");
+    }
+    if data.starts_with("fx:") || data.starts_with("fp:") {
+        return Some("forget");
+    }
+    if data.starts_with("hp:") || data.starts_with("hv:") {
+        return Some("history");
+    }
+    None
+}
+
 /// Submit a captioned media message as the operator's turn: 👀 on the
 /// message, the caption as free text (the router answers anything that
 /// looks like a command), and every saved file as an `@reference` — the
@@ -2048,8 +2135,25 @@ fn unhandled_kind(message: &Value) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::unhandled_kind;
+    use super::{callback_command, unhandled_kind};
     use serde_json::json;
+
+    #[test]
+    fn a_card_button_acts_for_its_command() {
+        assert_eq!(callback_command("ef:high"), Some("effort"));
+        assert_eq!(callback_command("qclr"), Some("queue"));
+        assert_eq!(callback_command("qx:1"), Some("queue"));
+        assert_eq!(callback_command("retry:last"), Some("retry"));
+        assert_eq!(callback_command("mo:readonly"), Some("mode"));
+        assert_eq!(callback_command("mx"), Some("model"));
+        assert_eq!(callback_command("mp:12"), Some("model"));
+        assert_eq!(callback_command("ap:0123456789ab:y"), Some("approvals"));
+        assert_eq!(callback_command("hv:0:nope"), Some("history"));
+        assert_eq!(callback_command("fp:0123456789ab"), Some("forget"));
+        // a picker's ✕ and an approval card's own buttons serve no command
+        assert_eq!(callback_command("x"), None);
+        assert_eq!(callback_command("a:0123456789ab:y"), None);
+    }
 
     #[test]
     fn every_untreated_kind_is_named() {

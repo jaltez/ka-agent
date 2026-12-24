@@ -553,10 +553,20 @@ pub fn commands_for<'a>(
     runtime: &'a Runtime,
     role: &str,
 ) -> impl Iterator<Item = &'static CommandSpec> + use<'a> {
-    let granted = (!role_is_admin(role)).then(|| runtime.effective_role(role).commands);
-    COMMANDS
-        .iter()
-        .filter(move |c| granted.as_deref().is_none_or(|g| permitted(g, c)))
+    let spec = (!role_is_admin(role)).then(|| runtime.role_spec(role));
+    COMMANDS.iter().filter(move |c| may(spec.as_ref(), c))
+}
+
+/// One rule for what a role may run: the operator everything; a role its
+/// `commands` list and the floor; a role the config no longer defines —
+/// `None` — the floor alone (fail closed: an identity whose role was
+/// removed keeps `/help` and `/status` and nothing else).
+fn may(spec: Option<&Option<ka_agent_core::config::RoleSpec>>, c: &CommandSpec) -> bool {
+    match spec {
+        None => true,
+        Some(Some(spec)) => permitted(&spec.commands, c),
+        Some(None) => FLOOR.contains(&c.name),
+    }
 }
 
 fn role_is_admin(role: &str) -> bool {
@@ -610,11 +620,11 @@ pub fn help_for(runtime: &Runtime, role: &str, name: &str) -> Option<String> {
 
 /// Whether one role may use a command by name (or alias).
 pub fn allowed_for(runtime: &Runtime, role: &str, name: &str) -> bool {
-    role_is_admin(role)
-        || COMMANDS
-            .iter()
-            .find(|c| c.name == name || c.aliases.contains(&name))
-            .is_some_and(|c| permitted(&runtime.effective_role(role).commands, c))
+    let spec = (!role_is_admin(role)).then(|| runtime.role_spec(role));
+    COMMANDS
+        .iter()
+        .find(|c| c.name == name || c.aliases.contains(&name))
+        .is_some_and(|c| may(spec.as_ref(), c))
 }
 
 /// The command a mistyped word most likely meant: the closest name or
@@ -909,6 +919,26 @@ mod tests {
                 .unwrap()
                 .contains("/skills")
         );
+    }
+
+    #[test]
+    fn a_role_the_config_no_longer_defines_gets_the_floor_alone() {
+        let runtime = runtime_with_role("dev", &["remind", "history", "skills"]);
+        // `ghost` is not defined: fail closed — the floor, nothing more.
+        let help = help_text(&runtime, "ghost");
+        let listed: Vec<&str> = help
+            .lines()
+            .filter_map(|l| l.strip_prefix('/'))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(listed, ["help", "status"]);
+        assert!(!allowed_for(&runtime, "ghost", "remind"));
+        assert!(!allowed_for(&runtime, "ghost", "mode"));
+        assert!(allowed_for(&runtime, "ghost", "status"));
+        // A defined role with an empty list keeps every non-admin command.
+        let open = runtime_with_role("open", &[]);
+        assert!(allowed_for(&open, "open", "remind"));
+        assert!(!allowed_for(&open, "open", "config"));
     }
 
     #[tokio::test]
@@ -1284,7 +1314,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_shell_watcher_is_the_operators_and_local_only() {
-        let runtime = test_runtime();
+        // `member` exists and may use `/watch` and `/cron`: what it may
+        // not do is add a watcher that runs a shell command — the
+        // handler's own rule, not the command list's.
+        let runtime = test_runtime_with(vec![ka_agent_core::config::RoleSpec {
+            name: "member".into(),
+            mode: "readonly".into(),
+            commands: ["watch", "cron"].iter().map(|c| c.to_string()).collect(),
+            ..ka_agent_core::config::RoleSpec::default()
+        }]);
         runtime
             .store()
             .link_identity("telegram", "42", "test")
