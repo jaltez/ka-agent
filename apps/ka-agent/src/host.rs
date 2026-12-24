@@ -36,6 +36,9 @@ pub struct Host {
     pub store: Arc<Store>,
     pub bus: Arc<EventBus>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// Set when a channel stops for good (a refused token): the daemon
+    /// exits on it, non-zero, instead of staying up without the channel.
+    fatal: tokio::sync::watch::Sender<Option<String>>,
     _lock: InstanceLock,
     /// The credential locks, held as long as their channels run.
     _token_locks: Vec<ka_agent_port::token_lock::TokenLock>,
@@ -62,6 +65,12 @@ impl Host {
     /// fires it; the daemon waits on it next to SIGINT/SIGTERM).
     pub fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
         self.shutdown.subscribe()
+    }
+
+    /// A receiver for a channel that stopped for good: `changed()` once
+    /// the value is `Some(reason)`.
+    pub fn fatal_rx(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.fatal.subscribe()
     }
 
     /// The bus receiver subscribed before the runtime existed. Taken once,
@@ -399,6 +408,7 @@ impl Host {
         }
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (fatal_tx, _) = tokio::sync::watch::channel(None);
 
         // Voice-note transcription for the phone channels (key from the
         // engine `.env` tier, like every provider key).
@@ -439,7 +449,17 @@ impl Host {
             tcfg.transcriber = transcriber.clone();
             let channel =
                 ka_agent_channels::TelegramChannel::new(tcfg, runtime.clone(), Arc::clone(&store));
-            tasks.push(tokio::spawn(channel.run(shutdown_rx.clone())));
+            // A poller that stops on its own ends the daemon: the Bot API
+            // refused the token, and nothing would reach the phone until it
+            // is fixed and the daemon started again. A network error keeps
+            // the poller (and the daemon) alive inside `run`.
+            let fatal = fatal_tx.clone();
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(reason) = channel.run(rx).await {
+                    let _ = fatal.send(Some(reason.to_string()));
+                }
+            }));
         }
         if let (Some(surface), Some(token)) = (matrix_surface, matrix_token) {
             let mcfg = ka_agent_channels::MatrixConfig {
@@ -724,6 +744,7 @@ impl Host {
             store,
             bus,
             shutdown: shutdown_tx,
+            fatal: fatal_tx,
             _lock: lock,
             _token_locks: token_locks,
             tasks,

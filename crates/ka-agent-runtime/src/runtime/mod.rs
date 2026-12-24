@@ -1418,7 +1418,21 @@ impl Runtime {
         subject: &str,
         detail: Option<String>,
     ) -> Result<(), Error> {
-        let mut rec = AuditRecord::new("operator", action, subject, detail)
+        self.audit_as("operator", who, action, subject, detail)
+    }
+
+    /// `actor` is who decided: `operator` — a person, through whatever
+    /// surface — or `runtime`, the daemon by itself (a TTL lapse is
+    /// nobody's decision, and the audit row must say so).
+    fn audit_as(
+        &self,
+        actor: &str,
+        who: &ka_agent_core::Principal,
+        action: &str,
+        subject: &str,
+        detail: Option<String>,
+    ) -> Result<(), Error> {
+        let mut rec = AuditRecord::new(actor, action, subject, detail)
             .with_role(&who.role)
             .with_user(&who.username);
         self.sh.store.append_audit(&mut rec)?;

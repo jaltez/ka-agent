@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use ka_agent_channels::fake::{FakeBotServer, FakeSpeechServer};
+use ka_agent_channels::telegram::AuthFailure;
 use ka_agent_channels::{TelegramChannel, TelegramConfig, TelegramSurface};
 use ka_agent_core::DaemonConfig;
 use ka_agent_core::config::Telegram as TelegramSettings;
@@ -58,7 +59,7 @@ struct Stack {
     /// tracked-message state the channel's `/cleanup` drains.
     surface: Arc<TelegramSurface>,
     shutdown: watch::Sender<bool>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<Result<(), AuthFailure>>,
 }
 
 async fn spawn_channel(allow: Vec<i64>, token: &str) -> Stack {
@@ -134,11 +135,15 @@ fn spawn_on(
 
 async fn stop(stack: &mut Stack) {
     stack.shutdown.send(true).unwrap();
-    let handle = std::mem::replace(&mut stack.handle, tokio::spawn(async {}));
-    tokio::time::timeout(Duration::from_secs(5), handle)
+    let handle = std::mem::replace(&mut stack.handle, tokio::spawn(async { Ok(()) }));
+    let stopped = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        stopped.is_ok(),
+        "the poller stopped on its own: {stopped:?}"
+    );
 }
 
 fn audit_actions(db_path: &std::path::Path) -> Vec<(String, String)> {
@@ -588,7 +593,223 @@ async fn approval_card_and_callback_settle() {
     tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .expect("the poller stops on shutdown");
+}
+
+/// An approval card as the runtime raises it, with its decision.
+fn approval(id: &str, question: &str) -> AgentEvent {
+    AgentEvent::Approval {
+        id: id.to_string(),
+        question: question.to_string(),
+        detail: None,
+        options: vec!["allow".into(), "deny".into()],
+        expires_at_ms: 1_799_999_999_000,
+    }
+}
+
+/// The phone shows a card the moment the server has it, and a decision can
+/// reach it before the Bot API's answer to the post does. The settle then
+/// waits for the post, and the card is edited exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_before_the_card_is_posted_settles_it_once() {
+    let (server, base) = FakeBotServer::spawn();
+    let surface = TelegramSurface::new(base, "tok-early".to_string(), Some(9), None);
+    // No await between the two emits: the decision lands while the post
+    // is still in flight.
+    surface.emit(&env(
+        1,
+        approval("appr_000000000000early", "run `touch a`?"),
+    ));
+    surface.emit(&env(
+        2,
+        AgentEvent::ApprovalSettled {
+            id: "appr_000000000000early".to_string(),
+            status: "Approved".to_string(),
+        },
+    ));
+    let settled = server
+        .await_capture(|c| c.method == "editMessageText", Duration::from_secs(5))
+        .expect("the card settles once its post answered");
+    assert_eq!(
+        settled.body["text"].as_str(),
+        Some("[Approved] run `touch a`?")
+    );
+    assert!(keyboard_is_gone(&settled));
+    assert_eq!(settled.body["message_id"].as_i64(), Some(1));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let edits = server
+        .captured()
+        .iter()
+        .filter(|c| c.method == "editMessageText")
+        .count();
+    assert_eq!(edits, 1, "one edit, by the post that was in flight");
+}
+
+/// A restart loses the in-memory cards, never their place: a card left
+/// pending by a crash is found in the store and settles when the next
+/// process hears the decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_pending_across_a_restart_settles_from_the_store() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir.join("state.db")).unwrap());
+    let id = "appr_000000000000crash";
+    let key = format!("telegram.approval_card.{id}");
+    let before = TelegramSurface::new(
+        base.clone(),
+        "tok-crash-a".to_string(),
+        Some(9),
+        Some(Arc::clone(&store)),
+    );
+    before.emit(&env(1, approval(id, "run `touch b`?")));
+    wait_until("the posted card's record", Duration::from_secs(5), || {
+        store
+            .meta_get(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|value| !value.is_empty())
+    })
+    .await;
+
+    // The next process: nothing in memory, the same store.
+    let after = TelegramSurface::new(
+        base,
+        "tok-crash-b".to_string(),
+        Some(9),
+        Some(Arc::clone(&store)),
+    );
+    after.emit(&env(
+        1,
+        AgentEvent::ApprovalSettled {
+            id: id.to_string(),
+            status: "Expired".to_string(),
+        },
+    ));
+    let settled = server
+        .await_capture(|c| c.method == "editMessageText", Duration::from_secs(5))
+        .expect("the leftover card settles");
+    assert_eq!(
+        settled.body["text"].as_str(),
+        Some("[Expired] run `touch b`?")
+    );
+    assert!(keyboard_is_gone(&settled));
+    assert_eq!(settled.body["message_id"].as_i64(), Some(1));
+    assert_eq!(
+        store.meta_get(&key).unwrap().as_deref(),
+        Some(""),
+        "a settled card is nothing a restart needs to find"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A refused bot token (401 on `getMe`) ends the poller — the daemon
+/// exits on it — after one `! [auth]` notice to the known chat; it never
+/// polls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_token_stops_the_channel() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    let db_path = dir.join("state.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    store.link_identity("telegram", "42", "test").unwrap();
+    server.fail_method("getMe", 401, None, 1);
+    let mut stack = spawn_on(server, base, db_path, store, vec![42], "tok-bad", Some(7));
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::mem::replace(&mut stack.handle, tokio::spawn(async { Ok(()) })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stopped, Err(AuthFailure), "the poller did not stop");
+    let notice = stack
+        .server
+        .await_capture(|c| c.method == "sendMessage", Duration::from_secs(5))
+        .expect("the known chat is told");
+    assert_eq!(notice.body["chat_id"].as_i64(), Some(7));
+    assert!(
+        notice.body["text"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("! [auth]"),
+        "{notice:?}"
+    );
+    assert!(
+        !stack
+            .server
+            .captured()
+            .iter()
+            .any(|c| c.method == "getUpdates"),
+        "a refused token never polls"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The same update twice in one `getUpdates` batch is one delivery: the
+/// second copy dispatches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_update_twice_in_one_batch_dispatches_once() {
+    let mut stack = spawn_channel(vec![42], "tok-dup").await;
+    // Both copies are queued before the poller's first poll.
+    stack.server.push_text_message(1, 7, 42, "/status");
+    stack.server.push_text_message(1, 7, 42, "/status");
+    stack
+        .server
+        .await_capture(
+            |c| {
+                c.method == "sendMessage"
+                    && c.body["text"].as_str().unwrap_or("").contains("session")
+            },
+            Duration::from_secs(5),
+        )
+        .expect("status reply");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let replies = stack
+        .server
+        .captured()
+        .iter()
+        .filter(|c| {
+            c.method == "sendMessage" && c.body["text"].as_str().unwrap_or("").contains("session")
+        })
+        .count();
+    assert_eq!(replies, 1, "the duplicate in the batch was dispatched");
+    stop(&mut stack).await;
+}
+
+/// B2 for every kind: a dice, a poll and a kind this build never heard of
+/// are refused out loud too, never dropped in silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn dice_poll_and_an_unknown_kind_get_the_unsupported_reply() {
+    let mut stack = spawn_channel(vec![42], "tok-kinds").await;
+    for (update_id, kind) in [(1, "dice"), (2, "poll"), (3, "hologram")] {
+        let mut message = serde_json::Map::new();
+        message.insert("message_id".into(), json!(update_id));
+        message.insert("from".into(), json!({ "id": 42, "is_bot": false }));
+        message.insert("chat".into(), json!({ "id": 7, "type": "private" }));
+        message.insert("date".into(), json!(0));
+        message.insert(kind.into(), json!({ "value": 1 }));
+        stack
+            .server
+            .push_update(json!({ "update_id": update_id, "message": message }));
+        let reply = stack
+            .server
+            .await_capture(
+                |c| {
+                    c.method == "sendMessage"
+                        && c.body["text"].as_str().unwrap_or("").contains(kind)
+                },
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|| panic!("no refusal for {kind}"));
+        assert_eq!(
+            reply.body["text"].as_str(),
+            Some(format!("! [media] {kind} isn't supported yet").as_str())
+        );
+    }
+    stop(&mut stack).await;
 }
 
 /// M3: every callback query is answered exactly once. Data this build does

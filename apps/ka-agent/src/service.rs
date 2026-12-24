@@ -148,6 +148,7 @@ pub fn systemd_unit(exe: &Path, root: &Path, config: &Path, workspace: &Path) ->
          ExecStart={exe} run\n\
          Restart=always\n\
          RestartSec=3\n\
+         RestartPreventExitStatus={exit_config}\n\
          Environment=KA_AGENT_DATA_DIR={root}\n\
          Environment=KA_AGENT_CONFIG={config}\n\
          NoNewPrivileges=true\n\
@@ -161,6 +162,7 @@ pub fn systemd_unit(exe: &Path, root: &Path, config: &Path, workspace: &Path) ->
         config = config.display(),
         config_dir = parent_or_self(config).display(),
         workspace = workspace.display(),
+        exit_config = crate::daemon::EXIT_CONFIG,
     )
 }
 
@@ -1123,6 +1125,11 @@ mod tests {
         assert!(u.contains("Environment=KA_AGENT_CONFIG=/cfg/ka-agent.toml\n"));
         assert!(!u.contains("PrivateTmp"));
         assert!(u.contains("Restart=always"));
+        // A refused bot token is the one exit the unit leaves alone.
+        assert!(u.contains(&format!(
+            "RestartPreventExitStatus={}\n",
+            crate::daemon::EXIT_CONFIG
+        )));
     }
 
     #[test]

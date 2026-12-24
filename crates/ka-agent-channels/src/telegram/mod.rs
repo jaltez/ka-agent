@@ -10,7 +10,7 @@ pub(crate) mod client;
 pub(crate) mod media;
 pub(crate) mod surface;
 
-pub use channel::{TelegramChannel, TelegramConfig};
+pub use channel::{AuthFailure, TelegramChannel, TelegramConfig};
 pub(crate) use client::TelegramClient;
 pub use client::telegram_get_me;
 pub use surface::TelegramSurface;
@@ -106,6 +106,28 @@ impl ChannelError {
                 .to_string(),
             error_code: v["error_code"].as_i64(),
             retry_after: v["parameters"]["retry_after"].as_i64(),
+        }
+    }
+
+    /// The Bot API refused the markup itself (`can't parse entities`, a
+    /// 400): the one answer that makes a plain-text resend the HTML's
+    /// fault. A 5xx, a 429 the retry did not clear, any other code is the
+    /// API's trouble and is reported as what it is.
+    pub(crate) fn is_parse_refusal(&self) -> bool {
+        matches!(self, Self::Api { description, .. } if description.contains("can't parse entities"))
+    }
+
+    /// The refusal as the journal names it: a Bot API answer with its code
+    /// (`500: Internal Server Error`), a transport failure as its
+    /// `Display` text.
+    pub(crate) fn coded(&self) -> String {
+        match self {
+            Self::Api {
+                description,
+                error_code: Some(code),
+                ..
+            } => format!("{code}: {description}"),
+            _ => self.to_string(),
         }
     }
 
@@ -240,6 +262,37 @@ mod tests {
             }
             other => panic!("expected an API error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_a_parse_refusal_blames_the_markup() {
+        let refusal = ChannelError::from_api_answer(&serde_json::json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: can't parse entities: Unsupported start tag",
+        }));
+        assert!(refusal.is_parse_refusal());
+        assert_eq!(
+            refusal.coded(),
+            "400: Bad Request: can't parse entities: Unsupported start tag"
+        );
+        // A server failure and a second flood-control answer carry their
+        // code and never read as the markup's fault.
+        for (code, description, coded) in [
+            (500, "Internal Server Error", "500: Internal Server Error"),
+            (
+                429,
+                "Too Many Requests: retry after 5",
+                "429: Too Many Requests: retry after 5",
+            ),
+        ] {
+            let err = ChannelError::from_api_answer(&serde_json::json!({
+                "ok": false, "error_code": code, "description": description,
+            }));
+            assert!(!err.is_parse_refusal(), "{err:?}");
+            assert_eq!(err.coded(), coded);
+        }
+        assert!(!ChannelError::api("download failed").is_parse_refusal());
     }
 
     #[test]

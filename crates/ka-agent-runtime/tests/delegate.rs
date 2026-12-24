@@ -875,12 +875,11 @@ async fn delegate_ask_expires_with_the_ttl() {
     assert_eq!(expired.len(), 1, "only the delegate's card was pending");
     assert_eq!(expired[0].as_str(), card);
     let audit = s.store.recent_audit(50).unwrap();
-    assert!(
-        audit
-            .iter()
-            .any(|row| row.action == actions::APPROVAL_EXPIRE && row.subject == card),
-        "{audit:?}"
-    );
+    let lapse = audit
+        .iter()
+        .find(|row| row.action == actions::APPROVAL_EXPIRE && row.subject == card)
+        .unwrap_or_else(|| panic!("{audit:?}"));
+    assert_eq!(lapse.actor, "runtime", "the TTL decided, not a person");
     wait_until("the expired card to settle", &s.rec, |events| {
         events.iter().any(|e| matches!(e, AgentEvent::ApprovalSettled { id, status } if id == &card && status == "Expired"))
     }).await;

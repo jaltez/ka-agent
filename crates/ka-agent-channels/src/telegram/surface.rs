@@ -17,6 +17,7 @@ use ka_agent_core::ApprovalStatus;
 use ka_agent_runtime::Envelope;
 use ka_agent_runtime::event::AgentEvent;
 use ka_agent_runtime::surface::Surface;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -101,13 +102,34 @@ pub(super) struct SurfaceInner {
     voice_noted: AtomicBool,
 }
 
-/// A pending approval as posted to one chat.
+/// A pending approval's card in one chat.
 pub(super) struct Card {
     pub(super) full: String,
     /// The chat the card sits in (several senders may have asks at once).
     pub(super) chat: i64,
-    pub(super) message_id: i64,
     pub(super) first_line: String,
+    /// The card's message, `None` until the Bot API answers the post. The
+    /// phone shows the card the moment the server has it — a decision can
+    /// arrive before that answer does — so a settle that comes first waits
+    /// in `settle`, and the post applies it.
+    pub(super) message_id: Option<i64>,
+    /// The decision that reached the card while its post was in flight.
+    pub(super) settle: Option<ApprovalStatus>,
+}
+
+/// What the store keeps of a posted card while its approval is pending
+/// (`meta`, under [`card_key`]): a restart loses the in-memory map, never
+/// the card's place, so the card still settles when its TTL does.
+#[derive(Serialize, Deserialize)]
+struct PostedCard {
+    chat: i64,
+    message_id: i64,
+    first_line: String,
+}
+
+/// The `meta` key holding approval `id`'s card.
+fn card_key(id: &str) -> String {
+    format!("telegram.approval_card.{id}")
 }
 
 /// Why a sent message is tracked for later cleanup.
@@ -735,8 +757,13 @@ impl SurfaceInner {
                     fallback = false;
                     sent = Some(id);
                 }
-                Err(ChannelError::Api { description, .. }) => {
-                    eprintln!("telegram: HTML refused ({description}); sending plain text");
+                // Only the markup's own refusal is about the markup; a 5xx
+                // or a 429 the retry did not clear is named by its code.
+                Err(e) if e.is_parse_refusal() => {
+                    eprintln!("telegram: HTML refused ({}); sending plain text", e.coded());
+                }
+                Err(e @ ChannelError::Api { .. }) => {
+                    eprintln!("telegram: send refused ({}); sending plain text", e.coded());
                 }
                 Err(e) => {
                     eprintln!("telegram: send: {e}");
@@ -961,22 +988,116 @@ impl SurfaceInner {
         }
     }
 
-    pub(super) fn settle_card(&self, short: &str, status: ApprovalStatus) {
-        let mut cards = self.cards.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(card) = cards.remove(short) {
-            let text = format!("[{status:?}] {}", card.first_line);
-            let client = self.client.clone();
-            tokio::spawn(async move {
-                let _ = client
-                    .edit_message_text(
-                        card.chat,
-                        card.message_id,
-                        &text,
-                        Some(json!({ "inline_keyboard": [] })),
-                    )
-                    .await;
-            });
+    /// Settle approval `id`'s card as `status`: one edit to
+    /// `[{status}] <question>` with the keyboard gone, whichever way the
+    /// timing goes. A card whose post is still in flight keeps the decision
+    /// for the post to apply; one this process did not post (pending across
+    /// a crash) is found in the store.
+    pub(super) fn settle_card(&self, id: &str, status: ApprovalStatus) {
+        let short = short_id(id, 12);
+        let posted = {
+            let mut cards = self.cards.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(card) = cards.get_mut(&short)
+                && card.message_id.is_none()
+            {
+                card.settle = Some(status);
+                return;
+            }
+            cards.remove(&short).and_then(|card| {
+                Some(PostedCard {
+                    chat: card.chat,
+                    message_id: card.message_id?,
+                    first_line: card.first_line,
+                })
+            })
+        };
+        // The record a post leaves for a restart goes with the card,
+        // whichever process posted it.
+        let leftover = self.posted_card(id);
+        if leftover.is_some() {
+            self.forget_card(id);
         }
+        let Some(posted) = posted.or(leftover) else {
+            return;
+        };
+        self.edit_settled(&posted, status);
+    }
+
+    /// The card a previous process posted for approval `id`, while the
+    /// store still holds it.
+    fn posted_card(&self, id: &str) -> Option<PostedCard> {
+        let value = self.store.as_ref()?.meta_get(&card_key(id)).ok()??;
+        serde_json::from_str(&value).ok()
+    }
+
+    /// Keep a just-posted card where a restart finds it.
+    fn remember_card(&self, id: &str, posted: &PostedCard) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let kept = serde_json::to_string(posted)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                store
+                    .meta_set(&card_key(id), &json)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = kept {
+            eprintln!("telegram: keep approval card {id}: {e}");
+        }
+    }
+
+    /// The Bot API answered the post of card `short` with `message_id`: the
+    /// card takes its message and, when a decision reached it while the post
+    /// was in flight, leaves the map for the post to edit. A card that stays
+    /// pending is kept in the store under the same lock a settle takes, so
+    /// the record can never outlive the card.
+    fn post_answered(
+        &self,
+        cards: &mut HashMap<String, Card>,
+        short: &str,
+        message_id: i64,
+    ) -> Option<(PostedCard, ApprovalStatus)> {
+        let card = cards.get_mut(short)?;
+        card.message_id = Some(message_id);
+        let status = card.settle.take();
+        let posted = PostedCard {
+            chat: card.chat,
+            message_id,
+            first_line: card.first_line.clone(),
+        };
+        if let Some(status) = status {
+            cards.remove(short);
+            return Some((posted, status));
+        }
+        self.remember_card(&card.full, &posted);
+        None
+    }
+
+    /// A settled card is nothing a restart needs to find.
+    fn forget_card(&self, id: &str) {
+        if let Some(store) = &self.store
+            && let Err(e) = store.meta_set(&card_key(id), "")
+        {
+            eprintln!("telegram: forget approval card {id}: {e}");
+        }
+    }
+
+    /// Edit a posted card to `[{status}] <question>` with the keyboard gone.
+    fn edit_settled(&self, posted: &PostedCard, status: ApprovalStatus) {
+        let text = format!("[{status:?}] {}", posted.first_line);
+        let client = self.client.clone();
+        let (chat, message_id) = (posted.chat, posted.message_id);
+        tokio::spawn(async move {
+            let _ = client
+                .edit_message_text(
+                    chat,
+                    message_id,
+                    &text,
+                    Some(json!({ "inline_keyboard": [] })),
+                )
+                .await;
+        });
     }
 }
 
@@ -1176,24 +1297,54 @@ impl Surface for TelegramSurface {
                         [{ "text": "⛔ Deny", "callback_data": format!("a:{short}:n") }]
                     ]
                 });
+                // The card is known before its post leaves: a decision that
+                // arrives before the Bot API answers finds it, and the post
+                // settles it once it knows the message.
+                inner
+                    .cards
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        short.clone(),
+                        Card {
+                            full,
+                            chat,
+                            message_id: None,
+                            first_line,
+                            settle: None,
+                        },
+                    );
                 let inner = Arc::clone(inner);
                 tokio::spawn(async move {
-                    if let Ok(message_id) =
-                        inner.client.send_message(chat, &text, Some(markup)).await
+                    // On a connection of its own: the answer carries the card's
+                    // message id, and the record below is only as durable
+                    // as that answer is prompt.
+                    let message_id = match inner
+                        .client
+                        .solo()
+                        .send_message(chat, &text, Some(markup))
+                        .await
                     {
-                        inner
-                            .cards
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(
-                                short,
-                                Card {
-                                    full,
-                                    chat,
-                                    message_id,
-                                    first_line,
-                                },
-                            );
+                        Ok(message_id) => message_id,
+                        Err(e) => {
+                            eprintln!("telegram: approval card: {e}");
+                            inner
+                                .cards
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&short);
+                            return;
+                        }
+                    };
+                    let settled = inner.post_answered(
+                        &mut inner.cards.lock().unwrap_or_else(|e| e.into_inner()),
+                        &short,
+                        message_id,
+                    );
+                    // A decision that reached the card before its post
+                    // answered: the edit is the post's own.
+                    if let Some((posted, status)) = settled {
+                        inner.edit_settled(&posted, status);
                     }
                 });
             }
@@ -1206,7 +1357,7 @@ impl Surface for TelegramSurface {
                     "Expired" => ApprovalStatus::Expired,
                     _ => ApprovalStatus::Pending,
                 };
-                inner.settle_card(&short_id(id, 12), parsed);
+                inner.settle_card(id, parsed);
             }
             AgentEvent::Error {
                 class,

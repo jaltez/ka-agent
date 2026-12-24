@@ -790,8 +790,14 @@ impl Runtime {
 
     /// The expiry sweep's delegate half: a delegate's ask waits in the
     /// registry, on the child's own port, so its lapse is answered there.
-    pub(super) async fn expire_delegate_asks(&self, expired: &[ApprovalId]) -> Result<(), Error> {
+    /// Returns the lapsed approvals it settled, so the sweep does not
+    /// settle them a second time.
+    pub(super) async fn expire_delegate_asks(
+        &self,
+        expired: &[ApprovalId],
+    ) -> Result<Vec<ApprovalId>, Error> {
         let mut touched: Vec<String> = Vec::new();
+        let mut lapsed_here: Vec<ApprovalId> = Vec::new();
         for (id, ask) in armed_asks(&self.sh) {
             let Ok(row) = self.sh.store.get_approval(&id) else {
                 continue;
@@ -804,16 +810,14 @@ impl Runtime {
                 continue;
             }
             if lapsed {
-                let actor = row
-                    .username
-                    .as_deref()
-                    .and_then(|username| self.user_handle(username))
-                    .map(|st| {
-                        let g = st.lock();
-                        Principal::new(g.session.username.as_str(), g.role.as_str())
-                    })
-                    .unwrap_or_else(Principal::operator);
-                self.audit_for(&actor, audit_actions::APPROVAL_EXPIRE, id.as_str(), None)?;
+                let owner = self.lapsed_owner(&row);
+                self.audit_as(
+                    "runtime",
+                    &owner,
+                    audit_actions::APPROVAL_EXPIRE,
+                    id.as_str(),
+                    None,
+                )?;
             }
             // Fail closed by shape: the decline is the ask's own last
             // option — index 2 only for the permission triple.
@@ -832,6 +836,7 @@ impl Runtime {
                     id: id.as_str().to_string(),
                     status: format!("{:?}", ApprovalStatus::Expired),
                 });
+                lapsed_here.push(id);
             }
             if let Some(username) = row.username.clone()
                 && !touched.contains(&username)
@@ -861,7 +866,7 @@ impl Runtime {
             }
             rt_maybe_idle(&self.sh, &st);
         }
-        Ok(())
+        Ok(lapsed_here)
     }
 }
 

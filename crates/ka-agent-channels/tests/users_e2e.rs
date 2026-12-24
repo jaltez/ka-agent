@@ -91,7 +91,7 @@ struct Stack {
     store: Arc<Store>,
     runtime: Runtime,
     shutdown: watch::Sender<bool>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<Result<(), ka_agent_channels::telegram::AuthFailure>>,
 }
 
 fn role(name: &str, commands: &[&str]) -> RoleSpec {
@@ -173,7 +173,7 @@ fn spawn_stack(tag: &str, roles: Vec<RoleSpec>) -> Stack {
 
 async fn stop(stack: &mut Stack) {
     stack.shutdown.send(true).unwrap();
-    let handle = std::mem::replace(&mut stack.handle, tokio::spawn(async {}));
+    let handle = std::mem::replace(&mut stack.handle, tokio::spawn(async { Ok(()) }));
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 }
 

@@ -3,7 +3,7 @@
 use super::client::TelegramClient;
 use super::surface::{ChunkRow, SurfaceInner, TrackedKind, TrackedMsg, take_surface_state};
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,12 +15,24 @@ use ka_agent_runtime::registry::{ModelsListing, ProviderModels};
 use ka_agent_runtime::{Error as RtError, Runtime};
 use ka_agent_store::Store;
 use serde_json::{Value, json};
+use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::pairing::{self, Redeem};
+
 // ---------------------------------------------------------------------------
 // Channel (inbound poller)
 // ---------------------------------------------------------------------------
+
+/// Why the poller stopped on its own: the Bot API refused the token (401 or
+/// 404 on `getMe` or on a poll). No message would ever reach the phone
+/// again until the token is fixed, so the daemon exits instead of staying
+/// up without its channel; a network error never comes back this way. The
+/// refusal itself is already in the journal, in `status`, and — once — in
+/// the known chat.
+#[derive(Debug, PartialEq, Eq, Error)]
+#[error("the Bot API refused the telegram token")]
+pub struct AuthFailure;
 
 pub struct TelegramConfig {
     pub api_base: String,
@@ -141,7 +153,11 @@ impl crate::channel::Channel for TelegramChannel {
     }
 
     fn run(self, shutdown: watch::Receiver<bool>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(Self::run(self, shutdown))
+        // Through the trait the poller runs like any channel; a refused
+        // token is the daemon's to act on, and only the host spawns it.
+        Box::pin(async move {
+            let _ = Self::run(self, shutdown).await;
+        })
     }
 }
 
@@ -161,8 +177,10 @@ impl TelegramChannel {
     /// each update is dispatched first, and only afterwards is
     /// `telegram.offset` persisted as `update_id + 1`. A crash between the
     /// two re-delivers the update; a duplicate within one process is
-    /// filtered by `update_id <= offset`.
-    pub async fn run(self, shutdown: watch::Receiver<bool>) {
+    /// filtered by `update_id <= offset`, and the same update twice in one
+    /// batch is one delivery. Returns only on shutdown, or with
+    /// [`AuthFailure`] when the Bot API refused the token.
+    pub async fn run(self, shutdown: watch::Receiver<bool>) -> Result<(), AuthFailure> {
         let client = TelegramClient::new(&self.cfg.api_base, &self.cfg.token);
         let surface = take_surface_state(client.clone(), &self.cfg.token);
         if surface.chat().is_none()
@@ -216,14 +234,7 @@ impl TelegramChannel {
         // discovering it on the first poll.
         if let Err(e) = client.get_me().await {
             if e.is_auth_failure() {
-                eprintln!("telegram: auth failure: {e}");
-                self.runtime.note_channel_err("telegram", &e.to_string());
-                if let Some(chat) = surface.chat() {
-                    let _ = client
-                        .send_message(chat, &format!("! [auth] {e}"), None)
-                        .await;
-                }
-                return;
+                return Err(self.auth_refused(&client, &surface, &e).await);
             }
             eprintln!("telegram: getMe: {e}");
         }
@@ -246,7 +257,7 @@ impl TelegramChannel {
         let mut backoff_secs = 1u64;
         loop {
             if *shutdown.borrow() {
-                break;
+                return Ok(());
             }
             match client.get_updates(offset, POLL_TIMEOUT_SECS).await {
                 Ok(updates) => {
@@ -258,6 +269,10 @@ impl TelegramChannel {
                     // with, not the running one: every update in the batch
                     // is new relative to the batch start
                     let batch_offset = offset;
+                    // The same update twice in one batch (a server that
+                    // misbehaves) is one delivery: the second copy
+                    // dispatches nothing.
+                    let mut in_batch = HashSet::new();
                     for update in &updates {
                         let Some(update_id) = update["update_id"].as_i64() else {
                             continue;
@@ -265,7 +280,7 @@ impl TelegramChannel {
                         // `offset` is "next expected update id"; the server
                         // already excludes `update_id < offset`, this is the
                         // belt-and-braces at-least-once dedupe
-                        if update_id < batch_offset {
+                        if update_id < batch_offset || !in_batch.insert(update_id) {
                             continue;
                         }
                         self.dispatch(update, &allow, &surface, &mut unauthorized_last)
@@ -287,13 +302,7 @@ impl TelegramChannel {
                     }
                 }
                 Err(e) if e.is_auth_failure() => {
-                    eprintln!("telegram: auth failure: {e}");
-                    if let Some(chat) = surface.chat() {
-                        let _ = client
-                            .send_message(chat, &format!("! [auth] {e}"), None)
-                            .await;
-                    }
-                    break;
+                    return Err(self.auth_refused(&client, &surface, &e).await);
                 }
                 Err(e) => {
                     eprintln!("telegram: poll error: {e}; backing off {backoff_secs}s");
@@ -303,6 +312,26 @@ impl TelegramChannel {
                 }
             }
         }
+    }
+
+    /// A refused token: the journal line, the health line `status` shows,
+    /// one `! [auth]` notice to the known chat (the last one is a best
+    /// effort — a refused token may refuse it too), and the reason the
+    /// channel stops.
+    async fn auth_refused(
+        &self,
+        client: &TelegramClient,
+        surface: &Arc<SurfaceInner>,
+        e: &ChannelError,
+    ) -> AuthFailure {
+        eprintln!("telegram: auth failure: {e}");
+        self.runtime.note_channel_err("telegram", &e.to_string());
+        if let Some(chat) = surface.chat() {
+            let _ = client
+                .send_message(chat, &format!("! [auth] {e}"), None)
+                .await;
+        }
+        AuthFailure
     }
 
     async fn dispatch(
@@ -616,11 +645,13 @@ impl TelegramChannel {
             return;
         }
 
-        // Media kinds with no handler (a video note, a sticker, …) get an
-        // explicit refusal instead of a silent drop: no turn, no 👀.
+        // A message that carries no text and nothing this channel handles
+        // (a video note, a sticker, a dice, a kind added to the Bot API
+        // yesterday) gets an explicit refusal instead of a silent drop: no
+        // turn, no 👀.
         if transcript.is_none()
             && message["text"].as_str().is_none()
-            && let Some(kind) = unsupported_media_kind(message)
+            && let Some(kind) = unhandled_kind(message)
         {
             let _ = client
                 .send_message(
@@ -1175,7 +1206,7 @@ impl TelegramChannel {
                 "✖ denied"
             }),
             Err(RtError::UnknownApproval(_)) => {
-                surface.settle_card(short, ApprovalStatus::Expired);
+                surface.settle_card(&full, ApprovalStatus::Expired);
                 CallbackReply::toast("expired")
             }
             Err(e) => {
@@ -1862,17 +1893,113 @@ fn effort_keyboard(current: &str) -> Value {
 fn cap_lines(text: &str, n: usize) -> String {
     text.lines().take(n).collect::<Vec<_>>().join("\n")
 }
-/// The human name of the first unsupported media kind `message` carries,
-/// if any — used for the `! [media] … isn't supported yet` refusal.
-fn unsupported_media_kind(message: &Value) -> Option<&'static str> {
-    [
-        ("video_note", "video note"),
-        ("video", "video"),
-        ("animation", "animation"),
-        ("sticker", "sticker"),
-        ("location", "location"),
-        ("contact", "contact"),
-    ]
-    .into_iter()
-    .find_map(|(key, kind)| message.get(key).is_some().then_some(kind))
+
+/// Message content this channel has no handler for, by the name the
+/// `! [media] … isn't supported yet` refusal uses.
+const UNHANDLED_KINDS: &[(&str, &str)] = &[
+    ("video_note", "video note"),
+    ("video", "video"),
+    ("animation", "animation"),
+    ("sticker", "sticker"),
+    ("location", "location"),
+    ("contact", "contact"),
+    ("dice", "dice"),
+    ("poll", "poll"),
+    ("venue", "venue"),
+    ("game", "game"),
+    ("story", "story"),
+    ("invoice", "invoice"),
+    ("paid_media", "paid media"),
+];
+
+/// The `message` fields that only qualify what it carries — ids, sender,
+/// chat, a forward or reply, the caption and entities of the text — and
+/// are never a content kind.
+const ENVELOPE_FIELDS: &[&str] = &[
+    "message_id",
+    "from",
+    "sender_bot",
+    "sender_business_bot",
+    "sender_chat",
+    "date",
+    "chat",
+    "forward_origin",
+    "is_topic_message",
+    "is_automatic_forward",
+    "reply_to_message",
+    "reply_to_story",
+    "external_reply",
+    "quote",
+    "via_bot",
+    "edit_date",
+    "media_group_id",
+    "author_signature",
+    "has_protected_content",
+    "has_media_spoiler",
+    "is_from_offline",
+    "effect_id",
+    "sender_boost_count",
+    "boost_added",
+    "business_connection_id",
+    "show_caption_above_media",
+    "text",
+    "entities",
+    "caption",
+    "caption_entities",
+    "link_preview_options",
+];
+
+/// What `message` carries that this channel does not handle: the first
+/// known kind by its human name, else the first field that is not an
+/// envelope one, by its Bot API name — a kind added to the Bot API
+/// tomorrow is still said out loud. `None` for a message that carries
+/// nothing but envelope fields.
+fn unhandled_kind(message: &Value) -> Option<String> {
+    let object = message.as_object()?;
+    UNHANDLED_KINDS
+        .iter()
+        .find_map(|(key, name)| object.contains_key(*key).then(|| (*name).to_string()))
+        .or_else(|| {
+            object
+                .keys()
+                .find(|key| !ENVELOPE_FIELDS.contains(&key.as_str()))
+                .map(|key| key.replace('_', " "))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::unhandled_kind;
+    use serde_json::json;
+
+    #[test]
+    fn every_untreated_kind_is_named() {
+        // The listed kinds keep their human names.
+        for (key, name) in [
+            ("video_note", "video note"),
+            ("sticker", "sticker"),
+            ("dice", "dice"),
+            ("poll", "poll"),
+        ] {
+            assert_eq!(
+                unhandled_kind(&json!({ "message_id": 1, "date": 0, key: {"x": 1} })).as_deref(),
+                Some(name)
+            );
+        }
+        // A kind this build never heard of is still named, by its field.
+        let tomorrow = json!({
+            "message_id": 7, "from": {"id": 42}, "chat": {"id": 42}, "date": 0,
+            "reply_to_message": {"message_id": 3}, "hologram": {"length": 9},
+        });
+        assert_eq!(unhandled_kind(&tomorrow).as_deref(), Some("hologram"));
+        // Envelope fields alone carry nothing to refuse.
+        assert_eq!(
+            unhandled_kind(
+                &json!({ "message_id": 7, "from": {"id": 42}, "date": 0, "text": "hi" })
+            ),
+            None
+        );
+    }
 }
