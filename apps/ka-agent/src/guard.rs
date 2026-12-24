@@ -97,6 +97,8 @@ struct Grants {
     hard: bool,
     deny: Vec<PathBuf>,
     allow: Vec<PathBuf>,
+    /// The daemon's home (the operator's `~`), for the sensitive list.
+    home: Option<PathBuf>,
 }
 
 fn grants_env() -> Grants {
@@ -123,6 +125,7 @@ fn grants_env() -> Grants {
         hard: v["hard"].as_bool().unwrap_or(false),
         deny: dirs("deny"),
         allow: dirs("allow"),
+        home: v["home"].as_str().map(PathBuf::from),
     }
 }
 
@@ -175,6 +178,69 @@ fn bash_protects(
     }
     hard.then(|| hard_protects(resolved, pattern, cwd))
         .flatten()
+}
+
+/// The sensitive locations the assistant never reads or writes, in every
+/// mode — the operator's own credentials and the host's password files.
+/// `~` is the daemon's home (`Grants::home`) and the hook's own HOME (what
+/// a `~` in the worker's shell expands to). A `[[grants.path]]` allow entry
+/// covering a path lifts the rule; a `deny` entry adds to it.
+fn sensitive_paths(g: &Grants) -> Vec<PathBuf> {
+    const REL: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".config/gh",
+        ".config/gcloud",
+        ".docker/config.json",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pgpass",
+    ];
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(h) = &g.home {
+        homes.push(h.clone());
+    }
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from)
+        && !homes.contains(&h)
+    {
+        homes.push(h);
+    }
+    let mut out = Vec::new();
+    for home in &homes {
+        for rel in REL {
+            out.push(home.join(rel));
+        }
+    }
+    out.push(PathBuf::from("/etc/shadow"));
+    out.push(PathBuf::from("/etc/sudoers"));
+    out
+}
+
+/// The sensitive-location hit for a resolved path (or the pattern it may
+/// expand to), unless a grant's allow dir covers it: a grant lifts the
+/// built-in rule.
+fn sensitive_hit(
+    resolved: &Path,
+    pattern: Option<&Path>,
+    g: &Grants,
+    sensitive: &[PathBuf],
+) -> Option<PathBuf> {
+    if inside(resolved, &g.allow).is_some() {
+        return None;
+    }
+    lands(resolved, pattern, sensitive)
+}
+
+/// Why a path that lands in a sensitive location is denied.
+fn sensitive_reason(resolved: &Path, hit: &Path) -> String {
+    format!(
+        "denied: {} is in a sensitive location ({}) — a [[grants.path]] allow entry covering it permits it",
+        resolved.display(),
+        hit.display()
+    )
 }
 
 /// Strip one level of quotes when they wrap the whole word.
@@ -332,6 +398,7 @@ fn install_class(command: &str) -> bool {
 /// always has; the shell one reads the rest the way bash spells them.
 fn bash_guard(command: &str, cwd: &Path, g: &Grants) -> std::process::ExitCode {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let sensitive = sensitive_paths(g);
     // A `~name` the shell expands through the passwd database: the scan
     // cannot know whose home it is, so the command is refused rather than
     // guessed at.
@@ -353,6 +420,10 @@ fn bash_guard(command: &str, cwd: &Path, g: &Grants) -> std::process::ExitCode {
                 eprintln!("{}", deny_reason(&hit, false));
                 return std::process::ExitCode::from(2);
             }
+            if let Some(hit) = sensitive_hit(&resolved, None, g, &sensitive) {
+                eprintln!("{}", sensitive_reason(&resolved, &hit));
+                return std::process::ExitCode::from(2);
+            }
         }
     }
     for item in bash_paths(command, cwd, home.as_deref()) {
@@ -366,6 +437,10 @@ fn bash_guard(command: &str, cwd: &Path, g: &Grants) -> std::process::ExitCode {
             && let Some(hit) = lands(&resolved, pattern, &g.deny)
         {
             eprintln!("{}", deny_reason(&hit, item.cd));
+            return std::process::ExitCode::from(2);
+        }
+        if let Some(hit) = sensitive_hit(&resolved, pattern, g, &sensitive) {
+            eprintln!("{}", sensitive_reason(&resolved, &hit));
             return std::process::ExitCode::from(2);
         }
     }
@@ -431,6 +506,7 @@ pub fn run() -> std::process::ExitCode {
     // batch is one write, and a patch that touches ka-agent's own memory
     // beside a granted file is not a granted patch.
     let mut all_granted = true;
+    let sensitive = sensitive_paths(&g);
     for target in &targets {
         let resolved = resolve(target);
         if let Some(hit) = inside(&resolved, &list) {
@@ -439,6 +515,10 @@ pub fn run() -> std::process::ExitCode {
                 resolved.display(),
                 hit.display()
             );
+            return std::process::ExitCode::from(2);
+        }
+        if let Some(hit) = sensitive_hit(&resolved, None, &g, &sensitive) {
+            eprintln!("{}", sensitive_reason(&resolved, &hit));
             return std::process::ExitCode::from(2);
         }
         // Self-protection holds whatever the grants, and reads never ask:
@@ -485,6 +565,83 @@ mod tests {
             .collect::<Vec<_>>();
         let _ = std::fs::remove_dir_all(&home);
         hits
+    }
+
+    #[test]
+    fn the_sensitive_locations_are_denied_in_every_mode_unless_a_grant_lifts_them() {
+        let home = PathBuf::from("/home/op");
+        let ws = Path::new("/ws");
+        let g = Grants {
+            home: Some(home.clone()),
+            ..Default::default()
+        };
+        let list = sensitive_paths(&g);
+        for p in [
+            home.join(".ssh/id_rsa"),
+            home.join(".aws/credentials"),
+            home.join(".config/gcloud/credentials.db"),
+            home.join(".git-credentials"),
+            home.join(".pgpass"),
+            PathBuf::from("/etc/shadow"),
+            PathBuf::from("/etc/sudoers"),
+        ] {
+            let resolved = resolve(&p);
+            assert!(
+                sensitive_hit(&resolved, None, &g, &list).is_some(),
+                "{}",
+                p.display()
+            );
+            assert_eq!(
+                bash_guard(&format!("cat {}", p.display()), ws, &g),
+                std::process::ExitCode::from(2),
+                "{}",
+                p.display()
+            );
+        }
+        // `.env` in the workspace is not on the list (the decision: builtin, no .env)
+        assert!(sensitive_hit(Path::new("/ws/.env"), None, &g, &list).is_none());
+        assert_eq!(
+            bash_guard("cat .env", ws, &g),
+            std::process::ExitCode::SUCCESS
+        );
+        // a piped read and a write are refused like a plain one
+        assert_eq!(
+            bash_guard("cat /etc/shadow | head -1", ws, &g),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            bash_guard("echo x >> /etc/sudoers", ws, &g),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            bash_guard("cd /etc && cat ./shadow", ws, &g),
+            std::process::ExitCode::from(2)
+        );
+        // `full` (the operator's own posture) does not lift it...
+        let full = Grants {
+            full: true,
+            hard: true,
+            home: Some(home.clone()),
+            ..Default::default()
+        };
+        let list = sensitive_paths(&full);
+        assert!(sensitive_hit(&resolve(&home.join(".ssh/id_rsa")), None, &full, &list).is_some());
+        assert_eq!(
+            bash_guard(&format!("cat {}/.ssh/id_rsa", home.display()), ws, &full),
+            std::process::ExitCode::from(2)
+        );
+        // ...an allow grant covering the path does
+        let lifted = Grants {
+            full: true,
+            allow: vec![home.join(".ssh")],
+            home: Some(home.clone()),
+            ..Default::default()
+        };
+        let list = sensitive_paths(&lifted);
+        assert!(sensitive_hit(&resolve(&home.join(".ssh/id_rsa")), None, &lifted, &list).is_none());
+        // a glob over the dir is refused by what it may expand to
+        let sudo = sensitive_paths(&g);
+        assert!(sensitive_hit(Path::new("/etc"), Some(Path::new("/etc/*")), &g, &sudo).is_some());
     }
 
     #[test]

@@ -307,12 +307,9 @@ impl Runtime {
             return Ok(false);
         }
         port.steer(text.to_string()).await.map_err(Error::Port)?;
-        if let Some(st) = self.user_handle(&who.username)
-            && let Some(live) = st.lock().live.as_mut()
-        {
-            live.live_text
-                .push_str(&format!("\n\n[added while working] {text}"));
-        }
+        // No echo into the reply text: the chat never shows the internal
+        // marker (the steered text still reaches the engine and the
+        // turn's transcript record).
         self.sh.emit(AgentEvent::Note {
             text: "steered into the running reply".into(),
         });

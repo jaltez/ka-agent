@@ -107,6 +107,12 @@ pub fn route(ctx: &AskContext<'_>) -> Result<(), String> {
             return Err(format!("role escalation rule {hit:?}"));
         }
     }
+    // A plan-mode ask is the plan's approval: the plan runs only when the
+    // operator builds it (`/build`), so the operator is the one to allow
+    // it — never the member whose role ceiling may not execute the plan.
+    if ka_agent_core::rules::is_plan_ask(ctx.question) {
+        return Err("a plan is the operator's to build".into());
+    }
     // A path outside the user's own tree needs a grant covering it; without
     // one the action reaches files the operator did not delegate.
     let allow: Vec<std::path::PathBuf> = ctx
@@ -202,6 +208,29 @@ mod tests {
             role: "admin",
             spec: None,
             ..ctx(&s, "write", "write /etc/passwd?")
+        };
+        assert!(route(&admin).is_ok());
+    }
+
+    #[test]
+    fn a_plan_ask_is_the_operators_and_names_the_real_reason() {
+        let s = spec();
+        let err = route(&ctx(
+            &s,
+            "bash",
+            "plan mode: run `touch planner-marker.txt`? (build with /build)",
+        ))
+        .unwrap_err();
+        assert_eq!(err, "a plan is the operator's to build");
+        // the operator's own plan ask is never an escalation
+        let admin = AskContext {
+            role: "admin",
+            spec: None,
+            ..ctx(
+                &s,
+                "bash",
+                "plan mode: run `touch planner-marker.txt`? (build with /build)",
+            )
         };
         assert!(route(&admin).is_ok());
     }

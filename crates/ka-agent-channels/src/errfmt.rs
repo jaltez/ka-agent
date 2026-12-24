@@ -46,7 +46,7 @@ pub(crate) fn friendly_error(class: &str, message: &str) -> FriendlyError {
         "auth" => FriendlyError {
             emoji: "🔑",
             title: "Provider rejected the key".into(),
-            line: "the API key was refused",
+            line: "the API key was refused — the session is paused",
             hint: "fix the key (ka-agent key set …), then /resume",
             detail,
         },

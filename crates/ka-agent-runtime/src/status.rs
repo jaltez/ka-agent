@@ -26,6 +26,11 @@ pub struct StatusReport {
     pub queue: usize,
     pub pending_approvals: usize,
     pub crashes: usize,
+    /// Chunks a restart left unconfirmed (in flight when the process
+    /// stopped): never re-sent, the server may or may not have posted
+    /// them. Shown when non-zero so a possible loss is never silent.
+    #[serde(default)]
+    pub unconfirmed_chunks: usize,
     /// The next queued reminder or cron: (title, fire time in ms).
     pub next_task: Option<(String, i64)>,
     /// IANA name of the operator zone.
@@ -206,6 +211,12 @@ impl StatusReport {
             "queue {} · approvals {} · crashes {}",
             self.queue, self.pending_approvals, self.crashes
         );
+        if self.unconfirmed_chunks > 0 {
+            counters.push_str(&format!(
+                " · unconfirmed {} — not re-sent; see the journal",
+                self.unconfirmed_chunks
+            ));
+        }
         if let Some((title, at)) = &self.next_task {
             counters.push_str(&format!(
                 " · next: ⏰ {title} — {}",
@@ -360,6 +371,7 @@ mod tests {
             queue: 0,
             pending_approvals: 0,
             crashes: 0,
+            unconfirmed_chunks: 0,
             next_task: None,
             timezone: "Europe/Madrid".into(),
             capabilities: Capabilities::default(),
@@ -409,6 +421,19 @@ mod tests {
                 "queue 0 · approvals 0 · crashes 0",
                 "session a1b2c3d4 · strand (new) · Europe/Madrid",
             ]
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_chunk_is_named_in_the_counters() {
+        let mut r = report();
+        r.unconfirmed_chunks = 2;
+        let text = r.render(&now());
+        assert!(
+            text.contains(
+                "queue 0 · approvals 0 · crashes 0 · unconfirmed 2 — not re-sent; see the journal"
+            ),
+            "{text}"
         );
     }
 

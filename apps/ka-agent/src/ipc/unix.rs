@@ -35,6 +35,14 @@ impl IpcListener {
     pub fn bind(paths: &Paths) -> io::Result<Self> {
         let sock = socket_path(paths);
         let _ = std::fs::remove_file(&sock);
+        // `sun_path` holds 108 bytes with its terminator: a longer path
+        // never reaches bind, and std's own message names `SUN_LEN`.
+        if std::os::unix::ffi::OsStrExt::as_bytes(sock.as_os_str()).len() >= 108 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "data root path is too long for its socket (108 bytes at most)",
+            ));
+        }
         let listener = tokio::net::UnixListener::bind(&sock)?;
         {
             use std::os::unix::fs::PermissionsExt;
@@ -193,6 +201,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Paths::new(dir)
+    }
+
+    #[tokio::test]
+    async fn a_data_root_too_long_for_its_socket_says_so() {
+        // a data root whose `admin.sock` no longer fits in `sun_path`
+        let dir = std::env::temp_dir().join(format!("{}-{}", "d".repeat(96), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = IpcListener::bind(&Paths::new(dir.clone())).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "data root path is too long for its socket (108 bytes at most)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

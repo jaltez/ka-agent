@@ -881,7 +881,7 @@ impl Surface for MatrixSurface {
                         "↻ Retry once you're back online",
                         "/retry re-sends it once you're back online",
                     );
-                if *retryable {
+                if ka_agent_core::retry::retry_offered(class, *retryable) {
                     text.push_str("\n/retry re-sends it");
                 }
                 self.enqueue_for(env, &text);

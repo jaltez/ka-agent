@@ -144,6 +144,18 @@ access = "allow"    # allow | ask | deny ("always" still reads as allow)
   writes (`npm install -w a -w b`, `pnpm install -r`), a package manager
   another program runs (`xargs npm install`, `find -exec npm install`),
   an environment a command before it set, and `npm audit` without `fix`.
+- Built-in sensitive locations, denied in every mode — `allow` and
+  `full` and the operator's own posture alike, for bash and the file
+  tools (`read`, `grep`, `code_map`, `write`, `edit`): under the
+  daemon's home (the operator's `~`) and the worker's own HOME —
+  `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config/gh`,
+  `~/.config/gcloud`, `~/.docker/config.json`, `~/.netrc`,
+  `~/.git-credentials`, `~/.npmrc`, `~/.pgpass` — and `/etc/shadow`,
+  `/etc/sudoers`. A workspace `.env` is not on the list. A
+  `[[grants.path]]` (or `[[role.grants.path]]`) `access = "allow"` entry
+  covering a path lifts the rule; a `deny` entry adds to it. Refusal:
+  `denied: <path> is in a sensitive location (<entry>) — a
+  [[grants.path]] allow entry covering it permits it`.
 
 ### Install gate
 

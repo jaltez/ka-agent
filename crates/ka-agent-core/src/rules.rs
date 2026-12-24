@@ -25,6 +25,12 @@ pub fn plain_command(cmd: &str) -> bool {
     !c.is_empty() && !c.chars().any(|ch| NOT_PLAIN.contains(&ch))
 }
 
+/// Whether an ask is the engine's plan-mode confirmation: its `plan
+/// mode: …` wording, whose approval is what a later `/build` executes.
+pub fn is_plan_ask(question: &str) -> bool {
+    question.trim_start().starts_with("plan mode:")
+}
+
 /// The bash command a permission question names, as the engine phrases it:
 /// `run `<command>`?` (guarded/accept-edits) or `plan mode: run
 /// `<command>`? (build with /build)` (plan). The question carries the full

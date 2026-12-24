@@ -175,41 +175,47 @@ case("chaos.flood_429_twice", "two 429s in a row: retried on the next cycle, del
      corners=("429", "outbox retry"), invariants=("I9",))(_flood(2, 1, "twice"))
 
 
-@case("chaos.cut_before_commit", "a connection dropped before the server applied sendMessage is retried, delivered once",
+@case("chaos.cut_before_commit", "a connection dropped before the server applied sendMessage cannot be told from one dropped after: the chunk is unconfirmed, never re-sent",
       corners=("connection cut", "sendMessage"), invariants=("I9",))
 def _(ctx):
     b = ctx.bench("chaos.cut_before_commit", mode="allow", scenario=[{"text": MARK}])
     v = b.verdict
     b.stub.cut("sendMessage", after="before")
     b.send("go")
-    b.stub.wait_for(lambda e: e.get("method") == "sendMessage" and MARK in e["body"].get("text", "")
-                    and (e.get("resp") or {}).get("status") == 200, 90)
-    b.quiet(3)
-    v.equal(len(answers_in_chat(b)), 1, "cut_before.delivered_once", f"{len(answers_in_chat(b))} copies", tag="I9")
-    v.equal(len(b.calls("sendMessage", contains=MARK)), 2, "cut_before.attempts", tag="I9")
-    v.equal(b.db("SELECT status FROM outbox"), [("sent",)], "cut_before.outbox", tag="I9")
+    b.wait_for(lambda e: e.get("method") == "sendMessage" and MARK in e["body"].get("text", ""), 40, what="first send")
+    b.quiet(5)
+    v.equal(len(answers_in_chat(b)), 0, "cut_before.not_resent",
+            f"{len(answers_in_chat(b))} copies (a send with no answer is never re-sent)", tag="I9")
+    v.equal(len(b.calls("sendMessage", contains=MARK)), 1, "cut_before.attempts", tag="I9")
+    v.equal(b.db("SELECT status FROM outbox"), [("unconfirmed",)], "cut_before.outbox", tag="I9")
+    v.check(any("unconfirmed" in l for l in b.stderr().splitlines()), "cut_before.journal", b.stderr()[-300:], tag="I6")
+    b.send("/status")
+    st = b.wait_for(lambda e: e.get("method") == "sendMessage" and "unconfirmed 1" in (e["body"].get("text") or ""), 20, what="status report")
+    v.check(st is not None, "cut_before.status_names_loss", "the status report does not name the unconfirmed chunk", tag="I6")
     return b.finish()
 
 
-@case("chaos.cut_after_commit", "a connection dropped after the server applied sendMessage must not duplicate the message",
+@case("chaos.cut_after_commit", "a connection dropped after the server applied sendMessage leaves the chunk unconfirmed: one message, never re-sent",
       corners=("connection cut", "sendMessage"), invariants=("I9",))
 def _(ctx):
     b = ctx.bench("chaos.cut_after_commit", mode="allow", scenario=[{"text": MARK}])
     v = b.verdict
     b.stub.cut("sendMessage", after="after")
     b.send("go")
-    deadline = time.time() + 40
-    while time.time() < deadline and len(b.calls("sendMessage", contains=MARK)) < 2:
-        time.sleep(0.2)
-    b.quiet(3)
+    b.wait_for(lambda e: e.get("method") == "sendMessage" and MARK in e["body"].get("text", ""), 40, what="first send")
+    b.quiet(5)
     n = len(answers_in_chat(b))
-    v.equal(n, 1, "cut_after.delivered_once", f"the user sees {n} identical messages (at-least-once delivery)", tag="I9")
-    ob = b.db("SELECT status, channel_message_id FROM outbox")
-    v.note("cut_after.attempts", f"{len(b.calls('sendMessage', contains=MARK))} sendMessage attempts; outbox={ob}")
+    v.equal(n, 1, "cut_after.delivered_once", f"the user sees {n} copies (a send with no answer is never re-sent)", tag="I9")
+    v.equal(len(b.calls("sendMessage", contains=MARK)), 1, "cut_after.attempts", tag="I9")
+    v.equal(b.db("SELECT status FROM outbox"), [("unconfirmed",)], "cut_after.outbox", tag="I9")
+    v.check(any("unconfirmed" in l for l in b.stderr().splitlines()), "cut_after.journal", b.stderr()[-300:], tag="I6")
+    b.send("/status")
+    st = b.wait_for(lambda e: e.get("method") == "sendMessage" and "unconfirmed 1" in (e["body"].get("text") or ""), 20, what="status report")
+    v.check(st is not None, "cut_after.status_names_loss", "the status report does not name the unconfirmed chunk", tag="I6")
     return b.finish()
 
 
-@case("chaos.kill_during_send", "SIGKILL while the final answer is in flight: the answer still arrives after the restart",
+@case("chaos.kill_during_send", "SIGKILL while the final answer is in flight: the chunk is unconfirmed after the restart — not re-sent — and the loss is named",
       corners=("SIGKILL", "outbox"), invariants=("I1", "I9"))
 def _(ctx):
     b = ctx.bench("chaos.kill_during_send", mode="allow", scenario=[{"text": MARK}])
@@ -223,11 +229,18 @@ def _(ctx):
     b.proc.wait(10)
     time.sleep(2)
     ob = b.db("SELECT status, channel_message_id FROM outbox")
-    v.note("kill_during_send.outbox_before_restart", f"{ob}")
+    v.equal(ob, [("in_flight", None)], "kill_during_send.in_flight_before_restart", f"{ob}", tag="I9")
     b.restart()
     b.quiet(5)
     n = len(answers_in_chat(b))
-    v.equal(n, 1, "kill_during_send.answer_survives", f"{n} copies of the answer reached the chat (loss window)", tag="I1")
+    v.equal(n, 0, "kill_during_send.not_resent",
+            f"{n} copies of the held answer reached the chat (a send with no answer is never re-sent)", tag="I9")
+    v.equal(len(b.calls("sendMessage", contains=MARK)), 1, "kill_during_send.attempts", tag="I9")
+    v.equal(b.db("SELECT status FROM outbox"), [("unconfirmed",)], "kill_during_send.outbox", tag="I9")
+    v.check(any("unconfirmed" in l for l in b.stderr().splitlines()), "kill_during_send.journal", b.stderr()[-400:], tag="I6")
+    b.send("/status")
+    st = b.wait_for(lambda e: e.get("method") == "sendMessage" and "unconfirmed 1" in (e["body"].get("text") or ""), 20, what="status report")
+    v.check(st is not None, "kill_during_send.status_names_loss", "the status report does not name the unconfirmed chunk", tag="I6")
     return b.finish()
 
 

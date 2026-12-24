@@ -9,9 +9,19 @@ use crate::ids::TurnId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
+    /// The durable copy, not handed to the network yet: safe to deliver.
     Queued,
+    /// The channel's send started and no answer came back yet: a crash
+    /// here leaves a send nobody can confirm.
+    InFlight,
     Sent,
+    /// The API answered with an error (it refused the send): the row may
+    /// go out again.
     Failed,
+    /// The send was in flight when the process stopped: the server may or
+    /// may not have posted it. Never re-sent — a duplicate is worse than
+    /// the possible loss — and named in the journal and `/status`.
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

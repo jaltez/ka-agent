@@ -103,6 +103,21 @@ fn handoff_chunk(sh: &Shared, turn: &TurnId, index: u32, text: &str, settled_by_
     }
 }
 
+/// The engine's zero estimate suffix on an ask text — a model with no
+/// price in the catalog: `est` is 0.000 and the text still carries the
+/// estimate line.
+const ZERO_COST_ESTIMATE: &str = " (rough est. ≈ $0.000 — pricing is per-Mtok catalog data)";
+
+/// The ask text without the engine's zero estimate suffix: `$0.000` is
+/// no estimate (a model without a price in the catalog), and the line
+/// says no more than that.
+fn without_zero_estimate(question: String) -> String {
+    match question.strip_suffix(ZERO_COST_ESTIMATE) {
+        Some(rest) => rest.to_string(),
+        None => question,
+    }
+}
+
 /// How the engine words its grant-only ask (the bash gate's `Gate::Allow`
 /// arm): the permission gate already allowed the call; only the paths it
 /// needs beyond the sandbox policy are left to decide.
@@ -435,6 +450,10 @@ pub(super) async fn ask_arrival(
     } else {
         question
     };
+    // The engine appends a rough cost estimate to its ask text; `$0.000`
+    // is no estimate (a model without a price in the catalog): the card,
+    // the stored ask and every surface go without it (D3).
+    let question = without_zero_estimate(question);
     // Allowed for this session already: answer at once, no card (still
     // audited).
     let ask_detail = detail.clone();
@@ -1347,11 +1366,6 @@ pub(super) async fn drive(
                         },
                     });
                 }
-                if stop == "error" {
-                    emit(AgentEvent::Notice {
-                        text: "turn ended in error; see /status — nothing was re-submitted".into(),
-                    });
-                }
                 // A cycle can emit several `turn_finished` events (auto-poke,
                 // verify): the first settles the status, the later ones only
                 // refresh the cumulative usage.
@@ -1716,6 +1730,8 @@ pub(super) async fn drive(
                     message: message.clone(),
                     retryable,
                 });
+                // The card carries the pause and the remedy itself (one
+                // message per error): only the session's state changes here.
                 if class == "auth" {
                     let mut g = st.lock();
                     let from = g.session.status;
@@ -1725,22 +1741,6 @@ pub(super) async fn drive(
                         .ok();
                     drop(g);
                     rt_persist_status(&sh, &st);
-                    let remedy = cfg_of(&sh)
-                        .model
-                        .as_deref()
-                        .and_then(|m| ka_agent_port::catalog::validate_selector(m).ok())
-                        .and_then(|s| s.key_env);
-                    let text = match remedy {
-                        Some(env) => {
-                            format!(
-                                "the provider rejected the key — run `ka-agent key set {env}`, then /resume"
-                            )
-                        }
-                        None => {
-                            "auth failure — paused; fix the provider key and /resume".to_string()
-                        }
-                    };
-                    emit(AgentEvent::Notice { text });
                 }
             }
             PortEvent::EngineClosed => {
@@ -2238,7 +2238,25 @@ fn run_verify_gate_within(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::TurnAnnouncements;
+    use super::{TurnAnnouncements, without_zero_estimate};
+
+    #[test]
+    fn a_zero_cost_estimate_is_dropped_from_the_card_text() {
+        assert_eq!(
+            without_zero_estimate(
+                "run `ls`? (rough est. ≈ $0.000 — pricing is per-Mtok catalog data)".into()
+            ),
+            "run `ls`?"
+        );
+        let priced = "run `ls`? (rough est. ≈ $0.012 — pricing is per-Mtok catalog data)";
+        assert_eq!(without_zero_estimate(priced.into()), priced);
+        assert_eq!(
+            without_zero_estimate(
+                "plan mode: run `touch x`? (build with /build) (rough est. ≈ $0.000 — pricing is per-Mtok catalog data)".into()
+            ),
+            "plan mode: run `touch x`? (build with /build)"
+        );
+    }
 
     #[test]
     fn verify_line_lifts_out_of_the_body() {

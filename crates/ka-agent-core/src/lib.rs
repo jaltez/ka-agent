@@ -21,6 +21,7 @@ pub mod markdown;
 pub mod outbox;
 pub mod principal;
 pub mod queue;
+pub mod retry;
 pub mod rules;
 pub mod secret;
 pub mod session;

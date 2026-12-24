@@ -247,15 +247,17 @@ by `turn_finished{stop:"error"}` and reacts by class (SEED §3.8
 
 | `ErrorClass` | Ka Agent reaction |
 |---|---|
-| `auth` | Pause the instance; alert the operator via Telegram and the CLI. |
-| `rate_limit` | Report it; offer a **Retry** affordance (no auto-retry): `/retry` on every surface, the ↻ inline button on Telegram for any error whose `retryable` flag is set, and `ka-agent ask --wait` for scripts. `Runtime::retry_last` re-submits the stored `inbound_text` of the newest `error`/`interrupted` turn only — never automatically. |
+| `auth` | Pause the instance; one error card names the pause and the key remedy. |
+| `rate_limit` | Report it; offer a **Retry** affordance (no auto-retry): `/retry` on every surface, the ↻ inline button on Telegram when `retryable` is set or the class is `rate_limit`/`network`/`overflow`, and `ka-agent ask --wait` for scripts. `Runtime::retry_last` re-submits the stored `inbound_text` of the newest `error`/`interrupted` turn only — never automatically. |
 | `network` | Report it; offer the same **Retry** affordance (no auto-retry). |
 | `overflow` | Offer `/compact` (Ka's `compact`) or `/new`. |
 | `protocol`, `unsupported`, `internal` | Report a short summary; log details. |
 
-The `error` envelope carries Ka's own `retryable` flag, and the phone's
-↻ button is driven by that flag (not a hard-coded class list); the
-engine remains the sole judge of what a retry can fix.
+The `error` envelope carries Ka's own `retryable` flag; the ↻ button
+(and the other surfaces' `/retry` hint) is offered when that flag is
+set or when the class is `rate_limit`, `network` or `overflow` — the
+classes a manual re-send can still fix after the engine's own retries
+gave up (the engine then reports `retryable: false`).
 
 Nothing that may have had side effects is ever retried automatically. Worker
 crash (event channel closed without `idle`, gap G13): mark the cycle

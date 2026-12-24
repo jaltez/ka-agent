@@ -3127,6 +3127,89 @@ async fn a_refused_final_chunk_marks_the_outbox_row_failed() {
     }
 }
 
+/// A send whose answer never came (the connection died after the call
+/// went out) is `unconfirmed`: the server may have posted it, so no pass
+/// ever re-sends it — a duplicate is worse than the possible loss — and
+/// the journal names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_with_no_answer_is_unconfirmed_and_never_resent() {
+    let (server, base) = FakeBotServer::spawn();
+    server.drop_method("sendMessage", 1);
+    let dir = temp_dir();
+    let store = Arc::new(Store::open(&dir.join("state.db")).unwrap());
+    let session = ka_agent_core::Session::new(dir.clone());
+    store.insert_session(&session).unwrap();
+    let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+    store.insert_turn(&turn).unwrap();
+    store.set_turn_origin(&turn.id, "telegram:7").unwrap();
+    store
+        .push_chunk(&ka_agent_core::OutboxChunk::new(
+            turn.id.clone(),
+            0,
+            "the answer".into(),
+        ))
+        .unwrap();
+    let surface = TelegramSurface::new(
+        base,
+        "tok-drop".to_string(),
+        Some(7),
+        Some(Arc::clone(&store)),
+    );
+    surface.emit(&env(
+        1,
+        AgentEvent::TurnStarted {
+            turn: String::new(),
+            source: String::new(),
+        },
+    ));
+    surface.emit(&env(
+        2,
+        AgentEvent::FinalChunk {
+            index: 1,
+            turn: turn.id.to_string(),
+            text: "the answer".into(),
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let chunks = store.chunks_for_turn(&turn.id).unwrap();
+        let status = chunks[0].status;
+        if status == ka_agent_core::OutboxStatus::Unconfirmed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "row never went unconfirmed (still {status:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(store.unconfirmed_chunk_count().unwrap(), 1);
+    // no drain and no retry pass reads it back: a second look finds nothing
+    assert!(
+        store
+            .pending_chunks_for_session(&session.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .undelivered_chunks_for_channel("telegram", true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .failed_chunks_for_session(&session.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.settle_in_flight_chunks().unwrap().is_empty());
+    assert_eq!(
+        store.chunks_for_turn(&turn.id).unwrap()[0].status,
+        ka_agent_core::OutboxStatus::Unconfirmed
+    );
+}
+
 /// P6: a final chunk the API takes settles its own outbox row — `sent`,
 /// with the API's message id. The runtime's handoff leaves the row
 /// `queued` for exactly this report: until it lands, the row is what the

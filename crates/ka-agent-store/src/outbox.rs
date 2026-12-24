@@ -24,12 +24,12 @@ impl Store {
         Ok(())
     }
 
-    /// Every undelivered chunk for a session, oldest turn first — the
-    /// crash-recovery read a channel drains at startup (SEED §3.7). Both
-    /// unconfirmed (`queued`: the durable copy a cycle's turns push before
-    /// the `idle` handoff, and a row handed to a channel that never
-    /// confirmed its send) and attempted-and-refused (`failed`) rows go
-    /// out: a restart must not lose either.
+    /// Every chunk a session still owes a delivery, oldest turn first —
+    /// the read a channel drains at startup (SEED §3.7): the durable
+    /// copies never handed to the network (`queued`) and the sends the API
+    /// refused (`failed`). A row `in_flight` at the crash is not here: it
+    /// becomes `unconfirmed` and is never re-sent (a duplicate is worse
+    /// than the possible loss).
     pub fn pending_chunks_for_session(
         &self,
         session: &SessionId,
@@ -63,9 +63,10 @@ impl Store {
     /// turn origin's prefix (`telegram`, `whatsapp`), the turns'
     /// `source` is `telegram:<chat>`. Every session of theirs — a
     /// member's answer, an older session's — with the source that tells
-    /// `deliver` its chat. `with_queued` adds the rows a send left in
-    /// flight, for a startup drain; a pass that runs while turns are live
-    /// reads the refused rows alone.
+    /// `deliver` its chat. `with_queued` adds the durable copies never
+    /// handed to the network, for a startup drain; a pass that runs while
+    /// turns are live reads the refused rows alone. Never an `in_flight`
+    /// or `unconfirmed` row: an unanswered send is not re-sent.
     pub fn undelivered_chunks_for_channel(
         &self,
         channel: &str,
@@ -210,19 +211,76 @@ impl Store {
         Ok(())
     }
 
-    /// Put a chunk back to `queued` for as long as its send is in flight:
-    /// until the channel reports the API's answer the record says
-    /// undelivered, so a crash mid-send leaves it to the next start's
-    /// drain instead of calling it sent. No row changed (a private
-    /// session) is still success, as for [`Self::mark_chunk_failed`].
-    pub fn requeue_chunk(&self, turn: &TurnId, chunk_index: u32) -> Result<()> {
+    /// Mark a chunk's send as in flight: from the moment the channel calls
+    /// the API until its answer arrives the row says unconfirmed, so a
+    /// crash mid-send leaves a row no later drain re-sends (the server may
+    /// have posted it). No row changed (a private session) is still
+    /// success, as for [`Self::mark_chunk_failed`].
+    pub fn mark_in_flight(&self, turn: &TurnId, chunk_index: u32) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE outbox SET status = 'queued', channel_message_id = NULL
+            "UPDATE outbox SET status = 'in_flight', channel_message_id = NULL
              WHERE turn = ?1 AND chunk_index = ?2",
             params![turn.as_str(), chunk_index as i64],
         )?;
         Ok(())
+    }
+
+    /// The API's answer on a chunk whose send was in flight will never
+    /// arrive: the server may or may not have posted it. The row becomes
+    /// `unconfirmed` and is never re-sent; the caller names it in the
+    /// journal and `/status` counts it.
+    pub fn mark_chunk_unconfirmed(&self, turn: &TurnId, chunk_index: u32) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE outbox SET status = 'unconfirmed', channel_message_id = NULL
+             WHERE turn = ?1 AND chunk_index = ?2",
+            params![turn.as_str(), chunk_index as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Settle every row a previous process left in flight: the send
+    /// started and its answer never came, so the row becomes
+    /// `unconfirmed` — never re-sent — and is returned for the journal.
+    /// Called once at startup, before any channel sends.
+    pub fn settle_in_flight_chunks(&self) -> Result<Vec<OutboxChunk>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT turn, chunk_index, text, status, channel_message_id, created_ms
+             FROM outbox WHERE status = 'in_flight'
+             ORDER BY created_ms, turn, chunk_index",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(OutboxChunk {
+                turn: TurnId(r.get::<_, String>(0)?),
+                chunk_index: r.get::<_, i64>(1)? as u32,
+                text: r.get(2)?,
+                status: parse_outbox_status(&r.get::<_, String>(3)?)
+                    .unwrap_or(OutboxStatus::Unconfirmed),
+                channel_message_id: r.get(4)?,
+                created_ms: r.get(5)?,
+            })
+        })?;
+        let rows = collect_rows(rows)?;
+        conn.execute(
+            "UPDATE outbox SET status = 'unconfirmed', channel_message_id = NULL
+             WHERE status = 'in_flight'",
+            [],
+        )?;
+        Ok(rows)
+    }
+
+    /// How many chunks a restart left unconfirmed (never re-sent): what
+    /// `/status` shows so a possible loss is never silent.
+    pub fn unconfirmed_chunk_count(&self) -> Result<usize> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE status = 'unconfirmed'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     /// Chunk rows whose delivery was attempted and refused, for one
@@ -306,7 +364,7 @@ mod tests {
         // A private session writes no row: settling one of its chunks
         // changes nothing and is still success, as failing one is.
         store.mark_sent(&turn, 9, 1).unwrap();
-        store.requeue_chunk(&turn, 9).unwrap();
+        store.mark_in_flight(&turn, 9).unwrap();
         assert_eq!(store.chunks_for_turn(&turn).unwrap().len(), 2);
     }
 
@@ -417,11 +475,11 @@ mod tests {
         );
     }
 
-    /// A chunk in flight goes back to `queued` — what the startup drain
-    /// reads — and leaves it again only through the channel's report:
-    /// `sent` with the message id, or `failed` for the retry pass.
+    /// A send in flight is neither pending nor failed, and its answer
+    /// ends it: `sent` with the API's message id, or `failed` when the
+    /// API refused it.
     #[test]
-    fn requeued_chunk_is_pending_until_the_channel_reports() {
+    fn in_flight_chunk_leaves_pending_and_settles_by_the_api_answer() {
         let store = Store::open_in_memory().unwrap();
         let s = session();
         store.insert_session(&s).unwrap();
@@ -432,24 +490,103 @@ mod tests {
             .unwrap();
         store.mark_sent(&t.id, 0, 7).unwrap();
 
-        store.requeue_chunk(&t.id, 0).unwrap();
+        store.mark_in_flight(&t.id, 0).unwrap();
         let row = &store.chunks_for_turn(&t.id).unwrap()[0];
-        assert_eq!(row.status, OutboxStatus::Queued, "in flight, not sent");
+        assert_eq!(row.status, OutboxStatus::InFlight, "in flight, not sent");
         assert_eq!(row.channel_message_id, None);
-        assert_eq!(
-            store.pending_chunks_for_session(&s.id).unwrap().len(),
-            1,
-            "the startup drain redelivers what the crash interrupted"
+        assert!(
+            store.pending_chunks_for_session(&s.id).unwrap().is_empty(),
+            "a send in flight is not a durable copy to redeliver"
         );
-        // The in-run retry pass leaves a row in flight alone: its send
-        // is still running.
         assert!(store.failed_chunks_for_session(&s.id).unwrap().is_empty());
 
         store.mark_sent(&t.id, 0, 9).unwrap();
-        assert!(store.pending_chunks_for_session(&s.id).unwrap().is_empty());
-        store.requeue_chunk(&t.id, 0).unwrap();
+        assert_eq!(
+            store.chunks_for_turn(&t.id).unwrap()[0].status,
+            OutboxStatus::Sent
+        );
+        store.mark_in_flight(&t.id, 0).unwrap();
         store.mark_chunk_failed(&t.id, 0).unwrap();
         assert_eq!(store.failed_chunks_for_session(&s.id).unwrap().len(), 1);
+    }
+
+    /// The restart rule: what a crash left in flight becomes
+    /// `unconfirmed` — named once for the journal, counted for `/status`,
+    /// and never read back as pending or failed by any drain.
+    #[test]
+    fn a_restart_settles_in_flight_rows_as_unconfirmed_and_never_redelivers_them() {
+        let store = Store::open_in_memory().unwrap();
+        let s = session();
+        store.insert_session(&s).unwrap();
+        let t = Turn::new(s.id.clone(), "one".into());
+        store.insert_turn(&t).unwrap();
+        store.set_turn_origin(&t.id, "telegram:42").unwrap();
+        for (i, text) in ["sent", "refused", "queued", "in flight", "in flight two"]
+            .iter()
+            .enumerate()
+        {
+            store
+                .push_chunk(&OutboxChunk::new(t.id.clone(), i as u32, (*text).into()))
+                .unwrap();
+        }
+        store.mark_sent(&t.id, 0, 1).unwrap();
+        store.mark_chunk_failed(&t.id, 1).unwrap();
+        store.mark_in_flight(&t.id, 3).unwrap();
+        store.mark_in_flight(&t.id, 4).unwrap();
+        assert_eq!(store.unconfirmed_chunk_count().unwrap(), 0);
+
+        let lapsed = store.settle_in_flight_chunks().unwrap();
+        assert_eq!(
+            lapsed
+                .iter()
+                .map(|c| (c.chunk_index, c.status))
+                .collect::<Vec<_>>(),
+            vec![(3, OutboxStatus::InFlight), (4, OutboxStatus::InFlight)]
+        );
+        assert_eq!(store.unconfirmed_chunk_count().unwrap(), 2);
+        // the second pass finds nothing: the settle is a one-time report
+        assert!(store.settle_in_flight_chunks().unwrap().is_empty());
+        // neither a startup drain nor a retry pass ever reads them again
+        let rows = store.chunks_for_turn(&t.id).unwrap();
+        assert_eq!(
+            rows.iter().map(|c| c.status).collect::<Vec<_>>(),
+            vec![
+                OutboxStatus::Sent,
+                OutboxStatus::Failed,
+                OutboxStatus::Queued,
+                OutboxStatus::Unconfirmed,
+                OutboxStatus::Unconfirmed
+            ]
+        );
+        let startup = store.pending_chunks_for_session(&s.id).unwrap();
+        assert_eq!(
+            startup.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["refused", "queued"]
+        );
+        let channel = store
+            .undelivered_chunks_for_channel("telegram", true)
+            .unwrap();
+        assert_eq!(
+            channel
+                .iter()
+                .map(|(c, _)| c.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["refused", "queued"]
+        );
+        let live = store
+            .undelivered_chunks_for_channel("telegram", false)
+            .unwrap();
+        assert_eq!(
+            live.iter()
+                .map(|(c, _)| c.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["refused"]
+        );
+        let retry = store.failed_chunks_for_session(&s.id).unwrap();
+        assert_eq!(
+            retry.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            vec!["refused"]
+        );
     }
 
     #[test]

@@ -92,7 +92,8 @@ and `a` on a proposal card are an ordinary message — and the full forms
 later bare `y`/`n`/`s` is an ordinary
 message to the model, never a command against an already-settled id.
 
-A turn that ends in a retryable error (`rate_limit`, `network`) prints
+A turn that ends in an error offering a retry (`retryable`, or the
+class `rate_limit`, `network` or `overflow`) prints
 `· /retry re-sends the question; nothing runs automatically` under the
 `! [class] …` row; `/retry` re-submits the newest `error`/`interrupted`
 turn's stored text (never automatically). In the daemon's journal that

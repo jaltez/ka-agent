@@ -1425,10 +1425,8 @@ impl Runtime {
                                 &format!("\n\n[added while working] {text}"),
                             );
                         }
-                        if let Some(live) = st.lock().live.as_mut() {
-                            live.live_text
-                                .push_str(&format!("\n\n[added while working] {text}"));
-                        }
+                        // The steered text joins the turn's transcript
+                        // record, never the reply text the chat shows.
                         self.sh.emit_from(
                             AgentEvent::Note {
                                 text: "steered into the running reply".into(),

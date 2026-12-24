@@ -493,6 +493,17 @@ impl Runtime {
                 ),
             });
         }
+        // A send the previous process left in flight may or may not have
+        // been posted: it is never re-sent (a duplicate is worse than the
+        // possible loss). Settle the rows as unconfirmed, name each in the
+        // journal; `/status` counts them.
+        for chunk in store.settle_in_flight_chunks()? {
+            eprintln!(
+                "outbox: turn {} chunk {} unconfirmed — its send was in flight when the process stopped and is not re-sent (see /status)",
+                chunk.turn.as_str(),
+                chunk.chunk_index + 1
+            );
+        }
         // A crash mid-fire leaves scheduled tasks `running`; without this
         // they sit invisible to the scheduler forever while `/cron list`
         // still shows them. Marked `interrupted` (= paused, resumable).
@@ -888,6 +899,7 @@ impl Runtime {
             queue,
             pending_approvals,
             crashes,
+            unconfirmed_chunks: self.sh.store.unconfirmed_chunk_count().unwrap_or(0),
             next_task,
             timezone: tz.iana_name().unwrap_or("UTC").to_string(),
             capabilities: crate::status::Capabilities::from_config(&cfg),

@@ -165,10 +165,15 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
 - Engine errors render as structured cards, not raw dumps: bold
   `<emoji> <title>`, one explanation line, one remedy hint, and the
   first 300 characters of the raw message escaped in a `<code>` block
-  (`errfmt::friendly_error`; card ≤ 500 chars by construction). When
-  the error is **retryable** (the engine's `retryable` flag, surfaced on
-  the `error` envelope) the card carries a `↻ Retry` inline button
-  (`callback_data = retry:last`); pressing it answers the callback with
+  (`errfmt::friendly_error`; card ≤ 500 chars by construction). One
+  message per error: the card carries the remedy itself — an auth
+  refusal says the session is paused and how to fix the key — and no
+  second notice follows. The card carries a `↻ Retry` inline button
+  (`callback_data = retry:last`) when the error is **retryable** (the
+  engine's `retryable` flag, surfaced on the `error` envelope) or when
+  the engine gave up on `rate_limit`, `network` or `overflow` (a manual
+  re-send can still fix those; the engine retries on its own first and
+  then reports its flag false); pressing it answers the callback with
   a toast and re-submits the newest `error`/`interrupted` turn's stored
   text through `Runtime::retry_last` — never automatically. A press
   with nothing to retry answers `nothing to retry` and changes nothing.
@@ -262,13 +267,19 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   `sendMessage`/`sendMessageHTML` tolerates 429 flood control: sleep
   `retry_after` (clamped 1..=60 s) and retry exactly once — a second
   refusal returns the error. A final chunk's outbox row is `queued`
-  before anything is sent and becomes `sent` only once the channel has
-  the API's answer; a refused send marks it `failed`, which the poll
-  loop's retry pass redelivers within a cycle and the startup drain
-  after a restart; a send in flight when the daemon dies leaves the row
-  `queued` for that drain (private sessions write no rows). Only a
-  channel that reports its sends is handed a `queued` row: every other
-  surface gets the chunk as sent. The plain-text
+  before anything is sent (a durable copy never handed to the network),
+  goes `in_flight` when the channel calls the API and becomes `sent`
+  only once the channel has the API's answer; a send the API **refused**
+  (an error answer: a 429 or 5xx, …) marks the row `failed`, which the
+  poll loop's retry pass redelivers within a cycle and the startup drain
+  after a restart. A send that got **no answer at all** (a dropped
+  connection, a timeout) is never repeated: the server may have posted
+  it, so a duplicate is worse than the possible loss. A crash while a
+  send is in flight leaves the row `in_flight`; the next start settles
+  it `unconfirmed`, names it in the journal and the `/status` counters
+  count it — never re-sent by any drain or retry pass (private sessions
+  write no rows). Only a channel that reports its sends is handed a
+  `queued` row: every other surface gets the chunk as sent. The plain-text
   fallback for an over-long render splits at paragraph boundaries
   (hard-break at 4000 chars) and sends the pieces sequentially; notices
   and error cards are bounded by construction and never split.
@@ -297,6 +308,13 @@ scripted engine. Limits and semantics follow `docs/ka-interface-validation.md`
   text`, tracked like any notice, into the chat that asked), then
   silence until a reply is spoken again. The terminal and the TUI never
   speak: their replies stay text with `voice.out` on.
+- The approval card's text is the engine's ask as it came, except that
+  a zero cost estimate (` (rough est. ≈ $0.000 — pricing is per-Mtok
+  catalog data)`, a model with no price in the catalog) is dropped
+  before the card is made and stored: the line appears only when there
+  is a price to show. The engine's plan-mode hint `(build with /build)`
+  stays; a plan-mode ask of a non-admin role escalates to the operator
+  (`a plan is the operator's to build`).
 - Approval cards (SEED.md §5.5): question + detail (first 20 lines) +
   expiry as a relative time (`expires in 14m` — wall-clock timezones are
   never guessed), inline keyboard `✅ Allow` / `⛔ Deny`,

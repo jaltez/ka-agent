@@ -378,7 +378,7 @@ fn render(env: &Envelope, out: &mut Term) {
             retryable,
         } => {
             println!("\n! [{class}] {message}");
-            if *retryable {
+            if ka_agent_core::retry::retry_offered(class, *retryable) {
                 println!("· /retry re-sends the question; nothing runs automatically");
             }
         }

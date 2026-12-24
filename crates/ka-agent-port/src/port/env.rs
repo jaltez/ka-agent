@@ -70,6 +70,10 @@ pub struct GuardGrants {
     /// No operator gate remains for bash (`mode = "allow"` or `full`),
     /// so the whole data root is protected, not just the file list.
     pub hard: bool,
+    /// The daemon's home (the operator's `~`): the built-in sensitive list
+    /// expands its `~/.ssh`-style entries against it, beside the hook's
+    /// own HOME.
+    pub home: Option<PathBuf>,
 }
 
 impl GuardGrants {
@@ -81,6 +85,7 @@ impl GuardGrants {
             "hard": self.hard,
             "deny": self.deny.iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>(),
             "allow": self.allow.iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>(),
+            "home": self.home.as_ref().map(|h| h.to_string_lossy().into_owned()),
         })
         .to_string()
     }
@@ -321,6 +326,7 @@ mod tests {
                 deny: vec![PathBuf::from("/srv/nope")],
                 allow: vec![PathBuf::from("/srv/ok")],
                 hard: true,
+                home: Some(PathBuf::from("/home/op")),
             },
             ..WorkerEnv::default()
         };
@@ -339,6 +345,7 @@ mod tests {
         assert_eq!(v["hard"], serde_json::json!(true));
         assert_eq!(v["deny"], serde_json::json!(["/srv/nope"]));
         assert_eq!(v["allow"], serde_json::json!(["/srv/ok"]));
+        assert_eq!(v["home"], serde_json::json!("/home/op"));
         let _ = std::fs::remove_dir_all(&root);
     }
     async fn git_env_output(git: Option<(String, String)>) -> String {

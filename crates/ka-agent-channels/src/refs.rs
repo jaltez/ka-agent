@@ -155,7 +155,9 @@ fn path_ref(scope: &FileScope, who: &ka_agent_core::Principal, rel: &str, token:
     let refuse = |why: ka_agent_core::fs::Refusal| {
         eprintln!("refs: @{rel} refused for {}: {why}", who.username);
         if who.is_admin() {
-            format!("[ref {token}: not allowed — {why}]")
+            // The reason names the protected directory only in the
+            // journal; the chat's marker stays short and plain (P22).
+            format!("[ref {token}: path not allowed]")
         } else {
             format!("[ref {token}: outside your granted paths]")
         }
@@ -526,7 +528,7 @@ mod tests {
         )
         .await;
         assert!(
-            out.starts_with("look [ref @attachments/photo-1.jpg: not allowed — inside "),
+            out.starts_with("look [ref @attachments/photo-1.jpg: path not allowed]"),
             "{out}"
         );
         assert!(sources.is_empty());
@@ -835,16 +837,8 @@ mod tests {
                 &format!("@{spelled} what is this?"),
             )
             .await;
-            let hit = if spelled.starts_with("secret") {
-                &deny_dir
-            } else {
-                &secrets
-            };
             assert!(
-                out.contains(&format!(
-                    "[ref @{spelled}: not allowed — inside {}]",
-                    ka_agent_core::fs::resolve(hit).display()
-                )),
+                out.contains(&format!("[ref @{spelled}: path not allowed]")),
                 "{out}"
             );
             assert!(
@@ -863,7 +857,7 @@ mod tests {
         )
         .await;
         assert!(
-            out.starts_with("[ref @") && out.contains(": not allowed — inside "),
+            out.starts_with("[ref @") && out.contains(": path not allowed]"),
             "{out}"
         );
         // a listing of the workspace shows neither the denied dir nor its files
@@ -1074,7 +1068,7 @@ mod tests {
         );
         assert_eq!(
             path_ref(&operator_scope, &operator, "l", "@l"),
-            "[ref @l: not allowed — inside /proc]"
+            "[ref @l: path not allowed]"
         );
         // the listing of the workspace shows neither link
         let listed = path_ref(&operator_scope, &operator, ".", "@.");
@@ -1134,7 +1128,7 @@ mod tests {
         }
         assert_eq!(
             path_ref(&operator_scope, &operator, "proc/self/environ", "@x"),
-            "[ref @x: not allowed — inside /proc]"
+            "[ref @x: path not allowed]"
         );
         assert_eq!(
             path_ref(&member_scope, &member, "proc/1/cmdline", "@x"),

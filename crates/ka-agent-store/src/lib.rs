@@ -140,6 +140,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v23.sql"),
     include_str!("schema_v24.sql"),
     include_str!("schema_v25.sql"),
+    include_str!("schema_v26.sql"),
 ];
 
 /// One run of a background job (task runner, memory compaction, ...).

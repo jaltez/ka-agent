@@ -293,6 +293,8 @@ impl Runtime {
                     deny,
                     allow,
                     hard: full || mode == "allow",
+                    // the operator's home: the built-in sensitive list's `~`
+                    home: std::env::var_os("HOME").map(std::path::PathBuf::from),
                 },
                 // Agent commit attribution (A14): per-username, only
                 // when the operator configured `[git]`.

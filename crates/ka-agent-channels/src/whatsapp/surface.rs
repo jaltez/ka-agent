@@ -166,6 +166,20 @@ fn is_channel_sender(source: &str) -> bool {
 }
 
 impl Inner {
+    /// The send starts now: the row says in flight, so a crash mid-send
+    /// leaves a row the next start settles `unconfirmed` and never
+    /// re-sends.
+    fn mark_in_flight(&self, turn: &str, chunk_index: u32) {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(store) = store else {
+            return;
+        };
+        let turn = ka_agent_core::TurnId(turn.to_string());
+        if let Err(e) = store.mark_in_flight(&turn, chunk_index) {
+            eprintln!("whatsapp: outbox chunk {turn}/{}: {e}", chunk_index + 1);
+        }
+    }
+
     fn mark(&self, turn: &str, chunk_index: u32, sent: bool) {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(store) = store else {
@@ -187,6 +201,9 @@ impl Inner {
         let jid = self.jid.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (chunk, result) = match item {
             Outbound::Text { text, chunk } => {
+                if let Some((turn, index)) = &chunk {
+                    self.mark_in_flight(turn, index.saturating_sub(1));
+                }
                 let mut result = Ok(());
                 for part in chunk_text(&text, REPLY_CHUNK) {
                     result = match self
@@ -302,7 +319,7 @@ impl Surface for WhatsappSurface {
                         "↻ Retry once you're back online",
                         "/retry re-sends it once you're back online",
                     );
-                if *retryable {
+                if ka_agent_core::retry::retry_offered(class, *retryable) {
                     t.push_str("\n/retry re-sends it");
                 }
                 text(t);

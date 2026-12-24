@@ -214,8 +214,9 @@ Windows the location is the resolved spelling: there the check and the
 open are two steps). An instance rooted elsewhere (`KA_AGENT_DATA_DIR`)
 is not known to another one.
 A refusal is the same marker whether or not the file exists:
-`[ref @x: outside your granted paths]` for a role, `[ref @x: not
-allowed — inside <dir>]` for the operator; the journal gets one line
+`[ref @x: outside your granted paths]` for a role, `[ref @x: path not
+allowed]` for the operator (the protected directory is named in the
+journal, not the chat); the journal gets one line
 (`refs: @x refused for <user>: …`).
 
 `@turn:` and `@session:` honor `rbac.md`'s History row: a non-admin caller

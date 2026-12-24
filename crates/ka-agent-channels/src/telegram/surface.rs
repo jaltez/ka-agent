@@ -166,6 +166,19 @@ pub(super) struct TrackedMsg {
 /// The tracked-message ring cap: old entries drop off the front.
 const TRACKED_MAX: usize = 200;
 
+/// How one outbound send ended, for the outbox row behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendEnd {
+    /// The API took the message.
+    Sent(i64),
+    /// The API answered with an error and refused the send: the row may
+    /// go out again.
+    Refused,
+    /// No answer came: the request may have been applied, so the row is
+    /// never re-sent (a duplicate is worse than the possible loss).
+    Unconfirmed,
+}
+
 /// The outbox row behind one delivered chunk: its turn and its 0-based
 /// chunk index. The row's status is this channel's to write (SEED §3.7):
 /// the runtime's handoff leaves it `queued`, and from the moment the
@@ -187,22 +200,33 @@ impl<'a> ChunkRow<'a> {
         }
     }
 
-    /// The send starts now: the row goes (back) to `queued`, the one
-    /// state the next start's drain delivers — a crash mid-send finds the
-    /// chunk undelivered instead of sent.
+    /// The send starts now: the row says in flight — a crash mid-send
+    /// leaves a row the next start settles `unconfirmed` and never
+    /// re-sends (the server may have posted it).
     pub(super) fn in_flight(&self) {
-        self.write(|store| store.requeue_chunk(&self.turn, self.index));
+        self.write(|store| store.mark_in_flight(&self.turn, self.index));
     }
 
-    /// The send is over. `Some(message_id)`: the API took the message,
-    /// the row is `sent` with its id. `None`: refused or never attempted
-    /// — the row is `failed`, for the channel's retry pass within a poll
-    /// cycle and the startup drain after a restart.
-    pub(super) fn settle(&self, sent: Option<i64>) {
-        self.write(|store| match sent {
-            Some(message_id) => store.mark_sent(&self.turn, self.index, message_id),
-            None => store.mark_chunk_failed(&self.turn, self.index),
-        });
+    /// The send is over. `Sent`: the API took the message, the row is
+    /// `sent` with its id. `Refused` (or never attempted): the row is
+    /// `failed`, for the channel's retry pass within a poll cycle and the
+    /// startup drain after a restart. `Unconfirmed`: no answer came — the
+    /// row is `unconfirmed`, never re-sent, and named in the journal.
+    pub(super) fn settle(&self, end: SendEnd) {
+        match end {
+            SendEnd::Sent(message_id) => {
+                self.write(|store| store.mark_sent(&self.turn, self.index, message_id))
+            }
+            SendEnd::Refused => self.write(|store| store.mark_chunk_failed(&self.turn, self.index)),
+            SendEnd::Unconfirmed => {
+                eprintln!(
+                    "telegram: outbox chunk {}/{} unconfirmed — its send got no answer and is not re-sent (see /status)",
+                    self.turn,
+                    self.index + 1
+                );
+                self.write(|store| store.mark_chunk_unconfirmed(&self.turn, self.index))
+            }
+        }
     }
 
     fn write(&self, op: impl FnOnce(&ka_agent_store::Store) -> ka_agent_store::Result<()>) {
@@ -598,7 +622,7 @@ impl SurfaceInner {
     fn post_in(self: &Arc<Self>, chat: i64, kind: TrackedKind, text: String, at_ms: i64) {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            if let Some(message_id) = inner.send_rich(chat, &text).await {
+            if let SendEnd::Sent(message_id) = inner.send_rich(chat, &text).await {
                 inner.track_at(chat, kind, message_id, at_ms);
             }
         });
@@ -663,11 +687,21 @@ impl SurfaceInner {
                             if !alone {
                                 return;
                             }
-                            if let Some(chat) = chat
-                                && let Some(message_id) = body.speak(chat, &text).await
-                            {
-                                row.settle(Some(message_id));
-                                return;
+                            if let Some(chat) = chat {
+                                match body.speak(chat, &text).await {
+                                    SendEnd::Sent(message_id) => {
+                                        row.settle(SendEnd::Sent(message_id));
+                                        return;
+                                    }
+                                    // The voice note may have been posted:
+                                    // the text would duplicate it.
+                                    SendEnd::Unconfirmed => {
+                                        row.settle(SendEnd::Unconfirmed);
+                                        return;
+                                    }
+                                    // refused or no speech: the text goes
+                                    SendEnd::Refused => {}
+                                }
                             }
                         } else if let Some(chat) = chat
                             && let Some(first) = first
@@ -686,21 +720,20 @@ impl SurfaceInner {
     }
 
     /// Today's delivery of one final chunk: the text message, then its
-    /// outbox row settled by how the send went ([`ChunkRow::settle`]) —
-    /// `None` is a refusal (flood control after the retry, network) or no
-    /// attempt at all (no chat known yet).
+    /// outbox row settled by how the send went ([`ChunkRow::settle`]).
+    /// No chat known yet is no attempt at all: the row stays retryable.
     async fn send_chunk(&self, chat: Option<i64>, row: &ChunkRow<'_>, text: &str) {
-        let sent = match chat {
+        let end = match chat {
             Some(chat) => self.send_rich(chat, text).await,
-            None => None,
+            None => SendEnd::Refused,
         };
-        row.settle(sent);
+        row.settle(end);
     }
 
     /// Speak `text` into `chat` as one voice note: the message id when it
     /// went out. A failure answers `None` — the text follows — after one
     /// Notice per daemon run names the reason ([`Self::voice_unavailable`]).
-    async fn speak(self: &Arc<Self>, chat: i64, text: &str) -> Option<i64> {
+    async fn speak(self: &Arc<Self>, chat: i64, text: &str) -> SendEnd {
         let spoken = match voice::Out::global().speak(&voice::speech_text(text)).await {
             Ok(bytes) => {
                 match self
@@ -716,19 +749,23 @@ impl SurfaceInner {
                     )
                     .await
                 {
-                    Ok(message_id) => Some(message_id),
+                    Ok(message_id) => SendEnd::Sent(message_id),
                     Err(e) => {
+                        let end = match &e {
+                            ChannelError::Http(_) => SendEnd::Unconfirmed,
+                            ChannelError::Api { .. } => SendEnd::Refused,
+                        };
                         self.voice_unavailable(chat, format!("sendVoice: {e}"));
-                        None
+                        end
                     }
                 }
             }
             Err(reason) => {
                 self.voice_unavailable(chat, reason);
-                None
+                SendEnd::Refused
             }
         };
-        if spoken.is_some() {
+        if matches!(spoken, SendEnd::Sent(_)) {
             self.voice_noted.store(false, Ordering::Release);
         }
         spoken
@@ -792,7 +829,7 @@ impl SurfaceInner {
 
     /// Send one message as rendered HTML to `chat`, keeping ≥1 s between
     /// sends, and return its message id (for later cleanup tracking).
-    async fn send_rich(&self, chat: i64, text: &str) -> Option<i64> {
+    async fn send_rich(&self, chat: i64, text: &str) -> SendEnd {
         let html = ka_agent_core::markdown::render(text, ka_agent_core::markdown::Target::Telegram);
         self.send_card(chat, &html, text, None).await
     }
@@ -800,14 +837,16 @@ impl SurfaceInner {
     /// One HTML-or-plain send to `chat` with ≥1 s spacing: HTML first,
     /// plain-text fallback when the HTML is over-length or Telegram refuses
     /// it (`can't parse entities`). The card form of [`Self::send_rich`] —
-    /// error cards pass their own markup.
+    /// error cards pass their own markup. The outcome says whether an
+    /// error answer refused the send (retryable) or no answer came at all
+    /// (the message may have been posted: never re-sent).
     async fn send_card(
         &self,
         chat: i64,
         html: &str,
         plain: &str,
         markup: Option<Value>,
-    ) -> Option<i64> {
+    ) -> SendEnd {
         let mut last = self.last_send_ms.lock().await;
         let wait = SEND_SPACING_MS - (now_ms() - *last);
         if wait > 0 {
@@ -815,6 +854,7 @@ impl SurfaceInner {
         }
         let mut sent = None;
         let mut fallback = true;
+        let mut unconfirmed = false;
         if html.chars().count() <= MAX_MESSAGE_CHARS {
             match self
                 .client
@@ -836,6 +876,7 @@ impl SurfaceInner {
                 Err(e) => {
                     eprintln!("telegram: send: {e}");
                     fallback = false;
+                    unconfirmed = true;
                 }
             }
         }
@@ -857,12 +898,21 @@ impl SurfaceInner {
                             sent = Some(id);
                         }
                     }
-                    Err(e) => eprintln!("telegram: send: {e}"),
+                    Err(e) => {
+                        eprintln!("telegram: send: {e}");
+                        if matches!(e, ChannelError::Http(_)) {
+                            unconfirmed = true;
+                        }
+                    }
                 }
             }
         }
         *last = now_ms();
-        sent
+        match sent {
+            Some(id) => SendEnd::Sent(id),
+            None if unconfirmed => SendEnd::Unconfirmed,
+            None => SendEnd::Refused,
+        }
     }
 
     /// Add streamed text to the chat's draft and push it when the throttle
@@ -1469,10 +1519,11 @@ impl Surface for TelegramSurface {
                 let card = crate::errfmt::friendly_error(class, message);
                 let html = card.html();
                 let plain = card.plain();
-                // ka-port.md §7: a retryable failure offers ↻ (never
-                // automatic). One tap re-sends the interrupted question
-                // via the shared /retry path.
-                let markup = if *retryable {
+                // ka-port.md §7: a retryable failure — or one the engine
+                // gave up on (rate_limit, network, overflow) — offers ↻
+                // (never automatic). One tap re-sends the interrupted
+                // question via the shared /retry path.
+                let markup = if ka_agent_core::retry::retry_offered(class, *retryable) {
                     Some(json!({
                         "inline_keyboard": [[
                             { "text": "↻ Retry", "callback_data": "retry:last" }
@@ -1486,7 +1537,8 @@ impl Surface for TelegramSurface {
                 let inner = Arc::clone(inner);
                 tokio::spawn(async move {
                     if let Some(chat) = chat
-                        && let Some(message_id) = inner.send_card(chat, &html, &plain, markup).await
+                        && let SendEnd::Sent(message_id) =
+                            inner.send_card(chat, &html, &plain, markup).await
                     {
                         inner.track_at(chat, TrackedKind::Error, message_id, at_ms);
                     }

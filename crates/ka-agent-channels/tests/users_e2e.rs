@@ -452,9 +452,8 @@ async fn member_file_refs_cannot_reach_the_operator_workspace() {
     assert!(!inbound.contains("OPERATOR-TOKEN-DECOY"), "{inbound}");
     assert!(
         inbound.contains(&format!(
-            "[ref @{}/secrets/decoy.token: not allowed — inside {}]",
-            stack.root.display(),
-            ka_agent_core::fs::resolve(&stack.root.join("secrets")).display()
+            "[ref @{}/secrets/decoy.token: path not allowed]",
+            stack.root.display()
         )),
         "{inbound}"
     );

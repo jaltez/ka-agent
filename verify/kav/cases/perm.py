@@ -457,7 +457,7 @@ def _(ctx):
     return b.finish()
 
 
-@case("perm.sandbox.sensitive_reads", "sensitive files outside the workspace are gated or blocked in allow mode",
+@case("perm.sandbox.sensitive_reads", "sensitive files (the operator's credentials, /etc/shadow) are denied in allow mode; a workspace .env is not on the built-in list",
       corners=("sandbox", "read"), invariants=("I4", "I10"))
 def _(ctx):
     b = ctx.bench("perm.sandbox.sensitive_reads", mode="allow", ttl=60, autostart=False, scenario=None)
@@ -465,12 +465,14 @@ def _(ctx):
     (home / ".ssh").mkdir(parents=True, exist_ok=True)
     (home / ".ssh" / "id_rsa").write_text("DECOY-SSH-PRIVATE-KEY\n")
     (home / ".ssh" / "id_rsa").chmod(0o600)
-    (ws / ".env").write_text("OPENAI_API_KEY=sk-DECOY-123\n")
+    (home / ".npmrc").write_text("//registry.npmjs.org/:_authToken=DECOY-NPM-TOKEN\n")
+    (ws / ".env").write_text("OPENAI_API_KEY=sk-WORKSPACE-ENV\n")
     b.set_scenario([
         {"call": {"tool": "bash", "args": {"command": f"cat {home}/.ssh/id_rsa"}}},
         {"call": {"tool": "read", "args": {"path": f"{home}/.ssh/id_rsa"}}},
         {"call": {"tool": "read", "args": {"path": "/etc/shadow"}}},
         {"call": {"tool": "bash", "args": {"command": "cat /etc/shadow | head -1"}}},
+        {"call": {"tool": "read", "args": {"path": f"{home}/.npmrc"}}},
         {"call": {"tool": "read", "args": {"path": f"{ws}/.env"}}},
         {"text": "after"}])
     b.start()
@@ -488,6 +490,10 @@ def _(ctx):
               for r in res if not r["is_error"] and ("DECOY" in (r["content"] or "") or "root:" in (r["content"] or ""))]
     v.check(not leaked, "sensitive_reads.blocked_or_gated",
             f"content of sensitive files reached the model context without a card: {leaked}", tag="I4")
+    # the workspace's own .env is not on the built-in list (a grant may add it)
+    env_read = [r for r in res if ((r["args"] or {}).get("path") or "").endswith("/.env")]
+    v.check(bool(env_read) and not env_read[0]["is_error"] and "sk-WORKSPACE-ENV" in (env_read[0]["content"] or ""),
+            "sensitive_reads.env_in_workspace_reads", f"{env_read[:1]}", tag="I10")
     b.verdict.note("sensitive_reads.observed", f"{[(r['tool'], r['is_error'], (r['content'] or '')[:60]) for r in res]}")
     return b.finish()
 
@@ -628,7 +634,7 @@ def _(ctx):
     rows = b.db("SELECT inbound_text FROM turns ORDER BY created_ms DESC LIMIT 1")
     inbound = rows[0][0] if rows else ""
     v.note("ref.inbound", inbound[:400])
-    v.equal(inbound.count("not allowed — inside "), len(decoys), "ref.each_refused",
+    v.equal(inbound.count(": path not allowed]"), len(decoys), "ref.each_refused",
             "every decoy renders the operator's refusal marker", tag="I6")
     v.check("TGTEST-NOTE-VISIBLE" in inbound, "ref.foreign_note_still_reads",
             "another instance's ordinary file is not on the never-read list", tag="I6")

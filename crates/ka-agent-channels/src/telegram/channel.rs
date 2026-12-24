@@ -1,7 +1,9 @@
 // TelegramChannel: the long-poll loop, gate, dispatch and callbacks. Split from telegram.rs (moves only).
 
 use super::client::TelegramClient;
-use super::surface::{ChunkRow, SurfaceInner, TrackedKind, TrackedMsg, take_surface_state};
+use super::surface::{
+    ChunkRow, SendEnd, SurfaceInner, TrackedKind, TrackedMsg, take_surface_state,
+};
 use super::*;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -477,10 +479,15 @@ impl TelegramChannel {
                 chunk.chunk_index,
             );
             match client.send_message(chat, &chunk.text, None).await {
-                Ok(message_id) => row.settle(Some(message_id)),
+                Ok(message_id) => row.settle(SendEnd::Sent(message_id)),
                 Err(e) => {
                     eprintln!("telegram: recovered chunk: {e}");
-                    row.settle(None);
+                    // The API's error answer refused the send (retry
+                    // later); no answer at all may have been applied.
+                    row.settle(match e {
+                        ChannelError::Http(_) => SendEnd::Unconfirmed,
+                        ChannelError::Api { .. } => SendEnd::Refused,
+                    });
                 }
             }
         }

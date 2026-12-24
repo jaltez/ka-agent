@@ -41,12 +41,11 @@ def _class_case(cls):
             v.check(card["plain"].count("\n") <= 5, f"{cls}.card_lines", f"{card['plain'].count(chr(10))} newlines", tag="I6")
             v.check("<b>bold?</b>" not in card["text"] and "&lt;b&gt;bold?&lt;/b&gt;" in card["text"], f"{cls}.detail_escaped",
                     card["text"][-120:], tag="I8")
-        if cls == "auth":
-            v.check(any("provider rejected the key" in m["plain"] and title not in m["plain"] for m in msgs),
-                    "auth.notice_with_remedy", f"{[m['plain'][:80] for m in msgs]}", tag="I6")
-            v.check(len(msgs) <= 2, "auth.card_plus_one_notice", f"{len(msgs)} messages: {[m['plain'][:70] for m in msgs]}", tag="I6")
-        else:
-            v.check(len(msgs) == 1, f"{cls}.one_message_no_noise", f"{len(msgs)} messages: {[m['plain'][:70] for m in msgs]}", tag="I6")
+        # One message per error, whatever the class: the card carries the
+        # remedy, and auth says the session is paused (no second notice).
+        v.check(len(msgs) == 1, f"{cls}.one_message_no_noise", f"{len(msgs)} messages: {[m['plain'][:70] for m in msgs]}", tag="I6")
+        if cls == "auth" and card:
+            v.check("paused" in card["plain"], "auth.card_names_pause", card["plain"][:140], tag="I6")
         # journal: exactly one `! [class]` line, no stack trace, no token
         journal = b.stderr()
         lines = [l for l in journal.splitlines() if l.startswith(f"! [{cls}]")]

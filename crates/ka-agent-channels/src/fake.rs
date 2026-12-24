@@ -40,6 +40,10 @@ struct State {
     /// Scripted refusals: `(method, error_code, retry_after, remaining)`.
     /// The first matching entry answers `ok:false` and is consumed.
     failures: Vec<(String, i64, Option<i64>, u32)>,
+    /// Scripted transport failures: `(method, remaining)`. The next calls
+    /// close the connection with no answer at all — the send's fate is
+    /// unknown to the client.
+    dropped: Vec<(String, u32)>,
 }
 
 /// A fake `api.telegram.org`. Spawn on an ephemeral local port and point
@@ -87,6 +91,26 @@ impl FakeBotServer {
                 let state = Arc::clone(&rt_state);
                 tokio::spawn(async move {
                     if let Some((path, body, raw)) = read_request(&mut socket).await {
+                        // A scripted transport failure: no byte answers.
+                        let method = path.rsplit('/').next().unwrap_or("");
+                        let drop_it = {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            match st
+                                .dropped
+                                .iter_mut()
+                                .find(|(m, left)| m == method && *left > 0)
+                            {
+                                Some((_, left)) => {
+                                    *left -= 1;
+                                    true
+                                }
+                                None => false,
+                            }
+                        };
+                        if drop_it {
+                            drop(socket);
+                            return;
+                        }
                         // File downloads bypass the JSON method table.
                         let (status, content_type, response): (&str, &str, Vec<u8>) =
                             if let Some(rest) = path.strip_prefix("/file/") {
@@ -297,6 +321,17 @@ impl FakeBotServer {
     /// Refuse the next `times` calls to `method` with a Bot API
     /// `{ok:false, error_code, description}` answer; `retry_after` also sets
     /// `parameters.retry_after` (the 429 flood-control shape).
+    /// Scripted transport failures: the next `times` calls to `method`
+    /// close the connection with no answer (the server may or may not
+    /// have applied the call).
+    pub fn drop_method(&self, method: &str, times: u32) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped
+            .push((method.to_string(), times));
+    }
+
     pub fn fail_method(&self, method: &str, error_code: i64, retry_after: Option<i64>, times: u32) {
         self.state
             .lock()

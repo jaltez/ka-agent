@@ -862,6 +862,7 @@ mod tests {
             queue: 0,
             pending_approvals: 0,
             crashes: 0,
+            unconfirmed_chunks: 0,
             next_task: None,
             timezone: "UTC".into(),
             capabilities: Default::default(),
