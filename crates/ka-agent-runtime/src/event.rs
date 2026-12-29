@@ -96,11 +96,14 @@ pub enum AgentEvent {
     },
     /// One chunk of the final answer at the `idle` delivery boundary.
     /// `turn` names the outbox row the chunk came from, so a surface
-    /// that fails to deliver it can requeue exactly that row.
+    /// that fails to deliver it can requeue exactly that row. `last` marks
+    /// the answer's final chunk so surfaces can release per-turn state.
     FinalChunk {
         index: u32,
         turn: String,
         text: String,
+        #[serde(default)]
+        last: bool,
     },
     /// The turn settled. `text` is the final answer capped at 4 KiB.
     TurnFinished {

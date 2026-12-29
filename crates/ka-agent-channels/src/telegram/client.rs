@@ -404,5 +404,23 @@ mod tests {
         }
         // the cause chain is kept: the operator sees why, not only that
         assert!(shown.contains(": "), "{shown}");
+        // Nothing listened: the request never left the client, so a failed
+        // send is retryable instead of permanently unconfirmed.
+        assert!(!err.may_have_posted(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_answer_may_have_been_posted() {
+        let (server, base) = crate::fake::FakeBotServer::spawn();
+        server.drop_method("sendMessage", 1);
+        let client = TelegramClient::new(&base, "tok-dropped-answer");
+        let err = client
+            .send_message(7, "hello", None)
+            .await
+            .expect_err("the fake drops the connection");
+        assert!(
+            err.may_have_posted(),
+            "a request that went out and got no answer is ambiguous: {err:?}"
+        );
     }
 }

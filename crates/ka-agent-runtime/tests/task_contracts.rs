@@ -48,10 +48,19 @@ fn mock__worker() {
 
 /// Everything the runtime told the surface, in order.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<AgentEvent>>);
+struct Recorder(Mutex<Vec<Envelope>>);
 
 impl Recorder {
     fn all(&self) -> Vec<AgentEvent> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|env| env.ev.clone())
+            .collect()
+    }
+
+    fn envelopes(&self) -> Vec<Envelope> {
         self.0.lock().unwrap().clone()
     }
 
@@ -89,7 +98,7 @@ impl Recorder {
 
 impl Surface for Recorder {
     fn emit(&self, env: &Envelope) {
-        self.0.lock().unwrap().push(env.ev.clone());
+        self.0.lock().unwrap().push(env.clone());
     }
 }
 
@@ -599,5 +608,20 @@ async fn an_idle_after_the_next_turn_was_claimed_still_settles_the_engine() {
             .any(|e| matches!(e, AgentEvent::FinalChunk { turn, text, .. }
                 if turn == next_turn.id.as_str() && text.contains("second"))),
         "the second turn's answer: {events:#?}"
+    );
+    let first_envelope = rec
+        .envelopes()
+        .into_iter()
+        .find(|e| matches!(&e.ev, AgentEvent::FinalChunk { text, .. } if text.contains("first")))
+        .expect("the first answer's envelope");
+    assert_eq!(
+        first_envelope.turn.as_deref(),
+        Some(cron_turn.id.as_str()),
+        "the idle's events carry the engine turn's id: {first_envelope:?}"
+    );
+    assert_eq!(
+        first_envelope.source.as_deref(),
+        Some("cron"),
+        "the idle's events carry the engine turn's source: {first_envelope:?}"
     );
 }

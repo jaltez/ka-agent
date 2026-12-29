@@ -171,12 +171,26 @@ const TRACKED_MAX: usize = 200;
 pub(super) enum SendEnd {
     /// The API took the message.
     Sent(i64),
-    /// The API answered with an error and refused the send: the row may
-    /// go out again.
+    /// The API answered with an error and refused the send, or the request
+    /// never reached it: the row may go out again.
     Refused,
-    /// No answer came: the request may have been applied, so the row is
-    /// never re-sent (a duplicate is worse than the possible loss).
+    /// No answer came after the request went out: the server may have
+    /// applied it, so the row is never re-sent (a duplicate is worse than
+    /// the possible loss).
     Unconfirmed,
+}
+
+impl SendEnd {
+    /// Classify a failed send: only a transport failure after the request
+    /// left the client is ambiguous; an API refusal or a pre-send failure
+    /// is retryable.
+    pub(super) fn from_error(e: &ChannelError) -> Self {
+        if e.may_have_posted() {
+            Self::Unconfirmed
+        } else {
+            Self::Refused
+        }
+    }
 }
 
 /// The outbox row behind one delivered chunk: its turn and its 0-based
@@ -330,7 +344,13 @@ impl SurfaceInner {
     /// Run `send` for final chunk `index` of `turn` once the chunks before
     /// it have gone out, and let the next one go. The runtime numbers an
     /// answer's chunks from 1.
-    async fn in_chunk_order(&self, turn: &str, index: u32, send: impl Future<Output = ()>) {
+    async fn in_chunk_order(
+        &self,
+        turn: &str,
+        index: u32,
+        last: bool,
+        send: impl Future<Output = ()>,
+    ) {
         loop {
             let gone = self.chunk_gone.notified();
             tokio::pin!(gone);
@@ -341,13 +361,13 @@ impl SurfaceInner {
             };
             if mine {
                 send.await;
-                if let Some(next) = self
-                    .next_chunk
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(turn)
                 {
-                    *next = index + 1;
+                    let mut next = self.next_chunk.lock().unwrap_or_else(|e| e.into_inner());
+                    if last {
+                        next.remove(turn);
+                    } else if let Some(next) = next.get_mut(turn) {
+                        *next = index + 1;
+                    }
                 }
                 self.chunk_gone.notify_waiters();
                 return;
@@ -361,10 +381,10 @@ impl SurfaceInner {
     /// this one opens it again when it starts inside — and whether this one
     /// leaves one open is kept for the next. Called where the chunks arrive
     /// in their order, never inside their tasks.
-    fn fence_across(&self, turn: &str, text: &str) -> String {
+    fn fence_across(&self, turn: &str, text: &str, last: bool) -> String {
         let mut open = self.open_fences.lock().unwrap_or_else(|e| e.into_inner());
         let (sent, left_open) = balance_fences(text, open.contains(turn));
-        if left_open {
+        if left_open && !last {
             open.insert(turn.to_string());
         } else {
             open.remove(turn);
@@ -633,11 +653,18 @@ impl SurfaceInner {
     /// instead ([`Self::speak`]); voice out off, a later chunk of a split
     /// answer, or any speech failure sends today's text message. Either
     /// way the chunk's outbox row is this task's to settle.
-    fn final_chunk(self: &Arc<Self>, env: &Envelope, index: u32, turn: &str, text: &str) {
+    fn final_chunk(
+        self: &Arc<Self>,
+        env: &Envelope,
+        index: u32,
+        turn: &str,
+        text: &str,
+        last: bool,
+    ) {
         let chat = self.dest(env);
         let inner = Arc::clone(self);
         let turn = turn.to_string();
-        let text = inner.fence_across(&turn, text);
+        let text = inner.fence_across(&turn, text, last);
         let voicing = self.voice_out.load(Ordering::Acquire) && voice::Out::global().is_on();
         // Both moves on the hold happen here, in `emit`'s order: chunk 1's
         // entry must be in the map before chunk 2's `emit` returns. Inside
@@ -667,7 +694,7 @@ impl SurfaceInner {
             // order their tasks run in.
             let body = Arc::clone(&inner);
             inner
-                .in_chunk_order(&gate, index, async move {
+                .in_chunk_order(&gate, index, last, async move {
                     // From here to the API's answer the row says
                     // undelivered — through the voice hold too: the next
                     // start's drain delivers whatever a crash leaves in
@@ -751,10 +778,7 @@ impl SurfaceInner {
                 {
                     Ok(message_id) => SendEnd::Sent(message_id),
                     Err(e) => {
-                        let end = match &e {
-                            ChannelError::Http(_) => SendEnd::Unconfirmed,
-                            ChannelError::Api { .. } => SendEnd::Refused,
-                        };
+                        let end = SendEnd::from_error(&e);
                         self.voice_unavailable(chat, format!("sendVoice: {e}"));
                         end
                     }
@@ -876,7 +900,7 @@ impl SurfaceInner {
                 Err(e) => {
                     eprintln!("telegram: send: {e}");
                     fallback = false;
-                    unconfirmed = true;
+                    unconfirmed = e.may_have_posted();
                 }
             }
         }
@@ -900,7 +924,7 @@ impl SurfaceInner {
                     }
                     Err(e) => {
                         eprintln!("telegram: send: {e}");
-                        if matches!(e, ChannelError::Http(_)) {
+                        if e.may_have_posted() {
                             unconfirmed = true;
                         }
                     }
@@ -1082,15 +1106,6 @@ impl SurfaceInner {
     /// and a successful turn clears the stale cards recorded before it.
     fn turn_finished(self: &Arc<Self>, env: &Envelope, stop: &str) {
         let chat = self.dest(env);
-        if let Some(turn) = env.turn.as_deref() {
-            let mut fences = self.open_fences.lock().unwrap_or_else(|e| e.into_inner());
-            fences.remove(turn);
-            drop(fences);
-            self.next_chunk
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(turn);
-        }
         let (typing, progress, started_ms) = {
             let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             chat.and_then(|chat| turns.remove(&chat))
@@ -1210,7 +1225,7 @@ impl SurfaceInner {
     /// A settled card is nothing a restart needs to find.
     fn forget_card(&self, id: &str) {
         if let Some(store) = &self.store
-            && let Err(e) = store.meta_set(&card_key(id), "")
+            && let Err(e) = store.meta_delete(&card_key(id))
         {
             eprintln!("telegram: forget approval card {id}: {e}");
         }
@@ -1329,8 +1344,13 @@ impl Surface for TelegramSurface {
             // final chunks still carry the rendered answer — or, with
             // voice out on, a one-chunk answer is spoken instead.
             AgentEvent::Delta { text } => inner.push_delta(env, text),
-            AgentEvent::FinalChunk { index, turn, text } => {
-                inner.final_chunk(env, *index, turn, text);
+            AgentEvent::FinalChunk {
+                index,
+                turn,
+                text,
+                last,
+            } => {
+                inner.final_chunk(env, *index, turn, text, *last);
             }
             // Stops typing and deletes the progress message; cost lives
             // in /status.
@@ -1777,6 +1797,7 @@ mod tests {
                     index,
                     turn: "turn_hold".into(),
                     text: text.into(),
+                    last: index == 2,
                 },
                 Some("telegram:42"),
             )
@@ -1806,6 +1827,66 @@ mod tests {
         );
         crate::voice::Out::global().sync_config(None);
         surfaces_drop("token-voice-hold");
+    }
+
+    #[tokio::test]
+    async fn the_last_chunk_releases_its_turn_state() {
+        use super::{AgentEvent, Envelope, Surface, TelegramSurface};
+        let surface = TelegramSurface::new(
+            "http://127.0.0.1:9".into(),
+            "token-chunk-state".into(),
+            None,
+            None,
+        );
+        // TurnFinished precedes the idle boundary's final chunks; the last
+        // chunk must still release the per-turn ordering and fence state.
+        surface.emit(&Envelope::new(
+            1,
+            AgentEvent::TurnFinished {
+                stop: "done".into(),
+                cost_usd: 0.0,
+                tokens: 0,
+                ms: 0,
+                text: String::new(),
+            },
+        ));
+        surface.emit(&Envelope::from(
+            2,
+            AgentEvent::FinalChunk {
+                index: 1,
+                turn: "turn_state".into(),
+                text: "```rust\nfn main() {}".into(),
+                last: true,
+            },
+            Some("telegram:42"),
+        ));
+        assert!(
+            !surface
+                .inner
+                .open_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains("turn_state"),
+            "the last chunk left fence state behind"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let empty = !surface
+                .inner
+                .next_chunk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("turn_state");
+            if empty {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the last chunk left its chunk-ordering entry behind"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        surfaces_drop("token-chunk-state");
     }
 
     fn surfaces_drop(token: &str) {

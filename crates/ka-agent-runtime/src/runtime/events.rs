@@ -1399,7 +1399,7 @@ pub(super) async fn drive(
             PortEvent::Idle => {
                 // Delivery boundary (SEED.md §3.7): flush the buffered final
                 // answer through the outbox, then drain the user's queue.
-                let (text, turn_id, sid, private) = {
+                let (text, turn_id, sid, private, source) = {
                     let mut g = st.lock();
                     let mut text = String::new();
                     let mut turn_id = None;
@@ -1416,13 +1416,7 @@ pub(super) async fn drive(
                             .or_else(|| live.current_turn.clone());
                     }
                     let private = g.session.private;
-                    (text, turn_id, g.session.id.clone(), private)
-                };
-                // `[SILENT]`: a scheduled turn with nothing to say delivers
-                // nothing (the turn still finishes).
-                let silent = text.trim_start().starts_with("[SILENT]");
-                let (scheduled, briefing, settled_by_channel) = {
-                    let g = st.lock();
+                    let sid = g.session.id.clone();
                     // The engine turn's own source (its origin row): the
                     // previous turn's while a newly claimed turn waits at
                     // its contract lift.
@@ -1432,12 +1426,28 @@ pub(super) async fn drive(
                             .and_then(|tid| sh.store.turn_origin(tid).ok().flatten())
                             .or_else(|| l.current_turn_source.clone())
                     });
-                    (
-                        source.as_deref().is_some_and(|s| is_scheduled(Some(s))),
-                        source.as_deref() == Some(crate::briefing::SOURCE),
-                        channel_settles_outbox(source.as_deref()),
-                    )
+                    (text, turn_id, sid, private, source)
                 };
+                // Stamp this boundary's events with the turn the engine
+                // actually ran (and its origin), even if a newly claimed
+                // turn is already waiting at its contract lift.
+                let delivery = source.as_deref().and_then(|s| {
+                    Runtime {
+                        sh: Arc::clone(&sh),
+                    }
+                    .delivery_stamp(&who, s)
+                });
+                let stamp = delivery.as_deref().or(source.as_deref());
+                let idle_turn = turn_id.as_ref().map(|t| t.as_str());
+                let emit = |ev: AgentEvent| {
+                    sh.emit_tagged(ev, idle_turn, stamp, private);
+                };
+                // `[SILENT]`: a scheduled turn with nothing to say delivers
+                // nothing (the turn still finishes).
+                let silent = text.trim_start().starts_with("[SILENT]");
+                let scheduled = source.as_deref().is_some_and(|s| is_scheduled(Some(s)));
+                let briefing = source.as_deref() == Some(crate::briefing::SOURCE);
+                let settled_by_channel = channel_settles_outbox(source.as_deref());
                 // The briefing's header travels with its answer, and a
                 // silent one says so itself: a bare "☀ daily briefing" on a
                 // quiet day would read like a lost message.
@@ -1479,6 +1489,7 @@ pub(super) async fn drive(
                             index,
                             turn: tid.as_str().to_string(),
                             text: chunk.clone(),
+                            last: i + 1 == parts.len(),
                         });
                     }
                 }
@@ -1590,12 +1601,7 @@ pub(super) async fn drive(
                         let turn_from_nudge =
                             st.lock().live.as_ref().is_some_and(|l| l.turn_from_nudge);
                         if !turn_from_nudge {
-                            let source = st
-                                .lock()
-                                .live
-                                .as_ref()
-                                .and_then(|l| l.current_turn_source.clone())
-                                .unwrap_or_else(|| "console".into());
+                            let nudge_source = source.clone().unwrap_or_else(|| "console".into());
                             emit(AgentEvent::Note {
                                 text: "empty reply from the model — asking again".into(),
                             });
@@ -1606,7 +1612,7 @@ pub(super) async fn drive(
                                      text — only reasoning. Send the actual answer now, as \
                                      plain message text."
                                 ),
-                                &source,
+                                &nudge_source,
                             )
                             // The re-ask is the same turn's: same bounds.
                             .confined(ended_contract);
@@ -1644,6 +1650,7 @@ pub(super) async fn drive(
                                 index: 1,
                                 turn: tid.as_str().to_string(),
                                 text: give_up,
+                                last: true,
                             });
                         }
                     }

@@ -31,7 +31,7 @@ operator accepts stable-memory writes.
   The result is written to `<engine-home>/.config/ka/MEMORY.md` (ka's
   user-tier memory, re-read per prompt — validation §5: no worker restart
   needed) and mirrored, same text, to `<data>/memory/MEMORY.md` on every
-  install (the `/memory` report recompiles the mirror alone).
+  install. Reports (`/memory`, doctor, previews) compile without writing.
   An entry's `valid_until` is set when it is accepted (a dream's
   `VALID_UNTIL`, below) or later by `/memory expire`; it must name a real
   `YYYY-MM-DD` day, and the entry stays valid through that day.

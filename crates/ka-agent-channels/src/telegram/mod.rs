@@ -60,12 +60,20 @@ pub(crate) enum ChannelError {
 }
 
 /// A `reqwest::Error` as text — its own message, then each cause — with
-/// the bot token masked wherever it appears.
+/// the bot token masked wherever it appears, and whether the request may
+/// have reached the API before the transport failed.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HttpError(String);
+pub(crate) struct HttpError {
+    text: String,
+    may_have_posted: bool,
+}
 
 impl HttpError {
     fn new(source: reqwest::Error, token: &str) -> Self {
+        // Connect/DNS and builder failures never delivered the call: any
+        // error after the request went out (a timeout, a dropped answer, a
+        // response-body failure) may have been applied, so it is ambiguous.
+        let may_have_posted = !(source.is_connect() || source.is_builder());
         let mut text = source.to_string();
         let mut cause = source.source();
         while let Some(c) = cause {
@@ -73,17 +81,24 @@ impl HttpError {
             text.push_str(&c.to_string());
             cause = c.source();
         }
-        Self(if token.is_empty() {
-            text
-        } else {
-            text.replace(token, "<redacted>")
-        })
+        Self {
+            text: if token.is_empty() {
+                text
+            } else {
+                text.replace(token, "<redacted>")
+            },
+            may_have_posted,
+        }
+    }
+
+    pub(crate) fn may_have_posted(&self) -> bool {
+        self.may_have_posted
     }
 }
 
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -128,6 +143,17 @@ impl ChannelError {
                 ..
             } => format!("{code}: {description}"),
             _ => self.to_string(),
+        }
+    }
+
+    /// Whether the call may have reached the Bot API and been acted on.
+    /// Only a transport failure after the request went out is ambiguous;
+    /// an API error answer, or a connect/builder/body failure, is safe to
+    /// retry.
+    pub(crate) fn may_have_posted(&self) -> bool {
+        match self {
+            Self::Api { .. } => false,
+            Self::Http(e) => e.may_have_posted(),
         }
     }
 

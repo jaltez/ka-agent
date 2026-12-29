@@ -346,6 +346,13 @@ impl Store {
         Ok(())
     }
 
+    /// Remove one key from the `meta` table (no-op when absent).
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     /// Every value under a key prefix, in key order. The automation-active
     /// markers use this so a gate can see any concurrent trigger marker,
     /// not just the per-user turn context a racing live turn overwrote.
@@ -801,6 +808,10 @@ mod tests {
             store.meta_get("budget.day.50").unwrap().as_deref(),
             Some("2.50")
         );
+        // delete removes the row; deleting an absent key is a no-op
+        store.meta_delete("budget.day.50").unwrap();
+        assert_eq!(store.meta_get("budget.day.50").unwrap(), None);
+        store.meta_delete("missing").unwrap();
     }
 
     #[test]

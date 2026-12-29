@@ -300,6 +300,7 @@ impl Surface for WhatsappSurface {
                 index,
                 turn,
                 text: t,
+                ..
             } => {
                 let _ = inner.tx.send(Outbound::Text {
                     text: t.clone(),

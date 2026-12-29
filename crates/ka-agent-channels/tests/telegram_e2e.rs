@@ -700,8 +700,8 @@ async fn a_card_pending_across_a_restart_settles_from_the_store() {
     assert!(keyboard_is_gone(&settled));
     assert_eq!(settled.body["message_id"].as_i64(), Some(1));
     assert_eq!(
-        store.meta_get(&key).unwrap().as_deref(),
-        Some(""),
+        store.meta_get(&key).unwrap(),
+        None,
         "a settled card is nothing a restart needs to find"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -756,7 +756,7 @@ async fn a_card_whose_message_was_never_learned_is_answered_with_a_settled_card(
         0,
         "there is no message to edit"
     );
-    assert_eq!(store.meta_get(&key).unwrap().as_deref(), Some(""));
+    assert_eq!(store.meta_get(&key).unwrap(), None);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -921,6 +921,7 @@ async fn surface_noops_until_chat_is_known() {
             index: 0,
             turn: "turn_test".into(),
             text: "chunk".into(),
+            last: true,
         },
     ));
     surface.emit(&env(
@@ -975,6 +976,7 @@ async fn streamed_reply_uses_drafts_then_sends_the_final_message() {
             index: 1,
             turn: "turn_test".into(),
             text: chunk.repeat(3),
+            last: true,
         },
     ));
     surface.emit(&finished(6));
@@ -1036,6 +1038,7 @@ async fn refused_drafts_fall_back_to_the_finished_message() {
             index: 1,
             turn: "turn_test".into(),
             text: "the whole answer".into(),
+            last: true,
         },
     ));
     surface.emit(&finished(6));
@@ -1107,6 +1110,7 @@ async fn flood_control_keeps_drafts_streaming() {
             index: 1,
             turn: "turn_test".into(),
             text: "done".into(),
+            last: true,
         },
     ));
     surface.emit(&finished(5));
@@ -2983,7 +2987,8 @@ async fn forget_picker_forgets_one_memory() {
         .runtime
         .remember("allergic to shellfish", "telegram:42", &op())
         .unwrap();
-    // A `/memory` report compiles the fact into the data-dir mirror too.
+    // Remembering installed the fact into the data-dir mirror; a report
+    // compiles without rewriting it.
     stack.runtime.memory_report_for(&op()).unwrap();
     let mirror = ka_agent_runtime::Paths::new(stack.db_path.parent().unwrap().to_path_buf())
         .user_memory(ka_agent_core::OPERATOR_USER)
@@ -3110,6 +3115,7 @@ async fn a_refused_final_chunk_marks_the_outbox_row_failed() {
             index: 1,
             turn: turn.id.to_string(),
             text: "the answer".into(),
+            last: true,
         },
     ));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3168,6 +3174,7 @@ async fn a_send_with_no_answer_is_unconfirmed_and_never_resent() {
             index: 1,
             turn: turn.id.to_string(),
             text: "the answer".into(),
+            last: true,
         },
     ));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3244,6 +3251,7 @@ async fn a_delivered_final_chunk_settles_its_outbox_row() {
             index: 1,
             turn: turn.id.to_string(),
             text: "the answer".into(),
+            last: true,
         },
     ));
     server
@@ -3275,6 +3283,114 @@ async fn a_delivered_final_chunk_settles_its_outbox_row() {
         "a confirmed send leaves nothing for the next start's drain"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The startup check gates the crash-recovery drain: a `getMe` that fails
+/// leaves queued answers untouched until a poll succeeds, then recovers
+/// before any new traffic.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_startup_drain_waits_for_a_reachable_api() {
+    let (server, base) = FakeBotServer::spawn();
+    let dir = temp_dir();
+    let db_path = dir.join("state.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let session = ka_agent_core::Session::new(dir.clone());
+    store.insert_session(&session).unwrap();
+    let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+    store.insert_turn(&turn).unwrap();
+    store
+        .push_chunk(&ka_agent_core::OutboxChunk::new(
+            turn.id.clone(),
+            0,
+            "the queued answer".into(),
+        ))
+        .unwrap();
+    server.fail_method("getMe", 500, None, 1);
+    let mut stack = spawn_on(
+        server,
+        base,
+        db_path,
+        Arc::clone(&store),
+        vec![42],
+        "tok-defer",
+        Some(7),
+    );
+    wait_until(
+        "the deferred recovery sends the queued answer",
+        Duration::from_secs(15),
+        || !texts_with(&stack.server, "the queued answer").is_empty(),
+    )
+    .await;
+    let calls = stack.server.captured();
+    let first_send = calls
+        .iter()
+        .position(|c| c.method == "sendMessage")
+        .expect("a send was captured");
+    let first_poll = calls
+        .iter()
+        .position(|c| c.method == "getUpdates")
+        .expect("a poll was captured");
+    assert!(
+        first_poll < first_send,
+        "recovery ran before a successful poll: {calls:?}"
+    );
+    wait_until("the recovered row settles", Duration::from_secs(10), || {
+        store.chunks_for_turn(&turn.id).unwrap()[0].status == ka_agent_core::OutboxStatus::Sent
+    })
+    .await;
+    stop(&mut stack).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recovered send says `in_flight` while the Bot API is answering: a
+/// crash after the request left leaves a row the next start settles
+/// `unconfirmed` instead of re-sending a possible duplicate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_send_is_in_flight_until_the_api_answers() {
+    let (server, base) = FakeBotServer::spawn();
+    server.delay_method("sendMessage", 600, 1);
+    let dir = temp_dir();
+    let db_path = dir.join("state.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let session = ka_agent_core::Session::new(dir.clone());
+    store.insert_session(&session).unwrap();
+    let turn = ka_agent_core::Turn::new(session.id.clone(), "q".into());
+    store.insert_turn(&turn).unwrap();
+    store
+        .push_chunk(&ka_agent_core::OutboxChunk::new(
+            turn.id.clone(),
+            0,
+            "the slow answer".into(),
+        ))
+        .unwrap();
+    let mut stack = spawn_on(
+        server,
+        base,
+        db_path,
+        Arc::clone(&store),
+        vec![42],
+        "tok-inflight",
+        Some(7),
+    );
+    wait_until(
+        "the recovery send is in flight",
+        Duration::from_secs(5),
+        || {
+            store.chunks_for_turn(&turn.id).unwrap()[0].status
+                == ka_agent_core::OutboxStatus::InFlight
+        },
+    )
+    .await;
+    wait_until(
+        "the API answer settles the row",
+        Duration::from_secs(10),
+        || store.chunks_for_turn(&turn.id).unwrap()[0].status == ka_agent_core::OutboxStatus::Sent,
+    )
+    .await;
+    stop(&mut stack).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3666,6 +3782,7 @@ fn final_chunk(seq: u64, index: u32, turn: &str, text: &str) -> Envelope {
             index,
             turn: turn.into(),
             text: text.into(),
+            last: index == 2,
         },
     )
 }

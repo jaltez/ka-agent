@@ -44,6 +44,9 @@ struct State {
     /// close the connection with no answer at all — the send's fate is
     /// unknown to the client.
     dropped: Vec<(String, u32)>,
+    /// Scripted response delays: `(method, millis, remaining)`. The next
+    /// matching calls answer normally after sleeping.
+    delays: Vec<(String, u64, u32)>,
 }
 
 /// A fake `api.telegram.org`. Spawn on an ephemeral local port and point
@@ -111,6 +114,18 @@ impl FakeBotServer {
                             drop(socket);
                             return;
                         }
+                        let delay_ms = {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let idx = st
+                                .delays
+                                .iter()
+                                .position(|(m, _, left)| m == method && *left > 0);
+                            idx.map(|i| {
+                                let (_, ms, left) = &mut st.delays[i];
+                                *left -= 1;
+                                *ms
+                            })
+                        };
                         // File downloads bypass the JSON method table.
                         let (status, content_type, response): (&str, &str, Vec<u8>) =
                             if let Some(rest) = path.strip_prefix("/file/") {
@@ -138,6 +153,9 @@ impl FakeBotServer {
                                     handle(&state, &path, &body, raw).into_bytes(),
                                 )
                             };
+                        if let Some(ms) = delay_ms {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
                         let head = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             response.len()
@@ -330,6 +348,16 @@ impl FakeBotServer {
             .unwrap_or_else(|e| e.into_inner())
             .dropped
             .push((method.to_string(), times));
+    }
+
+    /// Delay the next `times` successful answers to `method` by `millis`,
+    /// as a slow server would (the request is already applied).
+    pub fn delay_method(&self, method: &str, millis: u64, times: u32) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delays
+            .push((method.to_string(), millis, times));
     }
 
     pub fn fail_method(&self, method: &str, error_code: i64, retry_after: Option<i64>, times: u32) {

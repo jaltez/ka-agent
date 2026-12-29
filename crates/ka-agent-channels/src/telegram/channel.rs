@@ -206,64 +206,21 @@ impl TelegramChannel {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
 
-        // Crash recovery (SEED §3.7): chunks the record cannot call
-        // delivered — queued, in flight when the last run died, or refused
-        // — go out first, oldest first, before any new traffic. Each goes
-        // to the chat whose turn it was, whichever session the turn was
-        // in; the operator's rows a turn without a channel source left
-        // (a scheduled run, a retry) wait for the operator's first message.
-        let sourced = self
-            .store
-            .undelivered_chunks_for_channel("telegram", true)
-            .unwrap_or_default();
-        let mut owned: HashSet<(String, u32)> = HashSet::new();
-        let mut by_chat: std::collections::BTreeMap<i64, Vec<OutboxChunk>> =
-            std::collections::BTreeMap::new();
-        for (chunk, source) in sourced {
-            owned.insert((chunk.turn.as_str().to_string(), chunk.chunk_index));
-            if let Some(chat) = source
-                .strip_prefix("telegram:")
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                by_chat.entry(chat).or_default().push(chunk);
-            }
-        }
-        for (chat, chunks) in by_chat {
-            eprintln!("telegram: recovered {} queued chunk(s)", chunks.len());
-            self.deliver_recovered(&client, chat, chunks).await;
-        }
-        let recover: Vec<OutboxChunk> = self
-            .store
-            .latest_session_for_user(ka_agent_core::OPERATOR_USER)
-            .ok()
-            .flatten()
-            .map(|s| {
-                self.store
-                    .pending_chunks_for_session(&s.id)
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| !owned.contains(&(c.turn.as_str().to_string(), c.chunk_index)))
-            .collect();
-        if !recover.is_empty() {
-            eprintln!("telegram: recovered {} queued chunk(s)", recover.len());
-            match surface.chat() {
-                Some(chat) => self.deliver_recovered(&client, chat, recover).await,
-                None => {
-                    eprintln!("telegram: no chat known yet; they go out after your next message");
-                    *self.undelivered.lock().unwrap_or_else(|e| e.into_inner()) = recover;
-                }
-            }
-        }
-
         // Startup token check: fail fast on a bad token instead of
-        // discovering it on the first poll.
-        if let Err(e) = client.get_me().await {
-            if e.is_auth_failure() {
+        // discovering it on the first poll. Crash recovery waits until the
+        // Bot API has answered: a daemon started while unreachable leaves
+        // queued answers for a later reachable start instead of spending
+        // them against a dead network.
+        let mut startup_recovered = false;
+        match client.get_me().await {
+            Ok(_) => {
+                self.recover_startup(&client, &surface).await;
+                startup_recovered = true;
+            }
+            Err(e) if e.is_auth_failure() => {
                 return Err(self.auth_refused(&client, &surface, &e).await);
             }
-            eprintln!("telegram: getMe: {e}");
+            Err(e) => eprintln!("telegram: getMe: {e}"),
         }
         // Register the command list so Telegram clients autocomplete the
         // router's vocabulary. Best-effort: a fake or restricted API that
@@ -292,6 +249,12 @@ impl TelegramChannel {
                     // A recovering or healthy poll clears the health line
                     // `status` shows for a dead phone link (F8).
                     self.runtime.note_channel_ok("telegram");
+                    // The startup check could not reach the API; this poll
+                    // did, so recover before dispatching new traffic.
+                    if !startup_recovered {
+                        self.recover_startup(&client, &surface).await;
+                        startup_recovered = true;
+                    }
                     // dedupe against the offset this batch was fetched
                     // with, not the running one: every update in the batch
                     // is new relative to the batch start
@@ -454,6 +417,60 @@ impl TelegramChannel {
         }
     }
 
+    /// Crash recovery (SEED §3.7): chunks the record cannot call delivered —
+    /// queued, in flight when the last run died, or refused — go out first,
+    /// oldest first, before any new traffic. Each goes to the chat whose
+    /// turn it was, whichever session the turn was in; the operator's rows a
+    /// turn without a channel source left (a scheduled run, a retry) wait
+    /// for the operator's first message. Runs only after the API has
+    /// answered, so an offline start leaves the rows queued.
+    async fn recover_startup(&self, client: &TelegramClient, surface: &Arc<SurfaceInner>) {
+        let sourced = self
+            .store
+            .undelivered_chunks_for_channel("telegram", true)
+            .unwrap_or_default();
+        let mut owned: HashSet<(String, u32)> = HashSet::new();
+        let mut by_chat: std::collections::BTreeMap<i64, Vec<OutboxChunk>> =
+            std::collections::BTreeMap::new();
+        for (chunk, source) in sourced {
+            owned.insert((chunk.turn.as_str().to_string(), chunk.chunk_index));
+            if let Some(chat) = source
+                .strip_prefix("telegram:")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                by_chat.entry(chat).or_default().push(chunk);
+            }
+        }
+        for (chat, chunks) in by_chat {
+            eprintln!("telegram: recovered {} queued chunk(s)", chunks.len());
+            self.deliver_recovered(client, chat, chunks).await;
+        }
+        let recover: Vec<OutboxChunk> = self
+            .store
+            .latest_session_for_user(ka_agent_core::OPERATOR_USER)
+            .ok()
+            .flatten()
+            .map(|s| {
+                self.store
+                    .pending_chunks_for_session(&s.id)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !owned.contains(&(c.turn.as_str().to_string(), c.chunk_index)))
+            .collect();
+        if !recover.is_empty() {
+            eprintln!("telegram: recovered {} queued chunk(s)", recover.len());
+            match surface.chat() {
+                Some(chat) => self.deliver_recovered(client, chat, recover).await,
+                None => {
+                    eprintln!("telegram: no chat known yet; they go out after your next message");
+                    *self.undelivered.lock().unwrap_or_else(|e| e.into_inner()) = recover;
+                }
+            }
+        }
+    }
+
     /// Deliver recovered chunks — the startup drain's and the retry
     /// pass's — oldest first, settling each row by how its send went:
     /// `sent` with the API's message id, or `failed` for the next pass
@@ -478,16 +495,15 @@ impl TelegramChannel {
                 chunk.turn.as_str(),
                 chunk.chunk_index,
             );
+            row.in_flight();
             match client.send_message(chat, &chunk.text, None).await {
                 Ok(message_id) => row.settle(SendEnd::Sent(message_id)),
                 Err(e) => {
                     eprintln!("telegram: recovered chunk: {e}");
-                    // The API's error answer refused the send (retry
-                    // later); no answer at all may have been applied.
-                    row.settle(match e {
-                        ChannelError::Http(_) => SendEnd::Unconfirmed,
-                        ChannelError::Api { .. } => SendEnd::Refused,
-                    });
+                    // An API refusal or a pre-send failure is retryable;
+                    // a request that went out with no answer may have been
+                    // applied and is never re-sent.
+                    row.settle(SendEnd::from_error(&e));
                 }
             }
         }

@@ -198,6 +198,7 @@ async fn outbound_is_sent_while_sync_is_pending() {
             index: 0,
             turn: "turn_test".into(),
             text: "answer while polling".into(),
+            last: true,
         },
     ));
     let hit = stack
@@ -346,6 +347,7 @@ async fn replies_carry_formatted_html() {
             index: 0,
             turn: "turn_test".into(),
             text: "**done** with `x < y`".into(),
+            last: true,
         },
     ));
     let hit = stack
@@ -523,6 +525,7 @@ async fn operator_turn_streams_with_edits() {
             index: 1,
             turn: "turn_test".into(),
             text: full.clone(),
+            last: true,
         },
     ));
     let final_edit = wait_for_event(&stack.fake, Duration::from_secs(5), |e| {
@@ -598,6 +601,7 @@ async fn scheduled_turn_is_not_streamed() {
             index: 1,
             turn: "turn_test".into(),
             text: "briefing".into(),
+            last: true,
         },
     ));
     stack
@@ -814,6 +818,7 @@ async fn final_chunk_during_the_first_send_edits_the_draft() {
             index: 1,
             turn: "turn_test".into(),
             text: full.clone(),
+            last: true,
         },
     ));
 
@@ -885,6 +890,7 @@ async fn a_failed_final_edit_posts_the_answer_as_a_message() {
             index: 1,
             turn: "turn_test".into(),
             text: full.clone(),
+            last: true,
         },
     ));
     let fallback = wait_for_event(&stack.fake, Duration::from_secs(5), |e| {
@@ -951,6 +957,7 @@ async fn edits_and_typing_stay_in_the_room_the_turn_started_in() {
             index: 1,
             turn: "turn_test".into(),
             text: full.clone(),
+            last: true,
         },
     ));
     let final_edit = wait_for_event(&stack.fake, Duration::from_secs(5), |e| {
@@ -1020,6 +1027,7 @@ async fn a_stale_send_does_not_seed_the_next_turn() {
             index: 1,
             turn: "turn_test".into(),
             text: answer.into(),
+            last: true,
         },
     ));
 
@@ -1084,6 +1092,7 @@ async fn a_failed_draft_send_backs_off() {
             index: 1,
             turn: "turn_test".into(),
             text: full.clone(),
+            last: true,
         },
     ));
     let edit = wait_for_event(&stack.fake, Duration::from_secs(5), |e| {
@@ -1189,6 +1198,7 @@ fn final_chunk(seq: u64, index: u32, turn: &str, text: &str) -> Envelope {
             index,
             turn: turn.into(),
             text: text.into(),
+            last: true,
         },
     )
 }

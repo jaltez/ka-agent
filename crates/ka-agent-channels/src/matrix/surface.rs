@@ -861,7 +861,9 @@ impl Surface for MatrixSurface {
             // The final chunk: a streamed draft is edited in place, else
             // the chunk is its own message — or, with voice out on, a
             // one-chunk answer is spoken instead.
-            AgentEvent::FinalChunk { index, turn, text } => {
+            AgentEvent::FinalChunk {
+                index, turn, text, ..
+            } => {
                 self.inner.final_chunk(*index, turn, text);
             }
             AgentEvent::Error {
@@ -1032,6 +1034,7 @@ mod tests {
                     index,
                     turn: "turn_hold".into(),
                     text: text.into(),
+                    last: index == 2,
                 },
                 Some("matrix:42"),
             )

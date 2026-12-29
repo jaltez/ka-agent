@@ -345,7 +345,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "skills: context cost and attach counts",
         example: "/skill_doctor",
         telegram: true,
-        aliases: &[],
+        aliases: &["skill-doctor"],
         reach: Reach::Everywhere,
         run: skills::run_skill_doctor,
     },
@@ -887,6 +887,13 @@ mod tests {
                 .unwrap()
                 .contains("leave the terminal chat")
         );
+    }
+
+    #[test]
+    fn skill_doctor_keeps_its_hyphenated_alias_for_role_grants() {
+        let runtime = runtime_with_role("dev", &["skill-doctor"]);
+        assert!(allowed_for(&runtime, "dev", "skill-doctor"));
+        assert!(allowed_for(&runtime, "dev", "skill_doctor"));
     }
 
     /// A runtime whose config defines one role with exactly `commands`.
