@@ -529,9 +529,10 @@ pub(super) async fn drain_queue(
         }
     }
     // From here the engine is running a turn: it takes no contract command
-    // until it says `idle` again.
+    // until it says `idle` again, and that turn's `idle` and text are its.
     if let Some(live) = st.lock().live.as_mut() {
         live.engine_idle = false;
+        live.engine_turn = Some(turn.id.clone());
     }
     match port
         .submit_full(
@@ -1946,9 +1947,11 @@ impl Runtime {
             }
         }
         // From here the engine is running a turn: it takes no contract
-        // command until it says `idle` again.
+        // command until it says `idle` again, and that turn's `idle` and
+        // text are its.
         if let Some(live) = st.lock().live.as_mut() {
             live.engine_idle = false;
+            live.engine_turn = Some(turn.id.clone());
         }
         match port
             .submit_full(wire, images.payloads, skills, model, allowed_tools)

@@ -160,7 +160,12 @@ V-06b — HTTP 200, no events for the dropped prompt). Ka Agent therefore:
   boundary (flush, episodic index, queue drain), and it never drains the
   queue into a live cycle (a mid-cycle `prompt` is dropped by the engine —
   hence the runtime owns the queue and `drain_queue` is the only submitter;
-  steering uses `steer`, not `submit`);
+  steering uses `steer`, not `submit`). The `idle` belongs to the turn the
+  engine ran (`engine_turn`, recorded with the prompt), never to a turn
+  claimed after it and still waiting for its contract command: a message
+  submitted in the gap between `turn_finished` and that `idle` gets the
+  previous turn's delivery on the previous turn's record, and the engine is
+  marked idle for the waiting turn's contract lift;
 - keeps the same rule for its one-shot children — a scout, a dream, a
   trigger fire and a webhook's preflight gate each open a worker, submit
   once and wait. Their wait ends on the `idle` that follows a turn event,

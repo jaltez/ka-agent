@@ -174,10 +174,15 @@ struct Live {
     /// confirmed last and nothing has lifted since. `None` = none.
     contract: Option<ka_agent_core::TaskContract>,
     /// The engine's own word that no turn is running: set by every `idle`
-    /// it sends with no turn open, cleared when a prompt goes out. The
-    /// engine drops a command that lands mid-turn, so a contract command
-    /// waits for this.
+    /// that ends the turn the engine ran (or with no turn recorded since),
+    /// cleared when a prompt goes out. The engine drops a command that
+    /// lands mid-turn, so a contract command waits for this.
     engine_idle: bool,
+    /// The turn the engine runs (or ran last): its `idle` events and the
+    /// answer text belong to it, not to a turn claimed after it and still
+    /// waiting at its contract lift (`current_turn`). Set with the prompt,
+    /// never on a claim.
+    engine_turn: Option<TurnId>,
     /// A contract command the engine has not answered yet — the contract
     /// it loads, `None` to lift — and the turn waiting for that answer
     /// before it submits.

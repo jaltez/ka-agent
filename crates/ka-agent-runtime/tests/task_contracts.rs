@@ -176,6 +176,42 @@ fn runtime(tag: &str, steps: &str) -> (Runtime, Arc<Store>, Arc<Recorder>, PathB
     (rt, store, rec, root)
 }
 
+/// A runtime whose engine runs a `stop` hook: it runs after `turn_finished`
+/// and before the engine's `idle`, so that gap is an observable window.
+fn runtime_with_stop_hook(
+    tag: &str,
+    steps: &str,
+    command: &str,
+) -> (Runtime, Arc<Store>, Arc<Recorder>, PathBuf) {
+    let root = fresh_root(tag);
+    std::fs::create_dir_all(root.join("ws")).unwrap();
+    let port = scenario_port(&root, steps);
+    let store = Arc::new(Store::open(&root.join("state.db")).unwrap());
+    store
+        .ensure_user(&user(ka_agent_core::OPERATOR_USER, "admin"))
+        .unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut cfg = DaemonConfig {
+        workspace: root.join("ws"),
+        sandbox: "off".into(),
+        ..DaemonConfig::default()
+    };
+    cfg.hooks.push(ka_agent_core::config::HookSpec {
+        on: "stop".into(),
+        command: command.into(),
+        ..Default::default()
+    });
+    let rt = Runtime::new(
+        cfg,
+        Paths::new(root.clone()),
+        Arc::clone(&store),
+        port,
+        Arc::clone(&rec) as Arc<dyn Surface>,
+    )
+    .unwrap();
+    (rt, store, rec, root)
+}
+
 async fn wait_until(tag: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
@@ -485,4 +521,83 @@ async fn a_turn_never_runs_under_a_contract_that_cannot_hold() {
     assert_eq!(turns.len(), 1, "{turns:?}");
     assert_eq!(turns[0].status, TurnStatus::Interrupted);
     assert!(!root.join("ws/outside.txt").exists());
+}
+
+/// The session returns to `idle` at `turn_finished`, while the engine's own
+/// `idle` — the delivery boundary, and the word a contract command waits
+/// for — can come later (stop hooks run in between). A message sent in
+/// that gap is claimed before that `idle` arrives. The `idle` still
+/// belongs to the turn the engine ran: its text is delivered under that
+/// turn's id (never the newly claimed turn's), and it marks the engine
+/// idle for the new turn — whose contract lift otherwise waited out its
+/// thirty-second timeout ("the engine is still busy") and refused the
+/// message. (Found as a load-sensitive flake of the cron contract test
+/// above; reproduced four-up under load.)
+#[tokio::test]
+async fn an_idle_after_the_next_turn_was_claimed_still_settles_the_engine() {
+    let (rt, store, rec, _root) = runtime_with_stop_hook(
+        "idle-late",
+        r#"{"end_turn":"first"}, {"end_turn":"second"}"#,
+        "sleep 1",
+    );
+    rt.handle_cron_message(
+        "changelog",
+        "cron",
+        &op(),
+        None,
+        Some(contract(&["ok.txt"], &[])),
+    )
+    .await
+    .unwrap();
+    // The turn is `turn_finished` (the session reads idle) while its stop
+    // hook still holds the engine's `idle` for a second.
+    idle(&rt).await;
+    let started = Instant::now();
+    rt.handle_message_as("two", "console", &op())
+        .await
+        .expect("the next message is taken");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the next message waited on the contract ack timeout: {:?}",
+        started.elapsed()
+    );
+    // The session settled `idle` at the turn's `turn_finished`; its answer
+    // is delivered at the engine's own `idle`, still behind the stop hook.
+    wait_until("the second answer", || {
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::FinalChunk { text, .. } if text.contains("second")))
+    })
+    .await;
+    let events = rec.all();
+    let sid = store
+        .latest_session_for_user(ka_agent_core::OPERATOR_USER)
+        .unwrap()
+        .unwrap()
+        .id;
+    let turns = store.latest_turns_for_session(&sid, 5, 0).unwrap();
+    let cron_turn = turns
+        .iter()
+        .find(|t| t.inbound_text == "changelog")
+        .expect("the cron turn");
+    let next_turn = turns
+        .iter()
+        .find(|t| t.inbound_text == "two")
+        .expect("the next turn");
+    // The first answer is the cron turn's, delivered once under its id —
+    // never re-labelled with the turn claimed while its `idle` was out.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::FinalChunk { turn, text, .. }
+                if turn == cron_turn.id.as_str() && text.contains("first"))),
+        "the first answer is attributed to the turn that produced it: {events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::FinalChunk { turn, text, .. }
+                if turn == next_turn.id.as_str() && text.contains("second"))),
+        "the second turn's answer: {events:#?}"
+    );
 }

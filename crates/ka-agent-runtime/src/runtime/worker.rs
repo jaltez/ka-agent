@@ -166,6 +166,7 @@ impl Runtime {
                 contract: None,
                 contract_load: None,
                 engine_idle: true,
+                engine_turn: None,
                 boundary: Arc::new(tokio::sync::Notify::new()),
             });
         }

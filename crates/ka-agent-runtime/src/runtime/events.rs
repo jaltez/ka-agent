@@ -1405,7 +1405,15 @@ pub(super) async fn drive(
                     let mut turn_id = None;
                     if let Some(live) = g.live.as_mut() {
                         text = std::mem::take(&mut live.live_text);
-                        turn_id = live.current_turn.clone();
+                        // The turn whose cycle this `idle` ends: the one the
+                        // engine ran. A turn claimed after it (`current_turn`,
+                        // row `submitted`) is still waiting at its contract
+                        // lift, not in the engine: the text is the previous
+                        // turn's, delivered under its own id.
+                        turn_id = live
+                            .engine_turn
+                            .clone()
+                            .or_else(|| live.current_turn.clone());
                     }
                     let private = g.session.private;
                     (text, turn_id, g.session.id.clone(), private)
@@ -1415,14 +1423,19 @@ pub(super) async fn drive(
                 let silent = text.trim_start().starts_with("[SILENT]");
                 let (scheduled, briefing, settled_by_channel) = {
                     let g = st.lock();
-                    let source = g
-                        .live
-                        .as_ref()
-                        .and_then(|l| l.current_turn_source.as_deref());
+                    // The engine turn's own source (its origin row): the
+                    // previous turn's while a newly claimed turn waits at
+                    // its contract lift.
+                    let source: Option<String> = g.live.as_ref().and_then(|l| {
+                        l.engine_turn
+                            .as_ref()
+                            .and_then(|tid| sh.store.turn_origin(tid).ok().flatten())
+                            .or_else(|| l.current_turn_source.clone())
+                    });
                     (
-                        source.is_some_and(|s| is_scheduled(Some(s))),
-                        source == Some(crate::briefing::SOURCE),
-                        channel_settles_outbox(source),
+                        source.as_deref().is_some_and(|s| is_scheduled(Some(s))),
+                        source.as_deref() == Some(crate::briefing::SOURCE),
+                        channel_settles_outbox(source.as_deref()),
                     )
                 };
                 // The briefing's header travels with its answer, and a
@@ -1484,12 +1497,14 @@ pub(super) async fn drive(
                     sh.store.index_episode(&sid, tid, "assistant", &text).ok();
                 }
                 // `idle` is a delivery boundary, not the end of the turn.
-                let turn_open = {
+                let (turn_open, engine_turn) = {
                     let g = st.lock();
                     let status = g.session.status;
-                    let current = g.live.as_ref().and_then(|l| l.current_turn.clone());
+                    let live = g.live.as_ref();
+                    let current = live.and_then(|l| l.current_turn.clone());
+                    let engine_turn = live.and_then(|l| l.engine_turn.clone());
                     drop(g);
-                    match current {
+                    let open = match current {
                         Some(tid) => sh
                             .store
                             .get_turn(&tid)
@@ -1497,7 +1512,8 @@ pub(super) async fn drive(
                             .flatten()
                             .is_some_and(|t| !t.status.is_terminal()),
                         None => status == SessionStatus::Running,
-                    }
+                    };
+                    (open, engine_turn)
                 };
                 // A pending ask owns the boundary too: the engine is blocked
                 // until its decision or TTL arrives.
@@ -1506,9 +1522,20 @@ pub(super) async fn drive(
                     .live
                     .as_ref()
                     .is_some_and(|l| !l.pending_asks.is_empty());
-                // The engine said `idle` with no turn open: it takes
-                // commands again.
-                if !turn_open && let Some(live) = st.lock().live.as_mut() {
+                // The engine's own turn is over (its record terminal) or was
+                // never recorded: it takes commands again. A turn claimed
+                // after it and still at its contract lift is not in the
+                // engine: this `idle` is the word that lift waits for.
+                let engine_open = match &engine_turn {
+                    Some(tid) => sh
+                        .store
+                        .get_turn(tid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|t| !t.status.is_terminal()),
+                    None => turn_open,
+                };
+                if !engine_open && let Some(live) = st.lock().live.as_mut() {
                     live.engine_idle = true;
                 }
                 // B15b: restore the full compile at the delivery boundary,

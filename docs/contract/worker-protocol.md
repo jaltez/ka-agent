@@ -67,7 +67,9 @@ Field notes:
   the contract it had), then `idle`. The runtime sends the prompt only
   after that note (`cron-and-refs.md`, "Task contracts"): ka drops a
   command that lands while a turn is still running, so a contract command
-  goes out only once the engine said `idle` with no turn open.
+  goes out only once the engine said `idle` for the turn it ran: that
+  turn's record terminal, not a turn claimed after it and waiting at this
+  lift (`ka-port.md` §4).
 - Security overlay (always applied after the layer, always wins): `mode`
   from `Open.mode` (else `ask`); `[tools.bash] background_after_ms = 0`;
   `[features] disable` gains `tool:remember`, `tool:cron`, `tool:monitor`,
